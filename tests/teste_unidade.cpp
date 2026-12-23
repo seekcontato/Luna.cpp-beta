@@ -3346,6 +3346,63 @@ static void teste_agente() {
     CHECA(!parse_ferramenta("<ferramenta>apagar:nota.txt</ferramenta>").achou);
     CHECA(!parse_ferramenta("hora de dormir").achou);
     CHECA(!parse_ferramenta("oi, tudo bem?").achou);
+    // ---- grammar de decisao + roteador + travas (frente agente) ----
+    {
+        std::error_code ec2;
+        fs::remove_all("/tmp/luna-agente-deciso", ec2);
+        fs::create_directories("/tmp/luna-agente-deciso/docs", ec2);
+        { std::ofstream o("/tmp/luna-agente-deciso/nota.txt"); o << "oi\n"; }
+        { std::ofstream o("/tmp/luna-agente-deciso/docs/plano.txt"); o << "plano\n"; }
+        { std::ofstream o("/tmp/luna-agente-deciso/.env"); o << "SEGREDO\n"; }
+        auto arqs = arquivos_reais_pasta("/tmp/luna-agente-deciso");
+        CHECA(std::find(arqs.begin(), arqs.end(), "nota.txt") != arqs.end());
+        CHECA(std::find(arqs.begin(), arqs.end(), "docs/plano.txt") != arqs.end());
+        CHECA(std::find(arqs.begin(), arqs.end(), ".env") == arqs.end());
+        auto casa_decisao = [](const std::string& gtxt, const std::string& entrada) {
+            Grammar g; std::string erro;
+            return Grammar::compilar(gtxt, g, erro) && g.avancar(entrada) && g.completo();
+        };
+        std::string gd = gramatica_decisao_agente("/tmp/luna-agente-deciso", false);
+        CHECA(casa_decisao(gd, "RESPONDER"));
+        CHECA(casa_decisao(gd, "<ferramenta>ler:nota.txt</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>ler:docs/plano.txt</ferramenta>"));
+        CHECA(!casa_decisao(gd, "<ferramenta>ler:inventado.txt</ferramenta>"));
+        CHECA(!casa_decisao(gd, "<ferramenta>ler:.env</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>listar:</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>listar:docs</ferramenta>"));
+        CHECA(!casa_decisao(gd, "<ferramenta>listar:naoexiste</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>buscar:gato preto</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>hora:</ferramenta>"));
+        CHECA(casa_decisao(gd, "<ferramenta>lembrar:meu gato se chama Breg</ferramenta>"));
+        CHECA(!casa_decisao(gd, "<ferramenta>apagar:nota.txt</ferramenta>"));
+        CHECA(!casa_decisao(gd, "claro, vou ler o nota.txt pra voce"));
+        std::string gl = gramatica_decisao_agente("/tmp/luna-agente-deciso", true);
+        CHECA(!casa_decisao(gl, "<ferramenta>lembrar:x</ferramenta>"));
+        CHECA(casa_decisao(gl, "<ferramenta>notas:</ferramenta>"));
+        fs::remove_all("/tmp/luna-agente-deciso", ec2);
+    }
+    // Roteador deterministico: alta precisao roteia, resto cai pro modelo.
+    CHECA(rotear_pedido_deterministico("que horas sao agora?").nome == "hora");
+    CHECA(rotear_pedido_deterministico("quais arquivos tem aqui?").nome == "listar");
+    CHECA(rotear_pedido_deterministico("leia o nota.txt").argumento == "nota.txt");
+    CHECA(rotear_pedido_deterministico("procure a palavra gato").argumento == "gato");
+    CHECA(rotear_pedido_deterministico("o que voce lembra de mim?").nome == "notas");
+    CHECA(rotear_pedido_deterministico("guarda que meu gato se chama Breg").nome == "lembrar");
+    CHECA(!rotear_pedido_deterministico("me conta uma piada de gato").achou);
+    CHECA(!rotear_pedido_deterministico("apaga o arquivo nota.txt").achou);
+    CHECA(!rotear_pedido_deterministico("le o /etc/passwd").achou);
+    CHECA(!rotear_pedido_deterministico("oi, tudo bem?").achou);
+    // Anti-repeticao + trava do final pos-recusa.
+    {
+        std::vector<std::string> chaves{chave_chamada("ler", "nota.txt")};
+        CHECA(chamada_ja_feita(chaves, "LER", " nota.txt "));
+        CHECA(!chamada_ja_feita(chaves, "ler", "outro.txt"));
+    }
+    CHECA(final_afirma_escrita("Pronto, guardei a nota!"));
+    CHECA(final_afirma_escrita("Nota apagada com sucesso."));
+    CHECA(!final_afirma_escrita("Nada foi gravado, voce recusou."));
+    CHECA(corrigir_final_escrita_recusada("Guardei!", true).find("aviso do luna") != std::string::npos);
+    CHECA(corrigir_final_escrita_recusada("Guardei!", false) == "Guardei!");
     std::error_code ec; fs::create_directories("/tmp/luna-agente-teste", ec);
     { std::ofstream o("/tmp/luna-agente-teste/nota.txt"); o << "o gato Breg dorme no telhado\n"; }
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler","nota.txt").find("Breg")!=std::string::npos);
@@ -4539,6 +4596,60 @@ static void teste_audio() {
     CHECA(!compute_log_mel({}, cfg, mel, err));
 }
 
+// Frente performance: teto do lote de prefill + conversao f16
+// vetorizada do KvCache (NEON/F16C) contra o caminho escalar.
+static void teste_perf_batch_kv() {
+    // Parse do LUNA_BATCH: padrao 32, teto 128, piso 1.
+    CHECA(prefill_batch_cap_parse(nullptr) == 32);
+    CHECA(prefill_batch_cap_parse("") == 32);
+    CHECA(prefill_batch_cap_parse("1") == 1);
+    CHECA(prefill_batch_cap_parse("32") == 32);
+    CHECA(prefill_batch_cap_parse("64") == 64);
+    CHECA(prefill_batch_cap_parse("128") == 128);
+    CHECA(prefill_batch_cap_parse("256") == 128);   // teto
+    CHECA(prefill_batch_cap_parse("99999") == 128);
+    CHECA(prefill_batch_cap_parse("0") == 1);
+    CHECA(prefill_batch_cap_parse("-5") == 1);
+
+    // Conversao vetorizada == escalar, bit a bit, numa linha longa
+    // (kv_dim 128 exercita o laco vetorial e a cauda escalar via
+    // load_head parcial). Valores: faixa tipica de K/V, subnormal
+    // f16, zero com sinal, inf, fronteira de overflow f16 (65504+),
+    // e empates de arredondamento (RNE).
+    KvCache kv;
+    CHECA(kv.init(1, 128, 16, true));
+    std::vector<float> v(128), out(128);
+    uint32_t s = 12345;
+    for (int i = 0; i < 128; ++i) {
+        s = s * 1664525u + 1013904223u;
+        v[i] = ((int)(s >> 8) % 20001 - 10000) * 0.0013f;
+    }
+    v[0] = 0.f; v[1] = -0.f; v[2] = 1e-7f; v[3] = -6e-5f;
+    v[4] = 65504.f; v[5] = 65520.f; v[6] = 1e30f; v[7] = -1e30f;
+    v[8] = std::numeric_limits<float>::infinity();
+    v[9] = -std::numeric_limits<float>::infinity();
+    v[10] = 1.00048828125f;   // empate exato entre 1.0 e o proximo f16
+    v[11] = 0.1f;
+    CHECA(kv.store(0, 0, 0, v.data()));
+    CHECA(kv.load_head(0, 0, 0, 0, out.data(), 128));
+    bool igual = true;
+    for (int i = 0; i < 128; ++i) {
+        const float esperado = fp16_to_fp32(fp32_to_fp16(v[i]));
+        uint32_t a, b;
+        std::memcpy(&a, &out[i], 4);
+        std::memcpy(&b, &esperado, 4);
+        if (a != b) igual = false;
+    }
+    CHECA(igual);
+    // Leitura parcial desalinhada (cabeca no meio da linha) tambem.
+    float parcial[13];
+    CHECA(kv.load_head(0, 0, 0, 37, parcial, 13));
+    igual = true;
+    for (int i = 0; i < 13; ++i)
+        igual &= (parcial[i] == fp16_to_fp32(fp32_to_fp16(v[37 + i])));
+    CHECA(igual);
+}
+
 int main() {
     teste_fastmm_q8();
     teste_fastmm_batch();
@@ -4549,6 +4660,7 @@ int main() {
     teste_quantizacoes();
     teste_fp16();
     teste_kv_cache();
+    teste_perf_batch_kv();
     teste_tokenizer_char();
     teste_tokenizer_bpe_fallback();
     teste_tokenizer_spm();

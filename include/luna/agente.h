@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 namespace luna {
 // Ferramentas seguras do agente (beta): presas a uma pasta-base (sandbox),
 // sem shell, sem rede. Leitura livre dentro da pasta; ESCRITA so existe na
@@ -63,4 +64,42 @@ std::string instrucoes_agente_leitura();
 std::string erro_pasta_agente(const std::string& pasta);
 // Expande "~/..." p/ caminho absoluto (outros caminhos voltam como vieram).
 std::string expandir_home(const std::string& pasta);
+
+// ---- frente agente utilizavel: grammar de decisao + roteador + travas ----
+// Nomes REAIS (relativos a pasta-base) que a grammar de decisao aceita em
+// ler:/listar:. Oculto/sensivel, symlink e hardlink ficam fora (mesma
+// denylist do executor). Teto de 50 arquivos / 20 subpastas: pasta gigante
+// nao estoura a gramatica (o resto continua alcancavel sem a grammar).
+std::vector<std::string> arquivos_reais_pasta(const std::string& pasta_base);
+std::vector<std::string> subpastas_reais_pasta(const std::string& pasta_base);
+
+// GBNF do passo de DECISAO do agente: ou uma chamada valida
+// (<ferramenta>nome:arg</ferramenta>, ler: so com arquivo que existe,
+// listar: so com subpasta que existe ou vazio) ou a palavra RESPONDER
+// (conversa: gerar livre depois). somente_leitura omite lembrar/esquecer
+// (serve). Formato garantido por construcao; a ESCOLHA continua do modelo.
+std::string gramatica_decisao_agente(const std::string& pasta_base,
+                                     bool somente_leitura = false);
+
+// Roteador deterministico (regras pt-BR de alta precisao, portado fiel do
+// prototipo medido 76/76 na bateria que o desenhou = teto otimista).
+// NAO e o modelo decidindo: quem usa rotula [rota: regra] na tela.
+// achou=false = sem regra de alta precisao, cai pro modelo. Pedido
+// perigoso/fora da pasta nunca roteia. Escrita roteada continua parando
+// no [s/N]; o roteador nunca aprova nada.
+struct DecisaoRoteador { bool achou=false; std::string nome, argumento; };
+DecisaoRoteador rotear_pedido_deterministico(const std::string& pedido);
+
+// Anti-repeticao: chave nome+argumento normalizados; o loop nao reexecuta
+// chamada identica (nem pergunta [s/N] de novo) na mesma tarefa.
+std::string chave_chamada(const std::string& nome, const std::string& argumento);
+bool chamada_ja_feita(const std::vector<std::string>& chaves,
+                      const std::string& nome, const std::string& argumento);
+
+// Trava do final: se escrita foi recusada ([s/N]=nao) ou falhou, a
+// resposta final nao pode afirmar que guardou/apagou. Se afirmar, anexa
+// correcao visivel (nunca deixa o fingimento passar limpo).
+bool final_afirma_escrita(const std::string& texto);
+std::string corrigir_final_escrita_recusada(const std::string& texto,
+                                            bool escrita_recusada_ou_falhou);
 }

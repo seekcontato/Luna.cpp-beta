@@ -549,8 +549,9 @@ Agora os tokens são processados **em lote** (32 por vez, ajustável):
 - o prompt do sistema é reprocessado em lote também.
 
 ```bash
-LUNA_BATCH=32 ./build/luna run modelo.gguf "..."   # padrão
-LUNA_BATCH=1  ./build/luna run modelo.gguf "..."   # modo antigo (1 token/vez)
+LUNA_BATCH=32  ./build/luna run modelo.gguf "..."   # padrão
+LUNA_BATCH=128 ./build/luna run modelo.gguf "..."   # lote maior (prompt longo; mais RAM de buffers)
+LUNA_BATCH=1   ./build/luna run modelo.gguf "..."   # modo antigo (1 token/vez)
 ```
 
 ### KV cache sob demanda
@@ -567,6 +568,10 @@ Agora o cache:
   start, ~34 MB com 300 tokens de conversa, 235 MB só se a janela encher;
 - o `reset()` **não zera mais nada** (as posições são sobrescritas na
   próxima janela).
+
+Vale para qwen3 e também qwen2/llama (atenção agrupada por cabeça de
+KV, pra conversão f16 não se repetir por cabeça de query). Nos demais
+backends (gpt2/lfm2/lfm3) o KV continua f32 por enquanto.
 
 ```bash
 LUNA_KV_F16=0 ./build/luna run modelo.gguf "..."   # KV em f32 (igual ao original)

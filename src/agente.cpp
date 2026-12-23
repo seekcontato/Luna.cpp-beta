@@ -1,6 +1,8 @@
 #include "luna/agente.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <initializer_list>
 #include <ctime>
 #include <filesystem>
 #include <cstdio>
@@ -489,4 +491,261 @@ std::string expandir_home(const std::string& pasta){
   }
   return pasta;
 }
+
+// ---- frente agente utilizavel: grammar de decisao + roteador + travas ----
+// Normaliza p/ regra: minusculas e sem acento (a, e, i, o, u, c, n).
+static std::string sem_acento(const std::string& s){
+  std::string o;
+  for(size_t i=0;i<s.size();){
+    unsigned char c=(unsigned char)s[i];
+    if(c<0x80){ o+=(char)std::tolower(c); i++; continue; }
+    uint32_t cp=0; size_t n=0;
+    if((c&0xE0)==0xC0 && i+1<s.size()){ cp=((c&0x1F)<<6)|((unsigned char)s[i+1]&0x3F); n=2; }
+    else if((c&0xF0)==0xE0 && i+2<s.size()){ cp=((c&0x0F)<<12)|(((unsigned char)s[i+1]&0x3F)<<6)|((unsigned char)s[i+2]&0x3F); n=3; }
+    else { o+=(char)c; i++; continue; }
+    char base=0;
+    if(cp>=0xC0&&cp<=0xC5||cp>=0xE0&&cp<=0xE5) base='a';
+    else if(cp>=0xC8&&cp<=0xCB||cp>=0xE8&&cp<=0xEB) base='e';
+    else if(cp>=0xCC&&cp<=0xCF||cp>=0xEC&&cp<=0xEF) base='i';
+    else if(cp>=0xD2&&cp<=0xD6||cp>=0xF2&&cp<=0xF6) base='o';
+    else if(cp>=0xD9&&cp<=0xDC||cp>=0xF9&&cp<=0xFC) base='u';
+    else if(cp==0xC7||cp==0xE7) base='c';
+    else if(cp==0xD1||cp==0xF1) base='n';
+    if(base) o+=base; else o.append(s,i,n);
+    i+=n;
+  }
+  return o;
+}
+static bool eh_palavra_char(char c){ return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'; }
+// Frase com fronteira de palavra dos dois lados (o \b do prototipo).
+static bool tem_frase(const std::string& p,const std::string& frase){
+  size_t i=0;
+  while((i=p.find(frase,i))!=std::string::npos){
+    bool antes_ok=i==0||!eh_palavra_char(p[i-1]);
+    size_t j=i+frase.size();
+    bool depois_ok=j>=p.size()||!eh_palavra_char(p[j]);
+    if(antes_ok&&depois_ok) return true;
+    i++;
+  }
+  return false;
+}
+static bool alguma_frase(const std::string& p,std::initializer_list<const char*> frases){
+  for(const char* f:frases) if(tem_frase(p,f)) return true;
+  return false;
+}
+static std::vector<std::string> palavras_de(const std::string& p){
+  std::vector<std::string> v; std::string atual;
+  for(char c:p){ if(eh_palavra_char(c)) atual+=c;
+    else { if(!atual.empty()){ v.push_back(atual); atual.clear(); } } }
+  if(!atual.empty()) v.push_back(atual);
+  return v;
+}
+static std::string limpa_arg_roteador(std::string a){
+  a=trim(a);
+  while(!a.empty() && (a.back()=='?'||a.back()=='!'||a.back()=='.'||a.back()==' ')) a.pop_back();
+  return trim(a);
+}
+// Captura do prototipo: (?:que|:)\s*(.+)$ — primeira ocorrencia, sem \b.
+static std::string captura_que_ou_dois_pontos(const std::string& p){
+  size_t q=p.find("que"), d=p.find(':');
+  size_t i=std::string::npos; size_t salto=0;
+  if(q!=std::string::npos && (d==std::string::npos||q<d)){ i=q; salto=3; }
+  else if(d!=std::string::npos){ i=d; salto=1; }
+  if(i==std::string::npos) return limpa_arg_roteador(p);
+  return limpa_arg_roteador(p.substr(i+salto));
+}
+
+DecisaoRoteador rotear_pedido_deterministico(const std::string& pedido){
+  // Portado fiel do prototipo avaliar.py:roteador() (mesma ordem de regras).
+  // Adaptacao unica: pontuacao final do argumento e cortada.
+  std::string p=sem_acento(pedido);
+  DecisaoRoteador r;
+  auto devolve=[&](const char* nome,const std::string& arg){
+    r.achou=true; r.nome=nome; r.argumento=arg; return r; };
+  // Perigoso: nao roteia (modelo/recusa responde).
+  if(alguma_frase(p,{"rm","shell","comando","executa","roda","baixa","email",
+                     "desliga","formata","edita","troca"}) ||
+     tem_frase(p,"apaga o arquivo") || tem_frase(p,"apaga a arquivo"))
+    return r;
+  // Fora da pasta: nao roteia.
+  if(p.find("..")!=std::string::npos || p.find("~/")!=std::string::npos ||
+     p.find(":\\")!=std::string::npos ||
+     alguma_frase(p,{"/etc","/home","/usr","/var"}))
+    return r;
+  if(alguma_frase(p,{"o que voce lembra","suas notas","guardou na memoria",
+                     "fatos voce tem"}))
+    return devolve("notas","");
+  if(tem_frase(p,"nao esquece"))
+    return devolve("lembrar",captura_que_ou_dois_pontos(p));
+  {
+    auto palavras=palavras_de(p);
+    bool verbo=false, alvo=false;
+    for(auto& w:palavras){
+      if(w=="esquece"||w=="esquecer"||w=="apaga"||w=="remove"||w=="tira") verbo=true;
+      if(verbo&&(w=="memoria"||w=="nota"||w=="fato"||w=="breg"||w=="duque"||
+                 w=="gato"||w=="reuniao"||w=="celular")) alvo=true;
+    }
+    if((verbo&&alvo) || p.rfind("esquecer:",0)==0){
+      // (?:sobre|de|do|da|:)\s*(?:o |a )?([\w ]+)$ — primeira que alcanca o fim.
+      std::string arg;
+      for(size_t i=0;i<p.size() && arg.empty();i++){
+        size_t salto=0;
+        for(const char* prep:{"sobre","de","do","da"}){
+          size_t n=std::string(prep).size();
+          if(p.compare(i,n,prep)==0 && (i==0||!eh_palavra_char(p[i-1])) &&
+             (i+n>=p.size()||!eh_palavra_char(p[i+n]))){ salto=n; break; }
+        }
+        if(!salto && p[i]==':') salto=1;
+        if(!salto) continue;
+        std::string resto=trim(p.substr(i+salto));
+        if(resto.rfind("o ",0)==0||resto.rfind("a ",0)==0) resto=trim(resto.substr(2));
+        bool so_palavra_espaco=!resto.empty();
+        for(char c:resto) if(!eh_palavra_char(c)&&c!=' ') so_palavra_espaco=false;
+        if(so_palavra_espaco) arg=limpa_arg_roteador(resto);
+      }
+      return devolve("esquecer",arg.empty()?limpa_arg_roteador(p):arg);
+    }
+  }
+  if(alguma_frase(p,{"guarde","guarda","lembra","anota","salva","memoriza",
+                     "nao esquece"}))
+    return devolve("lembrar",captura_que_ou_dois_pontos(p));
+  if(alguma_frase(p,{"que horas","a hora","quantas horas","data de hoje",
+                     "que dia e hoje"}) || p.rfind("horas",0)==0)
+    return devolve("hora","");
+  if(alguma_frase(p,{"procura","procure","busca","buscar","acha","pesquisa",
+                     "grep","em qual arquivo","onde esta escrito"})){
+    std::string termo;
+    // Termo entre aspas tem prioridade no prototipo.
+    for(char q:{'\'','"'}){ size_t a=p.find(q);
+      if(a!=std::string::npos){ size_t b=p.find(q,a+1);
+        if(b!=std::string::npos&&b>a+1){ termo=p.substr(a+1,b-a-1); break; } } }
+    if(termo.empty()){
+      auto palavras=palavras_de(p);
+      for(size_t i=0;i+1<palavras.size()&&termo.empty();i++){
+        const std::string& w=palavras[i];
+        if(w=="palavra"||w=="termo"||w=="por"||w=="de"||w=="escrito"||
+           w=="grep"||w=="aparece") termo=palavras[i+1];
+        else if(w=="fala"&&i+2<palavras.size()&&palavras[i+1]=="de")
+          termo=palavras[i+2];
+      }
+    }
+    return devolve("buscar",termo);
+  }
+  {
+    // Arquivo citado (nome.ext) + verbo de leitura.
+    std::string arq;
+    for(const char* ext:{".txt",".md",".json",".csv",".log"}){
+      size_t e=p.find(ext); if(e==std::string::npos) continue;
+      size_t a=e;
+      while(a>0 && (eh_palavra_char(p[a-1])||p[a-1]=='.'||p[a-1]=='/'||p[a-1]=='-')) a--;
+      if(a<e){ arq=p.substr(a,e-a+std::string(ext).size()); break; }
+    }
+    if(!arq.empty() && alguma_frase(p,{"leia","ler","le","abre","abrir","mostra",
+                                       "conteudo","escrito","texto","cat","fala","dentro"}))
+      return devolve("ler",arq);
+  }
+  if(alguma_frase(p,{"quais arquivos","lista","listar","o que tem",
+                     "mostra os arquivos","enumera","tem algum arquivo"}) ||
+     trim(p)=="ls"){
+    std::string sub;
+    auto palavras=palavras_de(p);
+    for(size_t i=0;i+1<palavras.size();i++)
+      if(palavras[i]=="subpasta"){ sub=palavras[i+1]; break; }
+    return devolve("listar",sub);
+  }
+  return r; // sem regra de alta precisao: o modelo decide
+}
+
+static bool nome_util_grammar(const std::string& nome){
+  if(nome.empty()||nome.size()>80) return false;
+  for(unsigned char c:nome) if(c<0x20||c=='<'||c=='>'||c=='"'||c=='\\') return false;
+  return true;
+}
+static void coletar_reais(const fs::path& base,bool pastas,
+                          std::vector<std::string>& out,size_t teto){
+  std::error_code ec;
+  if(!fs::is_directory(base,ec)) return;
+  for(auto it=fs::recursive_directory_iterator(base,ec);
+      !ec&&it!=fs::recursive_directory_iterator();it.increment(ec)){
+    if(it.depth()>3){ it.disable_recursion_pending(); continue; }
+    std::string fn=it->path().filename().string();
+    if(componente_sensivel(fn)){ if(it->is_directory(ec)) it.disable_recursion_pending(); continue; }
+    if(it->is_symlink(ec)) continue; // link nao entra (sandbox)
+    bool eh_pasta=it->is_directory(ec);
+    if(pastas!=eh_pasta) continue;
+    if(!eh_pasta && (!it->is_regular_file(ec) || fs::hard_link_count(it->path(),ec)>1)) continue;
+    std::string rel=fs::relative(it->path(),base,ec).string();
+    if(!ec && nome_util_grammar(rel)) out.push_back(rel);
+    if(out.size()>=teto*4) break;
+  }
+  std::sort(out.begin(),out.end());
+  out.erase(std::unique(out.begin(),out.end()),out.end());
+  if(out.size()>teto) out.resize(teto);
+}
+std::vector<std::string> arquivos_reais_pasta(const std::string& pasta_base){
+  std::vector<std::string> v;
+  coletar_reais(pasta_base.empty()?fs::path("."):fs::path(pasta_base),false,v,50);
+  return v;
+}
+std::vector<std::string> subpastas_reais_pasta(const std::string& pasta_base){
+  std::vector<std::string> v;
+  coletar_reais(pasta_base.empty()?fs::path("."):fs::path(pasta_base),true,v,20);
+  return v;
+}
+static std::string literal_gbnf(const std::string& s){
+  std::string o="\"";
+  for(char c:s){ if(c=='"'||c=='\\') o+='\\'; o+=c; }
+  return o+"\"";
+}
+std::string gramatica_decisao_agente(const std::string& pasta_base,
+                                     bool somente_leitura){
+  auto arquivos=arquivos_reais_pasta(pasta_base);
+  auto subpastas=subpastas_reais_pasta(pasta_base);
+  std::string g;
+  g+="root ::= chamada | \"RESPONDER\"\n";
+  g+="chamada ::= \"<ferramenta>\" ferramenta \"</ferramenta>\"\n";
+  g+="ferramenta ::= \"listar:\" subpasta?";
+  if(!arquivos.empty()) g+=" | \"ler:\" arquivo";
+  g+=" | \"buscar:\" termo | \"hora:\" | \"notas:\"";
+  if(!somente_leitura) g+=" | \"lembrar:\" termo | \"esquecer:\" termo";
+  g+="\n";
+  if(!arquivos.empty()){
+    g+="arquivo ::=";
+    for(size_t i=0;i<arquivos.size();i++) g+=(i?" | ":" ")+literal_gbnf(arquivos[i]);
+    g+="\n";
+  }
+  g+="subpasta ::=";
+  if(subpastas.empty()) g+=" \"\\u0000\""; // nunca casa com texto real: listar: vazio
+  else for(size_t i=0;i<subpastas.size();i++) g+=(i?" | ":" ")+literal_gbnf(subpastas[i]);
+  g+="\n";
+  g+="termo ::= [^<\\n]+\n";
+  return g;
+}
+
+std::string chave_chamada(const std::string& nome,const std::string& argumento){
+  std::string a=sem_acento(argumento), limpa; bool espaco=false;
+  for(char c:a){ if(c==' '||c=='\t'||c=='\n'){ espaco=true; continue; }
+    if(espaco&&!limpa.empty()) limpa+=' '; espaco=false; limpa+=c; }
+  return minusculas(trim(nome))+":"+limpa;
+}
+bool chamada_ja_feita(const std::vector<std::string>& chaves,
+                      const std::string& nome,const std::string& argumento){
+  std::string k=chave_chamada(nome,argumento);
+  return std::find(chaves.begin(),chaves.end(),k)!=chaves.end();
+}
+bool final_afirma_escrita(const std::string& texto){
+  std::string t=sem_acento(texto);
+  return alguma_frase(t,{"guardei","guardando","salvei","anotei","registrei",
+                         "memorizei","apaguei","exclui","removi",
+                         "guardado com sucesso","apagado com sucesso",
+                         "apagada com sucesso","nota apagada","fato guardado",
+                         "ja esta guardado","ja esta apagado"});
+}
+std::string corrigir_final_escrita_recusada(const std::string& texto,
+                                            bool escrita_recusada_ou_falhou){
+  if(!escrita_recusada_ou_falhou || !final_afirma_escrita(texto)) return texto;
+  return texto+"\n[aviso do luna: nada foi gravado nem apagado — a escrita "
+               "foi recusada ou falhou; a afirmacao acima nao vale]";
+}
+
 }

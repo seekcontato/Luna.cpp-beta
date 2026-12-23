@@ -1,5 +1,6 @@
 #pragma once
 #include "luna/backend.h"
+#include "luna/kv_cache.h"
 #include <vector>
 
 namespace luna {
@@ -94,8 +95,16 @@ private:
     };
     std::vector<Layer> layers_;
 
-    // KV cache fp32: [n_layers][max_seq][n_kv_heads * head_dim * 2]
-    std::vector<float> kv_cache_;
+    // KV cache compartilhado (kv_cache.h): blocos de 128 posições sob
+    // demanda, f16 por padrão (f32 com LUNA_KV_F16=0). Antes era um
+    // vector<float> cheio [n_layers][max_seq][kv_dim*2] alocado e
+    // zerado no load — 48 MiB no Qwen2.5-0.5B, ~470 MiB num Llama 3B,
+    // mesmo pra conversa de 10 tokens. Agora: nada alocado até existir
+    // posição, e metade dos bytes por posição em f16. Em f32 a atenção
+    // agrupada abaixo faz a MESMA aritmética do caminho antigo
+    // (bit a bit); em f16 os valores são arredondados pra f16 na
+    // escrita, como já acontecia no qwen3.
+    KvCache kv_;
 
     // Buffers pré-alocados (zero alloc no hot path)
     std::vector<float> x_, xb_, q_, k_, v_, attn_out_;
@@ -103,7 +112,6 @@ private:
     std::vector<float> logits_;
     std::vector<float> norm_w_;
     std::vector<float> pr_buf_;
-    std::vector<float> attn_scores_;
     std::vector<float> row_buf_;
 
     // Buffers para SDOT (compartilhados entre threads)
@@ -117,9 +125,21 @@ private:
     void forward_impl(int32_t token, int pos, bool want_logits);
 
     // ---- Prefill em lote: cada linha de peso e lida UMA vez para ate
-    // MAX_BATCH tokens (antes: modelo inteiro relido a cada token do prompt).
-    static constexpr int MAX_BATCH = 32;
+    // batch_cap_ tokens (antes: modelo inteiro relido a cada token do
+    // prompt). batch_cap_ = prefill_batch_cap() no load (padrao 32,
+    // LUNA_BATCH ate 128); os buffers de lote sao dimensionados por
+    // ele, entao o padrao nao paga RAM pelo teto novo.
+    static constexpr int MAX_BATCH = 128;
+    int batch_cap_ = 32;
     void forward_chunk(const int32_t* tokens, int B, int start_pos, bool want_logits);
+    // Atencao causal agrupada por cabeca de KV (decode B=1 e lote):
+    // as kv_per cabecas de query que compartilham uma cabeca de KV leem
+    // a MESMA linha do cache — a conversao f16->f32 acontece 1x por
+    // linha, nao kv_per vezes (7x no Qwen2.5-0.5B). q/out no layout
+    // [B][n_heads*head_dim]; posicoes start_pos..start_pos+B-1 ja
+    // gravadas no kv_. Aritmetica por cabeca identica a antiga:
+    // dot*scale, softmax_simd, axpy em t crescente.
+    void attention(int layer, const float* q, float* out, int B, int start_pos);
     void quantize_act(const float* x, int B, int n_in);
     void matmul_batch(float* o, const float* x, const TensorInfo& t,
                       int n_in, int n_out, int B, bool prequantized);

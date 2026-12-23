@@ -357,40 +357,51 @@ bool Qwen2Backend::load_impl(GgufFile& g) {
     logits_.resize(cfg_.vocab_size);
     norm_w_.resize(H);
     pr_buf_.resize(H);
-    attn_scores_.resize((size_t)cfg_.n_heads * cfg_.max_seq_len);
     row_buf_.resize(std::max(H, std::max(Q, FF)));
 
-    kv_cache_.assign((size_t)cfg_.n_layers * cfg_.max_seq_len * KV * 2, 0.f);
-
-    std::fprintf(stderr, "[%s] kv cache: %.1f MB\n", tag_.c_str(),
-        kv_cache_.size() * sizeof(float) / (1024.0 * 1024.0));
+    // KV sob demanda em f16 (LUNA_KV_F16=0 = f32): nada alocado aqui.
+    // O teto logico (ctx cheio) continua existindo como limite, mas so
+    // vira RAM conforme a conversa cresce, em blocos de 128 posicoes.
+    if (!kv_.init(cfg_.n_layers, KV, cfg_.max_seq_len,
+                  KvCache::f16_from_env(std::getenv("LUNA_KV_F16"))))
+        return recusar("kv cache nao coube nas dimensoes do modelo");
+    const double kv_teto_mb = (double)cfg_.n_layers * cfg_.max_seq_len *
+                              KV * 2 * (kv_.f16() ? 2 : 4) / (1024.0 * 1024.0);
+    std::fprintf(stderr, "[%s] kv cache: sob demanda (%s, blocos de %d pos, teto %.1f MB)\n",
+        tag_.c_str(), kv_.f16() ? "f16" : "f32", KvCache::CHUNK, kv_teto_mb);
     std::fprintf(stderr, "[%s] threads: %d\n", tag_.c_str(), global_pool().size());
     std::fprintf(stderr, "[%s] sdot: %s\n", tag_.c_str(), has_dotprod() ? "SIM" : "NAO");
 
+    // Buffers de lote dimensionados pelo cap configurado (padrao 32):
+    // LUNA_BATCH=128 aloca 4x estes buffers, o padrao nao paga nada.
+    batch_cap_ = prefill_batch_cap();
+    const int BC = batch_cap_;
+
     // Buffers SDOT
     int max_n = std::max(H, std::max(Q, FF));
-    qx_buf_.assign((size_t)MAX_BATCH * max_n, 0);
-    d_act_buf_.assign((size_t)MAX_BATCH * (max_n / 32), 0.f);
-    sum_qx_buf_.assign((size_t)MAX_BATCH * (max_n / 32), 0);
+    qx_buf_.assign((size_t)BC * max_n, 0);
+    d_act_buf_.assign((size_t)BC * (max_n / 32), 0.f);
+    sum_qx_buf_.assign((size_t)BC * (max_n / 32), 0);
 
-    bx_.assign((size_t)MAX_BATCH * H, 0.f);
-    bxb_.assign((size_t)MAX_BATCH * H, 0.f);
-    bpr_.assign((size_t)MAX_BATCH * H, 0.f);
-    bdown_.assign((size_t)MAX_BATCH * H, 0.f);
-    bq_.assign((size_t)MAX_BATCH * Q, 0.f);
-    battn_.assign((size_t)MAX_BATCH * Q, 0.f);
-    bk_.assign((size_t)MAX_BATCH * KV, 0.f);
-    bv_.assign((size_t)MAX_BATCH * KV, 0.f);
-    bgate_.assign((size_t)MAX_BATCH * FF, 0.f);
-    bup_.assign((size_t)MAX_BATCH * FF, 0.f);
-    bff_.assign((size_t)MAX_BATCH * FF, 0.f);
+    bx_.assign((size_t)BC * H, 0.f);
+    bxb_.assign((size_t)BC * H, 0.f);
+    bpr_.assign((size_t)BC * H, 0.f);
+    bdown_.assign((size_t)BC * H, 0.f);
+    bq_.assign((size_t)BC * Q, 0.f);
+    battn_.assign((size_t)BC * Q, 0.f);
+    bk_.assign((size_t)BC * KV, 0.f);
+    bv_.assign((size_t)BC * KV, 0.f);
+    bgate_.assign((size_t)BC * FF, 0.f);
+    bup_.assign((size_t)BC * FF, 0.f);
+    bff_.assign((size_t)BC * FF, 0.f);
     return true;
 }
 
 void Qwen2Backend::reset() {
-    // Nao precisa zerar o KV cache: a atencao e causal e so le posicoes
-    // t <= pos, sempre ja reescritas nesta sessao. (Antes, cada /reset
-    // varria dezenas de MB.)
+    // Rollback da marca d'agua: nao zera nem libera blocos — a atencao
+    // e causal e so le posicoes t <= pos, sempre ja reescritas nesta
+    // sessao. Os blocos ficam pra reuso da proxima conversa.
+    kv_.rollback_to(0);
     rope_pos_ = -1;
 }
 
@@ -538,11 +549,9 @@ void Qwen2Backend::forward(int32_t tid, int pos) { forward_impl(tid, pos, true);
 void Qwen2Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits) {
     if (!tokens || n <= 0) return;
     // LUNA_BATCH=1 volta ao modo antigo (1 token por vez), igual ao Qwen3.
-    static const int cap = [] {
-        const char* e = std::getenv("LUNA_BATCH");
-        int v = e ? std::atoi(e) : MAX_BATCH;
-        return v < 1 ? 1 : (v > MAX_BATCH ? MAX_BATCH : v);
-    }();
+    // O cap e o do load (batch_cap_): e ele que dimensionou os buffers,
+    // entao lote maior que ele e dividido aqui, nunca estoura buffer.
+    const int cap = batch_cap_;
     for (int i = 0; i < n; i += cap) {
         const int B = std::min(cap, n - i);
         const bool last = want_logits && (i + B == n);
@@ -611,14 +620,67 @@ void Qwen2Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
     else global_pool().parallel_for(n_out, body);
 }
 
+// Atencao causal agrupada por cabeca de KV. Tarefa = (cabeca KV, token
+// do lote): as kv_per cabecas de query do grupo leem a mesma linha K/V,
+// entao ela e carregada (e convertida de f16) UMA vez por (t, grupo),
+// nao kv_per vezes como no caminho antigo por cabeca de query. Com
+// GQA 7:1 (Qwen2.5-0.5B) isso corta a conversao f16->f32 por 7 — sem
+// isso o KV f16 sairia mais caro que o f32 no decode longo.
+// Aritmetica por cabeca de query identica a antiga (dot*scale,
+// softmax_simd sobre a linha, axpy em t crescente somando no zero):
+// em LUNA_KV_F16=0 o resultado e bit a bit o do caminho antigo; em
+// f16 so muda o arredondamento dos valores guardados.
+void Qwen2Backend::attention(int layer, const float* q, float* out,
+                             int B, int start_pos) {
+    const int hd = cfg_.head_dim;
+    const int Q = cfg_.n_heads * hd;
+    const int kv_per = cfg_.n_heads / cfg_.n_kv_heads;
+    const float scale = 1.0f / std::sqrt((float)hd);
+
+    std::fill(out, out + (size_t)B * Q, 0.f);
+    auto task = [&](int idx) {
+        const int kh = idx / B;
+        const int b = idx % B;
+        const int pos = start_pos + b;
+        const int W = pos + 1;
+        const int qh0 = kh * kv_per;
+
+        static thread_local std::vector<float> sch;  // [kv_per][W]
+        static thread_local std::vector<float> kt;   // [hd]
+        if ((int)sch.size() < kv_per * W) sch.resize((size_t)kv_per * W);
+        if ((int)kt.size() < hd) kt.resize(hd);
+
+        for (int t = 0; t <= pos; ++t) {
+            kv_.load_head(layer, t, 0, kh * hd, kt.data(), hd);
+            for (int j = 0; j < kv_per; ++j) {
+                const float* qh = q + (size_t)b * Q + (size_t)(qh0 + j) * hd;
+                sch[(size_t)j * W + t] = dot_f32_simd(qh, kt.data(), hd) * scale;
+            }
+        }
+        for (int j = 0; j < kv_per; ++j)
+            softmax_simd(sch.data() + (size_t)j * W, W);
+        for (int t = 0; t <= pos; ++t) {
+            kv_.load_head(layer, t, 1, kh * hd, kt.data(), hd);
+            for (int j = 0; j < kv_per; ++j) {
+                float* oh = out + (size_t)b * Q + (size_t)(qh0 + j) * hd;
+                axpy_simd(oh, kt.data(), sch[(size_t)j * W + t], hd);
+            }
+        }
+    };
+    const int tasks = cfg_.n_kv_heads * B;
+    // Decode (B=1) com contexto curto: acordar o pool custa mais que a
+    // atencao (limiar historico pos>=96). Lote: tasks ja e grande.
+    if (tasks >= 4 && (B > 1 || start_pos >= 96))
+        global_pool().parallel_for(tasks, task);
+    else
+        for (int i = 0; i < tasks; ++i) task(i);
+}
+
 void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool want_logits) {
     const int H = cfg_.hidden_size;
     const int Q = cfg_.n_heads * cfg_.head_dim;
     const int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    const int hd = cfg_.head_dim;
     const int FF = cfg_.intermediate_size;
-    const int kv_per = cfg_.n_heads / cfg_.n_kv_heads;
-    const float scale = 1.0f / std::sqrt((float)hd);
 
     auto deq_emb = get_dequant(emb_->type);
     if (!deq_emb) return;
@@ -655,8 +717,7 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
             }
         }
 
-        float* kc = kv_cache_.data() + (size_t)l * cfg_.max_seq_len * KV * 2;
-        float* vc = kc + (size_t)cfg_.max_seq_len * KV;
+        kv_.ensure(start + B - 1);
         for (int b = 0; b < B; ++b) {
             float* qb = bq_.data() + (size_t)b * Q;
             float* kb = bk_.data() + (size_t)b * KV;
@@ -665,28 +726,13 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
             add_bias(kb, L.bk, KV);
             add_bias(vb, L.bv, KV);
             rope(qb, kb, start + b);
-            std::memcpy(kc + (size_t)(start + b) * KV, kb, KV * sizeof(float));
-            std::memcpy(vc + (size_t)(start + b) * KV, vb, KV * sizeof(float));
+            kv_.store(l, start + b, 0, kb);
+            kv_.store(l, start + b, 1, vb);
         }
 
-        // Atencao causal: o token b enxerga t <= start+b. Todo o K/V do lote
-        // ja foi gravado acima. Cada tarefa (token, cabeca) usa um buffer
-        // de scores proprio por thread.
-        std::fill(battn_.begin(), battn_.begin() + (size_t)B * Q, 0.f);
-        auto attn_task = [&](int idx) {
-            const int b = idx / cfg_.n_heads, h = idx % cfg_.n_heads;
-            const int pos = start + b, kh = h / kv_per;
-            const float* qh = bq_.data() + (size_t)b * Q + h * hd;
-            float* oh = battn_.data() + (size_t)b * Q + h * hd;
-            static thread_local std::vector<float> sc;
-            if ((int)sc.size() < pos + 1) sc.resize(cfg_.max_seq_len);
-            for (int t = 0; t <= pos; ++t)
-                sc[t] = dot_f32_simd(qh, kc + (size_t)t * KV + kh * hd, hd) * scale;
-            softmax_simd(sc.data(), pos + 1);
-            for (int t = 0; t <= pos; ++t)
-                axpy_simd(oh, vc + (size_t)t * KV + kh * hd, sc[t], hd);
-        };
-        global_pool().parallel_for(B * cfg_.n_heads, attn_task);
+        // Atencao causal: o token b enxerga t <= start+b. Todo o K/V do
+        // lote ja foi gravado acima.
+        attention(l, bq_.data(), battn_.data(), B, start);
 
         if (L.wo) {
             matmul_batch(bpr_.data(), battn_.data(), *L.wo, Q, H, B, false);
@@ -734,7 +780,6 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
     int H = cfg_.hidden_size;
     int Q = cfg_.n_heads * cfg_.head_dim;
     int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    int hd = cfg_.head_dim;
     int FF = cfg_.intermediate_size;
 
     // 1) Embedding lookup
@@ -783,36 +828,14 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
         // 4) RoPE
         rope(q_.data(), k_.data(), pos);
 
-        // 5) Escreve no KV cache
-        float* kc = kv_cache_.data() + (size_t)l * cfg_.max_seq_len * KV * 2;
-        float* vc = kc + (size_t)cfg_.max_seq_len * KV;
-        std::memcpy(kc + (size_t)pos * KV, k_.data(), KV * sizeof(float));
-        std::memcpy(vc + (size_t)pos * KV, v_.data(), KV * sizeof(float));
+        // 5) Escreve no KV cache (f16 por padrao; ensure aloca o bloco
+        // da posicao se for a primeira vez que a conversa chega nela)
+        kv_.ensure(pos);
+        kv_.store(l, pos, 0, k_.data());
+        kv_.store(l, pos, 1, v_.data());
 
-        // 6) Attention causal com GQA
-        int kv_per = cfg_.n_heads / cfg_.n_kv_heads;
-        std::fill(attn_out_.begin(), attn_out_.end(), 0.f);
-        float scale = 1.0f / std::sqrt((float)hd);
-
-        auto attn_head = [&](int h) {
-            const int kh = h / kv_per;
-            const float* qh = q_.data() + h * hd;
-            float* oh = attn_out_.data() + h * hd;
-            // fatia propria de attn_scores_ por cabeca (sem alocar vector a
-            // cada cabeca/camada/token, e seguro pra rodar cabecas em paralelo)
-            float* sc = attn_scores_.data() + (size_t)h * cfg_.max_seq_len;
-
-            for (int t = 0; t <= pos; ++t)
-                sc[t] = dot_f32_simd(qh, kc + (size_t)t * KV + kh * hd, hd) * scale;
-
-            softmax_simd(sc, pos + 1);
-
-            for (int t = 0; t <= pos; ++t)
-                axpy_simd(oh, vc + (size_t)t * KV + kh * hd, sc[t], hd);
-        };
-        // com contexto curto o custo de acordar as threads supera o ganho
-        if (pos >= 96) global_pool().parallel_for(cfg_.n_heads, attn_head);
-        else for (int h = 0; h < cfg_.n_heads; ++h) attn_head(h);
+        // 6) Attention causal com GQA, agrupada por cabeca de KV
+        attention(l, q_.data(), attn_out_.data(), 1, pos);
 
         // 7) Output proj + residual
         if (L.wo) {

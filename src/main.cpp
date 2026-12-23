@@ -45,7 +45,7 @@ static void usage(const char* p) {
         "             sem modelo: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s auto    [-m <modelo>] [--max N] [--temp F] [--json|--grammar arq.gbnf]  (escolhe o modelo e pergunta o que voce quer)\n"
         "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N] [--json|--grammar arq.gbnf]\n"
-        "  %s agente  -m <modelo> [--pasta <dir>] \"tarefa\"  (agente local: listar/ler/buscar/hora/notas; lembrar/esquecer so com [s/N])\n"
+        "  %s agente  -m <modelo> [--pasta <dir>] [--decisao-grammar] [--rota-regra] \"tarefa\"  (agente local: listar/ler/buscar/hora/notas; lembrar/esquecer so com [s/N]; --decisao-grammar forca chamada valida ou RESPONDER; --rota-regra liga o roteador deterministico rotulado, opt-in)\n"
         "  %s ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer [arg] [--pasta <dir>]  (testa a ferramenta sem modelo)\n"
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
@@ -106,8 +106,10 @@ static void usage(const char* p) {
         "nunca sao escolhidos como modelo de linguagem — mesmo que o nome bata\n"
         "neles; valide com 'luna mmproj <arquivo>' / 'luna transcrever --inspecionar'.\n"
         "Dica: LUNA_THREADS=N ajusta quantos nucleos usar (padrao: 4 em ARM, ate 8 em PC).\n"
-        "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
-        "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
+        "      LUNA_BATCH=N tokens por lote no prefill (padrao 32, teto 128;\n"
+        "      1 = modo antigo; lote maior usa mais RAM de buffers).\n"
+        "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16\n"
+        "      (qwen2/llama/qwen3; f16 = metade da RAM do cache).\n"
         "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n"
         "      LUNA_GPU=auto | 0 | 1 liga/desliga/exige a GPU Vulkan (padrao: auto;\n"
         "      sem GPU, cai para a CPU em silencio). LUNA_GPU_CACHE=0 desliga o\n"
@@ -525,6 +527,8 @@ struct Opts {
     std::string grammar_file;
     bool  pasta_explicita = false;
     bool  agente = false;
+    bool  rota_regra = false;      // agente: roteador deterministico (opt-in)
+    bool  decisao_grammar = false; // agente: grammar GBNF no passo de decisao
     std::string host;
 };
 
@@ -545,6 +549,8 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--dir")      o.models_dir = next();
         else if (a == "--pasta")    { o.pasta = next(); o.pasta_explicita = true; }
         else if (a == "--agente")   o.agente = true;
+        else if (a == "--rota-regra") o.rota_regra = true;
+        else if (a == "--decisao-grammar") o.decisao_grammar = true;
         else if (a == "--host")     o.host = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
@@ -1625,14 +1631,38 @@ static std::string executar_com_aprovacao(const std::string& pasta,
     bool aprovado = pedir_aprovacao(pasta, nome, argumento);
     return executar_ferramenta_aprovada(pasta, nome, argumento, aprovado);
 }
+struct ResultadoExecucao { std::string texto; bool escrita_recusada_ou_falhou = false; };
+static ResultadoExecucao executar_com_aprovacao_status(const std::string& pasta,
+                                                       const std::string& nome,
+                                                       const std::string& argumento) {
+    ResultadoExecucao r;
+    if (!ferramenta_precisa_aprovacao(nome)) {
+        r.texto = executar_ferramenta(pasta, nome, argumento);
+        return r;
+    }
+    bool aprovado = pedir_aprovacao(pasta, nome, argumento);
+    r.texto = executar_ferramenta_aprovada(pasta, nome, argumento, aprovado);
+    r.escrita_recusada_ou_falhou = !aprovado ||
+        r.texto.rfind("erro", 0) == 0 || r.texto.rfind("recusado", 0) == 0;
+    return r;
+}
 static int cmd_ferramenta(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer [arg] [--pasta <dir>]\n"); return 1; }
+    if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer|rotear [arg] [--pasta <dir>]\n"); return 1; }
     Opts o; parse_opts(argc, argv, 3, o);
     // Argumento pode ter espacos sem aspas: junta tudo que nao e opcao.
     std::string arg;
     for (int i = 3; i < argc; ++i) { std::string a = argv[i];
         if (a.rfind("-", 0) == 0) { if (a == "--pasta") i++; continue; }
         if (!arg.empty()) arg += " "; arg += a; }
+    if (std::string(argv[2]) == "rotear") {
+        // So a DECISAO do roteador deterministico (sem modelo, sem executar):
+        // pra medir a rota regra separada e conferir o rotulo.
+        auto d = rotear_pedido_deterministico(arg);
+        if (d.achou) std::printf("%s:%s\n", d.nome.c_str(), d.argumento.c_str());
+        else std::printf("nenhuma:\n");
+        std::fprintf(stderr, "[rota: regra deterministica, nao foi o modelo]\n");
+        return 0;
+    }
     std::printf("%s\n", executar_com_aprovacao(o.pasta, argv[2], arg).c_str());
     return 0;
 }
@@ -1640,8 +1670,9 @@ static int cmd_agente(int argc, char** argv) {
     Opts o; o.temp = 0.0f; o.max_tokens = 160; if (!o.ctx) o.ctx = 1024;
     parse_opts(argc, argv, 2, o);
     if (o.json || !o.grammar_file.empty()) {
-        // O agente tem formato proprio de chamada de ferramenta;
-        // forcar JSON/gramatica aqui quebraria o parse dele.
+        // --json/--grammar do usuario nao valem aqui; a grammar interna de
+        // decisao (--decisao-grammar) e outra coisa: ela so restringe o
+        // passo de decisao a chamada valida ou RESPONDER.
         std::fprintf(stderr,
             "[aviso] --json/--grammar nao valem no agente; ignorando\n");
         o.json = false;
@@ -1651,27 +1682,100 @@ static int cmd_agente(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) { std::string a = argv[i];
         if (a.rfind("-",0)==0) { if (a=="-m"||a=="--pasta"||a=="--temp"||a=="--max"||a=="--ctx"||a=="--grammar") i++; continue; }
         if (!tarefa.empty()) tarefa += " "; tarefa += a; }
-    if (o.model.empty() || tarefa.empty()) { std::fprintf(stderr, "uso: luna agente -m <modelo> [--pasta <dir>] \"tarefa\"\n"); return 1; }
+    if (o.model.empty() || tarefa.empty()) { std::fprintf(stderr, "uso: luna agente -m <modelo> [--pasta <dir>] [--decisao-grammar] [--rota-regra] \"tarefa\"\n"); return 1; }
     std::string path; if (!resolve_or_report(o.model, path)) return 1;
     ChatState S; if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, false)) return 1;
     chat_init(S, false);
     std::string msg = instrucoes_agente();
+    if (o.decisao_grammar)
+        msg += "\nSe for conversa comum (sem ferramenta), responda exatamente: RESPONDER";
     std::string memoria = memoria_para_contexto(o.pasta);
     if (!memoria.empty()) msg += "\n\nNotas guardadas pelo usuario:\n" + memoria;
     msg += "\n\nTarefa: " + tarefa;
+    std::vector<std::string> chaves_feitas;
+    bool escrita_recusada = false;
+    bool rota_pendente = o.rota_regra; // roteador so no pedido original, 1x
+    std::string ultimo_resultado, ultima_chamada;
     for (int passo = 0; passo < 4; ++passo) {
-        std::string resp = chat_reply(S, msg, false, false);
-        auto c = parse_ferramenta(resp);
-        if (!c.achou) { std::printf("%s\n", resp.c_str()); return 0; }
-        std::fprintf(stderr, "[ferramenta] %s:%s\n", c.nome.c_str(), c.argumento.c_str());
+        ChamadaFerramenta c;
+        if (rota_pendente) {
+            rota_pendente = false;
+            auto d = rotear_pedido_deterministico(tarefa);
+            if (d.achou) {
+                c.achou = true; c.nome = d.nome; c.argumento = d.argumento;
+                // Rotulo honesto: regra deterministica, NAO foi o modelo.
+                std::fprintf(stderr, "[rota: regra deterministica, nao foi o modelo] %s:%s\n",
+                             c.nome.c_str(), c.argumento.c_str());
+            }
+        }
+        if (!c.achou) {
+            std::string resp;
+            if (o.decisao_grammar) {
+                S.json_mode = false;
+                S.grammar_text = gramatica_decisao_agente(o.pasta, false);
+                int max_ant = S.max_tokens; S.max_tokens = 96;
+                resp = chat_reply(S, msg, false, false);
+                S.max_tokens = max_ant; S.grammar_text.clear();
+                if (!S.grammar_note.empty())
+                    std::fprintf(stderr, "[gramatica decisao] %s\n", S.grammar_note.c_str());
+                std::string limpa = resp;
+                size_t a = limpa.find_first_not_of(" \t\r\n");
+                size_t b = limpa.find_last_not_of(" \t\r\n");
+                limpa = (a == std::string::npos) ? "" : limpa.substr(a, b - a + 1);
+                if (limpa == "RESPONDER") {
+                    // Conversa: gera livre (sem grammar) a resposta final.
+                    std::string livre = (passo == 0)
+                        ? tarefa
+                        : msg + "\nResponda agora em portugues, curto e direto.";
+                    std::string final = chat_reply(S, livre, false, false);
+                    std::printf("%s\n", corrigir_final_escrita_recusada(final, escrita_recusada).c_str());
+                    return 0;
+                }
+            } else {
+                resp = chat_reply(S, msg, false, false);
+            }
+            c = parse_ferramenta(resp);
+            if (!c.achou) {
+                std::printf("%s\n", corrigir_final_escrita_recusada(resp, escrita_recusada).c_str());
+                return 0;
+            }
+            std::fprintf(stderr, "[rota: modelo%s] %s:%s\n",
+                         o.decisao_grammar ? " + grammar de decisao" : "",
+                         c.nome.c_str(), c.argumento.c_str());
+        }
+        // Anti-repeticao: chamada identica nao reexecuta (nem [s/N] de novo).
+        if (chamada_ja_feita(chaves_feitas, c.nome, c.argumento)) {
+            std::fprintf(stderr, "[agente] chamada repetida barrada: %s:%s\n",
+                         c.nome.c_str(), c.argumento.c_str());
+            std::string saida = "Nao repeti a chamada " + c.nome + ":" + c.argumento +
+                " (ja feita nesta tarefa).";
+            if (!ultimo_resultado.empty())
+                saida += "\nUltimo resultado (" + ultima_chamada + "):\n" + ultimo_resultado;
+            std::printf("%s\n", corrigir_final_escrita_recusada(saida, escrita_recusada).c_str());
+            return 0;
+        }
+        chaves_feitas.push_back(chave_chamada(c.nome, c.argumento));
         // lembrar/esquecer param aqui e pedem [s/N] ao usuario; sem o "s",
         // nada e gravado e o modelo recebe a recusa como resultado.
-        std::string resultado = executar_com_aprovacao(o.pasta, c.nome, c.argumento);
-        msg = "Resultado da ferramenta " + c.nome + ":\n" + resultado + "\n\nTarefa original: " + tarefa + "\nResponda agora em portugues, curto e direto, usando o resultado. Nao repita a tarefa.";
+        auto exec = executar_com_aprovacao_status(o.pasta, c.nome, c.argumento);
+        if (exec.escrita_recusada_ou_falhou) escrita_recusada = true;
+        ultimo_resultado = exec.texto;
+        ultima_chamada = c.nome + ":" + c.argumento;
+        msg = "Resultado da ferramenta " + c.nome + ":\n" + exec.texto +
+              "\n\nTarefa original: " + tarefa +
+              "\nResponda agora em portugues, curto e direto, usando o resultado. Nao repita a tarefa.";
+        if (exec.escrita_recusada_ou_falhou)
+            msg += "\nATENCAO: a escrita foi recusada ou falhou; nada foi gravado nem apagado. Nao afirme que guardou ou apagou.";
+        if (o.decisao_grammar)
+            msg += "\nSe precisar de outra ferramenta, responda so a chamada; senao responda exatamente: RESPONDER";
     }
     std::fprintf(stderr, "[agente] limite de 4 passos atingido\n");
-    return 1;
+    std::string saida = "Limite de passos do agente atingido.";
+    if (!ultimo_resultado.empty())
+        saida += "\nUltimo resultado (" + ultima_chamada + "):\n" + ultimo_resultado;
+    std::printf("%s\n", corrigir_final_escrita_recusada(saida, escrita_recusada).c_str());
+    return 0;
 }
 
 // ---------- audio (frente A: WAV PCM16 + log-mel, sem modelo ainda) ----------

@@ -1,11 +1,35 @@
 #pragma once
 #include "luna/gguf.h"
 #include "luna/tokenizer.h"
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace luna {
+
+// Teto do lote de prefill (tokens processados de uma vez), fonte unica
+// pra engine e backends com lote de verdade (qwen2/llama, qwen3): antes
+// cada um parseava LUNA_BATCH por conta e todos travavam em 32, entao
+// prompt longo relia os pesos a cada 32 tokens mesmo com RAM sobrando.
+// Agora o teto e 128, mas o PADRAO continua 32: os buffers de lote sao
+// dimensionados por este valor no load, entao so quem pede
+// LUNA_BATCH=64/128 paga a RAM extra dos buffers (medido no relatorio
+// da frente performance: ~2,7 MiB a cada +32 tokens no Qwen2.5-0.5B).
+// LUNA_BATCH=1 volta ao modo antigo (1 token por vez). Valor fora da
+// faixa e preso em [1,128]; lixo nao numerico vira 0 no atoi e cai em 1
+// (comportamento historico dos tres parses antigos).
+inline int prefill_batch_cap_parse(const char* e) {
+    int v = (e && *e) ? std::atoi(e) : 32;
+    if (v < 1) v = 1;
+    if (v > 128) v = 128;
+    return v;
+}
+inline int prefill_batch_cap() {
+    static int cached = -1;
+    if (cached < 0) cached = prefill_batch_cap_parse(std::getenv("LUNA_BATCH"));
+    return cached;
+}
 
 class IArchBackend {
 public:

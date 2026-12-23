@@ -46,6 +46,11 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 namespace luna {
 
@@ -136,8 +141,7 @@ public:
         const size_t off = offset(layer, pos, which, 0);
         const size_t c = (size_t)pos / CHUNK;
         if (f16_) {
-            uint16_t* dst = chunks16_[c].data() + off;
-            for (int i = 0; i < kv_dim_; ++i) dst[i] = fp32_to_fp16(src[i]);
+            conv_f32_to_f16(chunks16_[c].data() + off, src, kv_dim_);
         } else {
             std::memcpy(chunks32_[c].data() + off, src,
                         (size_t)kv_dim_ * sizeof(float));
@@ -159,8 +163,7 @@ public:
         const size_t base = offset(layer, pos, which, off);
         const size_t c = (size_t)pos / CHUNK;
         if (f16_) {
-            const uint16_t* src = chunks16_[c].data() + base;
-            for (int i = 0; i < len; ++i) dst[i] = fp16_to_fp32(src[i]);
+            conv_f16_to_f32(dst, chunks16_[c].data() + base, len);
         } else {
             std::memcpy(dst, chunks32_[c].data() + base,
                         (size_t)len * sizeof(float));
@@ -346,6 +349,69 @@ public:
     }
 
 private:
+    // Conversao f16<->f32 vetorizada (frente performance): a escalar de
+    // gguf.h era o custo dominante da leitura do KV em f16 (medido na
+    // frente KV: varredura serial f16 varias vezes a do memcpy f32).
+    // NEON (fcvtl/fcvtn, base do AArch64 — Helio G80 incluido) e F16C
+    // (x86, despacho em runtime) convertem 8/4 por instrucao.
+    // Equivalencia: f16->f32 e exata (subnormal, inf, zero com sinal);
+    // f32->f16 arredonda pro par mais proximo, igual a fp32_to_fp16.
+    // Unica divergencia possivel: payload de NaN (o hardware preserva/
+    // canoniza diferente do escalar) — K/V NaN ja seria modelo quebrado.
+    // Teste cobre finito/inf/subnormal contra o caminho escalar.
+    static void conv_f16_to_f32(float* dst, const uint16_t* src, int n) {
+        int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; i + 8 <= n; i += 8) {
+            const float16x8_t h = vld1q_f16(src + i);
+            vst1q_f32(dst + i,     vcvt_f32_f16(vget_low_f16(h)));
+            vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(h)));
+        }
+#elif defined(__x86_64__) && defined(__GNUC__)
+        if (has_f16c()) { conv_f16_to_f32_f16c(dst, src, n); return; }
+#endif
+        for (; i < n; ++i) dst[i] = fp16_to_fp32(src[i]);
+    }
+    static void conv_f32_to_f16(uint16_t* dst, const float* src, int n) {
+        int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; i + 8 <= n; i += 8) {
+            const float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
+            const float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
+            vst1q_f16(dst + i, vcombine_f16(lo, hi));
+        }
+#elif defined(__x86_64__) && defined(__GNUC__)
+        if (has_f16c()) { conv_f32_to_f16_f16c(dst, src, n); return; }
+#endif
+        for (; i < n; ++i) dst[i] = fp32_to_fp16(src[i]);
+    }
+#if defined(__x86_64__) && defined(__GNUC__)
+    static bool has_f16c() {
+        static const bool v = __builtin_cpu_supports("f16c");
+        return v;
+    }
+    __attribute__((target("f16c")))
+    static void conv_f16_to_f32_f16c(float* dst, const uint16_t* src, int n) {
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const __m128i h = _mm_loadl_epi64((const __m128i*)(src + i));
+            _mm_storeu_ps(dst + i, _mm_cvtph_ps(h));
+        }
+        for (; i < n; ++i) dst[i] = fp16_to_fp32(src[i]);
+    }
+    __attribute__((target("f16c")))
+    static void conv_f32_to_f16_f16c(uint16_t* dst, const float* src, int n) {
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const __m128i h = _mm_cvtps_ph(
+                _mm_loadu_ps(src + i),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm_storel_epi64((__m128i*)(dst + i), h);
+        }
+        for (; i < n; ++i) dst[i] = fp32_to_fp16(src[i]);
+    }
+#endif
+
     static bool mul_ok(size_t a, size_t b, size_t* out) {
         if (a != 0 && b > SIZE_MAX / a) return false;
         *out = a * b; return true;

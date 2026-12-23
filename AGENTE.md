@@ -99,3 +99,24 @@ Repetir o bench com `LUNA_THREADS=2`, `3`, `4`, `6` pra achar o melhor no A32.
 - Sampler: correcao da frente sampler aplicada (semantica top-p
   renormalizado dentro do top-k assumida em comentario/teste, NaN de
   parametro, empate deterministico, `top_p=1` desliga o nucleo).
+
+## Grammar de decisao + roteador deterministico (opt-in, frente agente)
+- `luna agente -m <modelo> --decisao-grammar "tarefa"`: o passo de decisao
+  gera sob GBNF interna — ou chamada valida
+  (`<ferramenta>nome:arg</ferramenta>`, `ler:` so com arquivo que existe na
+  pasta, `listar:` so com subpasta que existe ou vazio, sensivel/oculto
+  fora) ou a palavra `RESPONDER` (conversa: a resposta final gera livre,
+  sem grammar). Formato garantido; a escolha continua do modelo.
+- `luna agente -m <modelo> --rota-regra "tarefa"`: roteador deterministico
+  (regras pt-BR de alta precisao) tenta primeiro no pedido original e
+  rotula `[rota: regra deterministica, nao foi o modelo]`; sem regra, o
+  modelo decide. Escrita roteada continua parando no `[s/N]`.
+  `luna ferramenta rotear "pedido"` mostra so a decisao da regra.
+- Travas sempre ligadas: chamada identica repetida nao reexecuta (nem
+  pergunta `[s/N]` de novo) e final que afirma escrita recusada/falha
+  ganha `[aviso do luna: nada foi gravado nem apagado ...]`.
+- Medicao held-out (60 casos novos selados antes de medir): regra sozinha
+  39/60 ferramenta certa, 36/60 com argumento, 1 falso positivo — bem
+  abaixo dos 76/76 na bateria que desenhou as regras (teto otimista).
+  Por isso os dois flags nascem desligados: ligar e decisao do Sergio
+  com o numero na mesa.

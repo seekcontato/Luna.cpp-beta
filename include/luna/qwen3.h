@@ -79,7 +79,11 @@ private:
     void kv_load (int layer, int pos, int which, int off, float* dst, int len);
 
     // ---- Buffers (row-major: [batch][n]) ----
-    static constexpr int MAX_BATCH = 32;
+    // Dimensionados no load por batch_cap_ (prefill_batch_cap():
+    // padrao 32, LUNA_BATCH ate 128) — o teto novo nao custa RAM
+    // pra quem nao pede lote maior.
+    static constexpr int MAX_BATCH = 128;
+    int batch_cap_ = 32;
     std::vector<float> x_, xb_, q_, k_, v_, attn_out_;
     std::vector<float> gate_, up_, ff_, down_;
     std::vector<float> logits_;

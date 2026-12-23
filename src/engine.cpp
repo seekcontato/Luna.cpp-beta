@@ -191,17 +191,10 @@ bool load_model_smart(ChatState& S, const std::string& path, bool verbose) {
 // ===========================================================================
 
 // Tamanho do lote de prefill: quantos tokens são processados de uma vez.
-// 1 = comportamento antigo (um token por vez). 32 = padrão.
-static int prefill_batch() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* e = std::getenv("LUNA_BATCH");
-        cached = (e && *e) ? std::atoi(e) : 32;
-        if (cached < 1) cached = 1;
-        if (cached > 32) cached = 32;   // = MAX_BATCH dos backends
-    }
-    return cached;
-}
+// 1 = comportamento antigo (um token por vez). 32 = padrão, teto 128
+// (LUNA_BATCH; fonte única em backend.h, a mesma que dimensiona os
+// buffers dos backends — engine e backend nunca discordam do teto).
+static int prefill_batch() { return prefill_batch_cap(); }
 
 // Processa tokens[start..end) em lotes. Com lote > 1, os pesos do modelo são
 // lidos da RAM uma vez por lote em vez de uma vez por token.

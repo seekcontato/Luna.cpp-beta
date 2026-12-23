@@ -109,28 +109,30 @@ bool Qwen3Backend::load(GgufFile& g) {
     const int FF = cfg_.intermediate_size;
     const int max_n = std::max(H, std::max(Q, FF));
 
-    // ---- Buffers: layout row-major [batch][n] ----
-    x_.assign((size_t)MAX_BATCH * H, 0.f);
-    xb_.assign((size_t)MAX_BATCH * H, 0.f);
-    q_.assign((size_t)MAX_BATCH * Q, 0.f);
-    k_.assign((size_t)MAX_BATCH * KV, 0.f);
-    v_.assign((size_t)MAX_BATCH * KV, 0.f);
-    attn_out_.assign((size_t)MAX_BATCH * Q, 0.f);
-    gate_.assign((size_t)MAX_BATCH * FF, 0.f);
-    up_.assign((size_t)MAX_BATCH * FF, 0.f);
-    ff_.assign((size_t)MAX_BATCH * FF, 0.f);
-    down_.assign((size_t)MAX_BATCH * H, 0.f);
+    // ---- Buffers: layout row-major [batch][n], batch_cap_ linhas ----
+    batch_cap_ = prefill_batch_cap();
+    const int BC = batch_cap_;
+    x_.assign((size_t)BC * H, 0.f);
+    xb_.assign((size_t)BC * H, 0.f);
+    q_.assign((size_t)BC * Q, 0.f);
+    k_.assign((size_t)BC * KV, 0.f);
+    v_.assign((size_t)BC * KV, 0.f);
+    attn_out_.assign((size_t)BC * Q, 0.f);
+    gate_.assign((size_t)BC * FF, 0.f);
+    up_.assign((size_t)BC * FF, 0.f);
+    ff_.assign((size_t)BC * FF, 0.f);
+    down_.assign((size_t)BC * H, 0.f);
     logits_.resize(cfg_.vocab_size);
     norm_w_.resize(H);
-    pr_buf_.assign((size_t)MAX_BATCH * H, 0.f);
+    pr_buf_.assign((size_t)BC * H, 0.f);
     row_buf_.resize(max_n);
     qnw_buf_.resize(cfg_.head_dim);
     knw_buf_.resize(cfg_.head_dim);
 
     // ---- Ativações int8 ----
-    qx_buf_.assign((size_t)MAX_BATCH * max_n, 0);
-    d_act_buf_.assign((size_t)MAX_BATCH * (max_n / 32), 0.f);
-    sum_qx_buf_.assign((size_t)MAX_BATCH * (max_n / 32), 0);
+    qx_buf_.assign((size_t)BC * max_n, 0);
+    d_act_buf_.assign((size_t)BC * (max_n / 32), 0.f);
+    sum_qx_buf_.assign((size_t)BC * (max_n / 32), 0);
 
     // ---- KV cache: nada alocado aqui. Cresce em blocos de 128 posições,
     //      sob demanda, conforme a conversa avança. ----
@@ -363,10 +365,11 @@ void Qwen3Backend::forward(int32_t token, int pos) {
 
 void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits) {
     if (!tokens || n <= 0) return;
-    // Os buffers de trabalho têm MAX_BATCH linhas: lotes maiores são divididos aqui,
-    // senão forward_core escreve fora deles (estouro de heap com LUNA_BATCH > 32).
-    for (int i = 0; i < n; i += MAX_BATCH) {
-        const int B = std::min(MAX_BATCH, n - i);
+    // Os buffers de trabalho têm batch_cap_ linhas (o cap do load):
+    // lotes maiores são divididos aqui, senão forward_core escreve
+    // fora deles (estouro de heap com lote > cap).
+    for (int i = 0; i < n; i += batch_cap_) {
+        const int B = std::min(batch_cap_, n - i);
         forward_core(tokens + i, B, start_pos + i, want_logits && i + B == n);
     }
 }
