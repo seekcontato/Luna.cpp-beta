@@ -5,6 +5,7 @@
 // Opções: --voz masculina|feminina  --tom HZ  --velocidade F
 //         --taxa HZ  --fonemas (só mostra a transcrição, não gera áudio)
 #include "luna/tts.h"
+#include "luna/tts_neural.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,8 @@ void uso(const char* prog) {
         "Uso:\n"
         "  %s falar \"texto\" [saida.wav] [--voz masculina|feminina]\n"
         "        [--tom HZ] [--velocidade F] [--taxa HZ] [--fonemas]\n"
+        "        [--motor formante|neural|auto] [--modelo-tts voz.onnx]\n"
+        "        [--permitir-fallback]  (auto sem neural: formante rotulado)\n"
         "Exemplo:\n"
         "  %s falar \"Olá, eu sou a Luna.\" ola.wav\n"
         "Sem saida.wav, grava em fala.wav. Voz robótica (formante), honesto:\n"
@@ -31,8 +34,9 @@ void uso(const char* prog) {
 
 int cmd_falar(int argc, char** argv) {
     OpcoesFala op;
-    std::string texto, saida;
-    bool so_fonemas = false;
+    std::string texto, saida, modelo_tts;
+    bool so_fonemas = false, permitir_fallback = false;
+    MotorTTS motor_pref = MotorTTS::Formante;  // padrão: comportamento atual
 
     int i = 1;
     if (i < argc && std::strcmp(argv[i], "falar") == 0) ++i;  // subcomando
@@ -57,6 +61,15 @@ int cmd_falar(int argc, char** argv) {
         else if (a == "--velocidade")
             op.velocidade = static_cast<float>(std::atof(valor("--velocidade")));
         else if (a == "--taxa") op.taxa_amostragem = std::atoi(valor("--taxa"));
+        else if (a == "--motor") {
+            std::string v = valor("--motor");
+            if (v == "formante") motor_pref = MotorTTS::Formante;
+            else if (v == "neural") motor_pref = MotorTTS::Neural;
+            else if (v == "auto") motor_pref = MotorTTS::Auto;
+            else { std::fprintf(stderr, "erro: --motor formante|neural|auto\n"); return 2; }
+        }
+        else if (a == "--modelo-tts") modelo_tts = valor("--modelo-tts");
+        else if (a == "--permitir-fallback") permitir_fallback = true;
         else if (!a.empty() && a[0] == '-' && a != "-") {
             std::fprintf(stderr, "erro: opção desconhecida '%s'\n", a.c_str());
             uso(argv[0]);
@@ -77,8 +90,15 @@ int cmd_falar(int argc, char** argv) {
     }
     if (saida.empty()) saida = "fala.wav";
 
-    luna::tts::SintetizadorFormante motor;
-    auto audio = motor.sintetizar(texto, op);
+    auto criado = luna::tts::criar_sintetizador(motor_pref, modelo_tts,
+                                                permitir_fallback);
+    if (!criado.motor) {
+        std::fprintf(stderr, "erro: %s\n", criado.erro.c_str());
+        return 1;  // recusa honesta: nenhum WAV, nenhum robô disfarçado
+    }
+    if (!criado.aviso.empty())
+        std::fprintf(stderr, "aviso: %s\n", criado.aviso.c_str());
+    auto audio = criado.motor->sintetizar(texto, op);
     if (audio.amostras.empty()) {
         std::fprintf(stderr, "erro: nada para falar (texto sem letras?)\n");
         return 1;
@@ -88,9 +108,9 @@ int cmd_falar(int argc, char** argv) {
         std::fprintf(stderr, "erro: %s\n", erro.c_str());
         return 1;
     }
-    std::printf("%s: %.2f s, %d Hz, motor %s (voz robótica formante)\n",
-                saida.c_str(), audio.duracao_segundos(),
-                audio.taxa_amostragem, motor.nome());
+    std::printf("%s: %.2f s, %d Hz, rota %s\n", saida.c_str(),
+                audio.duracao_segundos(), audio.taxa_amostragem,
+                criado.rota.c_str());
     return 0;
 }
 

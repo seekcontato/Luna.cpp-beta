@@ -5,6 +5,7 @@
 // em cascata (estilo Klatt) -> PCM 16 bits. Sem modelo, sem dados externos,
 // determinístico (mesmo texto = mesmo áudio), O(n) e leve p/ o A32.
 #include "luna/tts.h"
+#include "luna/tts_pos.h"
 
 #include <algorithm>
 #include <cmath>
@@ -696,6 +697,10 @@ AudioFala SintetizadorFormante::sintetizar(const std::string& texto,
         v = std::clamp(v, -1.0, 1.0);
         audio.amostras[i] = static_cast<int16_t>(std::lround(v * 32767.0));
     }
+    // DC-block + loudness consistente entre frases (ver luna/tts_pos.h):
+    // a normalização por pico acima deixava "oi" 3,3x mais alto que uma
+    // frase normal e vogal sustentada com offset DC.
+    pos_processar_fala(audio);
     return audio;
 }
 

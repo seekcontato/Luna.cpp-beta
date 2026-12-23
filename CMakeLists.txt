@@ -116,6 +116,32 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(luna_core PUBLIC Threads::Threads)
 
+# -----------------------------------------------------------------------------
+# TTS neural opcional (Piper/VITS via onnxruntime). Padrao DESLIGADO: o build
+# continua sem dependencia nova e `luna falar --motor neural` recusa com
+# motivo. Com -DLUNA_TTS_ONNXRUNTIME=ON e preciso headers+lib do onnxruntime:
+#   Termux/A32: pkg install onnxruntime   (headers em $PREFIX/include)
+#   VM/PC: tarball oficial microsoft/onnxruntime e -DONNXRUNTIME_ROOT=<pasta>
+# A voz (.onnx + .onnx.json, ex. pt_BR-faber-medium, CC0) NAO vem no repo:
+# o usuario aponta com --modelo-tts. Ver RELATORIO-INTEGRACAO-TTS.md.
+# -----------------------------------------------------------------------------
+option(LUNA_TTS_ONNXRUNTIME "TTS neural Piper via onnxruntime (opcional)" OFF)
+if(LUNA_TTS_ONNXRUNTIME)
+  find_path(ONNXRUNTIME_INCLUDE_DIR NAMES onnxruntime_cxx_api.h
+    HINTS ${ONNXRUNTIME_ROOT}/include $ENV{ONNXRUNTIME_ROOT}/include
+          $ENV{PREFIX}/include /usr/include /usr/local/include)
+  find_library(ONNXRUNTIME_LIB NAMES onnxruntime
+    HINTS ${ONNXRUNTIME_ROOT}/lib $ENV{ONNXRUNTIME_ROOT}/lib
+          $ENV{PREFIX}/lib /usr/lib /usr/local/lib)
+  if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIB)
+    message(FATAL_ERROR "LUNA_TTS_ONNXRUNTIME=ON precisa de onnxruntime (headers+lib). Termux: pkg install onnxruntime. PC: baixe o tarball oficial e passe -DONNXRUNTIME_ROOT=<pasta extraida>")
+  endif()
+  target_include_directories(luna_core PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+  target_compile_definitions(luna_core PUBLIC LUNA_TTS_ONNXRUNTIME)
+  target_link_libraries(luna_core PUBLIC ${ONNXRUNTIME_LIB})
+  message(STATUS "TTS neural: onnxruntime em ${ONNXRUNTIME_LIB}")
+endif()
+
 add_executable(luna src/main.cpp)
 target_link_libraries(luna PRIVATE luna_core)
 
@@ -136,6 +162,8 @@ if(LUNA_BUILD_TESTS)
   target_link_libraries(luna_testes_transcricao PRIVATE luna_core)
   add_executable(luna_testes_tts tests/teste_tts.cpp)
   target_link_libraries(luna_testes_tts PRIVATE luna_core)
+  add_executable(luna_testes_tts_backend tests/teste_tts_backend.cpp)
+  target_link_libraries(luna_testes_tts_backend PRIVATE luna_core)
   add_executable(luna_testes_pipeline tests/teste_pipeline.cpp)
   target_link_libraries(luna_testes_pipeline PRIVATE luna_core)
   # Encadeamento do pipeline de ponta a ponta (subprocessos):
