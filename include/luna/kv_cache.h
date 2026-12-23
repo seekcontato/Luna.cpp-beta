@@ -363,7 +363,7 @@ private:
         int i = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
         for (; i + 8 <= n; i += 8) {
-            const float16x8_t h = vld1q_f16(src + i);
+            const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(src + i));
             vst1q_f32(dst + i,     vcvt_f32_f16(vget_low_f16(h)));
             vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(h)));
         }
@@ -378,7 +378,7 @@ private:
         for (; i + 8 <= n; i += 8) {
             const float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
             const float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
-            vst1q_f16(dst + i, vcombine_f16(lo, hi));
+            vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
         }
 #elif defined(__x86_64__) && defined(__GNUC__)
         if (has_f16c()) { conv_f32_to_f16_f16c(dst, src, n); return; }
