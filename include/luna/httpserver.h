@@ -20,6 +20,15 @@ struct ServeOptions {
     // LEITURA (listar/ler/buscar/hora/notas), sandbox na pasta.
     bool agente = false;
     std::string pasta_agente;
+    // Voz no navegador: Whisper ggml (.bin) p/ POST /api/voz/transcrever
+    // (WAV PCM16 do microfone da pagina) e voz Piper (.onnx) p/
+    // POST /api/voz/falar (devolve WAV). Vazios = procura nos lugares
+    // padrao (~/Modelos/ggml-base-q5_1.bin e
+    // ~/Modelos/pt_BR-faber-medium.onnx); sem Whisper a rota recusa
+    // com o motivo, sem Piper cai no formante ROTULADO (header
+    // X-Luna-Rota), nunca disfarcado de neural.
+    std::string modelo_whisper;
+    std::string modelo_tts;
 };
 
 // Sobe um servidor HTTP minimalista (sockets puros, sem dependencia

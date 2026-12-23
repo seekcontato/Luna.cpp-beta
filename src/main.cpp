@@ -51,8 +51,10 @@ static void usage(const char* p) {
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
         "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP]\n"
-        "             [--agente --pasta <dir-dedicada>]  (API /v1 estilo OpenAI sempre;\n"
-        "             agente por rede SO LEITURA, exige LUNA_SERVE_API_KEY, padrao 127.0.0.1)\n"
+        "             [--agente --pasta <dir-dedicada>] [--whisper ggml.bin] [--modelo-tts voz.onnx]\n"
+        "             (API /v1 estilo OpenAI sempre; agente por rede SO LEITURA, exige\n"
+        "             LUNA_SERVE_API_KEY, padrao 127.0.0.1; voz no navegador: microfone\n"
+        "             transcreve e resposta fala, Whisper/Piper procurados em ~/Modelos)\n"
         "  %s bench   <modelo>             (mede tok/s; use com LUNA_THREADS=N pra achar o melhor N)\n"
         "  %s verify  <modelo> [--text T]  (confere: caminho em lote == caminho antigo?)\n"
         "  %s about   <modelo>             (quem e o modelo: nome, parametros, quantizacao, contexto)\n"
@@ -530,6 +532,8 @@ struct Opts {
     bool  rota_regra = false;      // agente: roteador deterministico (opt-in)
     bool  decisao_grammar = false; // agente: grammar GBNF no passo de decisao
     std::string host;
+    std::string modelo_whisper;   // serve: voz navegador (transcrever)
+    std::string modelo_tts;       // serve: voz navegador (falar/Piper)
 };
 
 static void parse_opts(int argc, char** argv, int start, Opts& o) {
@@ -552,6 +556,8 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--rota-regra") o.rota_regra = true;
         else if (a == "--decisao-grammar") o.decisao_grammar = true;
         else if (a == "--host")     o.host = next();
+        else if (a == "--whisper")  o.modelo_whisper = next();
+        else if (a == "--modelo-tts" || a == "--tts") o.modelo_tts = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
         else if (a == "--json")     o.json = true;
@@ -1608,6 +1614,8 @@ static int cmd_serve(int argc, char** argv) {
     // Sem --pasta explicita, pasta do agente fica vazia e o serve recusa
     // subir com --agente (nao assume "." nem "~").
     so.pasta_agente = o.pasta_explicita ? o.pasta : "";
+    so.modelo_whisper = o.modelo_whisper;
+    so.modelo_tts = o.modelo_tts;
     return run_http_server(so);
 }
 

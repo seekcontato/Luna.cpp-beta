@@ -194,6 +194,58 @@ def main():
         finally:
             chat.fechar()
 
+    # 9) push-to-talk: o início do termux-microphone-record BLOQUEIA
+    # até a gravação acabar (foi o TimeoutExpired no A32). O stub
+    # imita isso: só sai quando o -q cria o sinal de parada, e grava
+    # o arquivo nesse momento. gravar_push_to_talk tem que iniciar em
+    # segundo plano com -l, esperar o Enter e parar com -q — rápido,
+    # sem timeout e sem traceback.
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(bin_dir)
+        sinal = os.path.join(tmp, "parar")
+        log_cmds = os.path.join(tmp, "cmds.log")
+        stub_mic = os.path.join(bin_dir, "termux-microphone-record")
+        with open(stub_mic, "w") as fh:
+            fh.write("#!/usr/bin/env python3\n"
+                     "import os, sys, time\n"
+                     f"with open({log_cmds!r}, 'a') as fh:\n"
+                     "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                     "if '-q' in sys.argv:\n"
+                     f"    open({sinal!r}, 'w').write('q')\n"
+                     "    sys.exit(0)\n"
+                     "arq = sys.argv[sys.argv.index('-f') + 1]\n"
+                     "limite = float(sys.argv[sys.argv.index('-l') + 1])\n"
+                     "t0 = time.time()\n"
+                     f"while not os.path.exists({sinal!r}):\n"
+                     "    if time.time() - t0 > limite:\n"
+                     "        break\n"
+                     "    time.sleep(0.05)\n"
+                     "with open(arq, 'wb') as fh:\n"
+                     "    fh.write(b'fake-m4a' * 100)\n")
+        os.chmod(stub_mic, os.stat(stub_mic).st_mode | stat.S_IEXEC)
+        path_antigo = os.environ.get("PATH", "")
+        os.environ["PATH"] = bin_dir + os.pathsep + path_antigo
+        entradas = iter(["", ""])  # Enter começa, Enter para
+        input_antigo = __builtins__["input"] if isinstance(
+            __builtins__, dict) else __builtins__.input
+        import builtins
+        builtins.input = lambda prompt="": next(entradas)
+        try:
+            t0 = time.monotonic()
+            caminho, dur, t_soltou = cv.gravar_push_to_talk(
+                tmp, log=lambda *a: None, limite_s=30)
+            dt = time.monotonic() - t0
+        finally:
+            builtins.input = input_antigo
+            os.environ["PATH"] = path_antigo
+        with open(log_cmds) as fh:
+            cmds = fh.read()
+        checar("push-to-talk não trava no início bloqueante",
+               dt < 10 and os.path.getsize(caminho) > 0, f"{dt:.1f}s")
+        checar("push-to-talk usa -l limite e para com -q",
+               "-l 30" in cmds and "\n-q" in "\n" + cmds, repr(cmds))
+
     print(f"\n{ 'TODOS OK' if not falhas else 'FALHAS: ' + str(falhas)}")
     return 1 if falhas else 0
 

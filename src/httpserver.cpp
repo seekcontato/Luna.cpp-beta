@@ -5,6 +5,12 @@
 #include "luna/api_openai.h"
 #include "luna/agente.h"
 #include "luna/quant.h"
+#include "luna/audio.h"
+#include "luna/transcricao.h"
+#include "luna/tts.h"
+#include "luna/tts_neural.h"
+#include <fstream>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -148,6 +154,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   </label>
   <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
   <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
+  <label><input id="ouvirInput" type="checkbox" checked> ouvir respostas</label>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
   <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
   <button class="ghost" onclick="saveLast()">salvar &uacute;ltima</button>
@@ -156,6 +163,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
 <div id="log"></div>
 <div id="bar">
   <textarea id="prompt" rows="1" placeholder="Pergunta..."></textarea>
+  <button id="micBtn" class="iconbtn" onclick="toggleMic()" title="Falar (microfone)">&#x1F3A4;</button>
   <button id="stopBtn" class="danger hidden" onclick="stopGeneration()">Parar</button>
   <button id="send" onclick="send()">Enviar</button>
 </div>
@@ -504,6 +512,7 @@ async function send(promptOverride, skipUserBubble) {
           copyBtn.onclick = () => copyText(aiDiv.dataset.raw, copyBtn);
           actions.appendChild(copyBtn);
           aiDiv.appendChild(actions);
+          if (document.getElementById('ouvirInput').checked) falarResposta(ev.text);
         } else if (ev.error) {
           body.textContent = '[erro] ' + ev.error;
           statSpan.textContent = '';
@@ -524,6 +533,115 @@ async function send(promptOverride, skipUserBubble) {
   setGenerating(false);
   box.focus();
   refreshIdentity();
+}
+
+// ---- voz no navegador: microfone -> WAV 16 kHz -> /api/voz/transcrever
+// (Whisper no serve) -> send() -> /api/voz/falar (Piper) -> tocar.
+// getUserMedia exige contexto seguro: http://127.0.0.1 e localhost
+// valem; IP da rede local em http puro NAO libera o microfone.
+let micStream = null, micCtx = null, micProc = null, micChunks = [], micRate = 44100;
+let audioTocando = null;
+
+function wavPcm16(amostras, taxa) {
+  const buf = new ArrayBuffer(44 + amostras.length * 2);
+  const v = new DataView(buf);
+  const txt = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  txt(0, 'RIFF'); v.setUint32(4, 36 + amostras.length * 2, true); txt(8, 'WAVE');
+  txt(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, taxa, true);
+  v.setUint32(28, taxa * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  txt(36, 'data'); v.setUint32(40, amostras.length * 2, true);
+  for (let i = 0; i < amostras.length; i++) {
+    const s = Math.max(-1, Math.min(1, amostras[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
+  }
+  return new Blob([buf], {type: 'audio/wav'});
+}
+
+async function toggleMic() {
+  const btn = document.getElementById('micBtn');
+  if (micStream) { pararMic(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showStatus('microfone nao liberado neste endereco: abra http://127.0.0.1:' +
+      location.port + ' no proprio aparelho (IP da rede em http nao libera)', true);
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({audio: true});
+  } catch (e) {
+    showStatus('sem permissao de microfone: ' + e, true);
+    return;
+  }
+  micCtx = new (window.AudioContext || window.webkitAudioContext)();
+  micRate = micCtx.sampleRate;
+  micChunks = [];
+  const fonte = micCtx.createMediaStreamSource(micStream);
+  micProc = micCtx.createScriptProcessor(4096, 1, 1);
+  micProc.onaudioprocess = e => micChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  fonte.connect(micProc);
+  micProc.connect(micCtx.destination);
+  btn.classList.add('danger');
+  btn.textContent = '■';
+  showStatus('gravando... toque no ■ pra parar e enviar');
+}
+
+async function pararMic() {
+  const btn = document.getElementById('micBtn');
+  btn.classList.remove('danger');
+  btn.innerHTML = '&#x1F3A4;';
+  const chunks = micChunks, taxa = micRate;
+  if (micProc) micProc.disconnect();
+  if (micCtx) micCtx.close();
+  if (micStream) micStream.getTracks().forEach(t => t.stop());
+  micStream = micCtx = micProc = null; micChunks = [];
+  let total = 0;
+  chunks.forEach(c => total += c.length);
+  if (total < taxa * 0.3) { showStatus('gravacao curta demais', true); return; }
+  const tudo = new Float32Array(total);
+  let off = 0;
+  chunks.forEach(c => { tudo.set(c, off); off += c.length; });
+  // reamostra linear pra 16 kHz (o que o Whisper espera)
+  const alvo = 16000, n = Math.floor(total * alvo / taxa);
+  const saida = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const pos = i * taxa / alvo, j = Math.floor(pos), f = pos - j;
+    saida[i] = tudo[j] * (1 - f) + (tudo[j + 1] || tudo[j]) * f;
+  }
+  showStatus('transcrevendo (Whisper)...');
+  try {
+    const r = await fetchApi('/api/voz/transcrever', {
+      method: 'POST', headers: {'Content-Type': 'audio/wav'},
+      body: wavPcm16(saida, alvo)
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showStatus('transcricao: ' + (d.error || r.status), true); return; }
+    if (!d.texto) { showStatus('nao entendi nada (silencio?)', true); return; }
+    document.getElementById('prompt').value = d.texto;
+    send();
+  } catch (e) { showStatus('erro de rede na transcricao: ' + e, true); }
+}
+
+async function falarResposta(texto) {
+  const limpo = texto.replace(/[*_`#]/g, '').trim().slice(0, 900);
+  if (!limpo) return;
+  try {
+    const r = await fetchApi('/api/voz/falar', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({texto: limpo})
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      showStatus('voz: ' + (d.error || r.status), true);
+      return;
+    }
+    const rota = r.headers.get('X-Luna-Rota') || '';
+    if (rota && rota.indexOf('formante') >= 0)
+      showStatus('voz formante (robo): Piper nao achado/compilado neste build');
+    const blob = await r.blob();
+    if (audioTocando) audioTocando.pause();
+    audioTocando = new Audio(URL.createObjectURL(blob));
+    audioTocando.play().catch(e => showStatus('nao consegui tocar: ' + e, true));
+  } catch (e) { showStatus('erro de rede na voz: ' + e, true); }
 }
 
 const promptBox = document.getElementById('prompt');
@@ -662,21 +780,21 @@ static bool read_request(sock_t fd, HttpRequest& req) {
     return true;
 }
 
+static bool send_raw(sock_t fd, const std::string& data);
+
 static void send_response(sock_t fd, int status, const char* status_text,
                            const std::string& content_type, const std::string& body,
-                           bool cors = false) {  // sem CORS *: pagina e mesma origem
+                           bool cors = false,  // sem CORS *: pagina e mesma origem
+                           const std::string& extra_headers = "") {
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + status_text + "\r\n";
     resp += "Content-Type: " + content_type + "\r\n";
     resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     resp += "Connection: close\r\n";
     if (cors) resp += "Access-Control-Allow-Origin: *\r\n";
+    resp += extra_headers;
     resp += "\r\n";
     resp += body;
-#if defined(_WIN32)
-    send(fd, resp.data(), (int)resp.size(), 0);
-#else
-    send(fd, resp.data(), resp.size(), 0);
-#endif
+    send_raw(fd, resp);  // loop: WAV de voz nao pode sair cortado
 }
 
 static bool send_raw(sock_t fd, const std::string& data) {
@@ -756,6 +874,14 @@ static ServeOptions g_opts;
 static std::string g_host_ligado = "0.0.0.0";
 static std::string g_api_key;  // LUNA_SERVE_API_KEY (nunca logada)
 static std::atomic<int> g_conexoes{0};
+// Voz do navegador: Whisper e Piper carregam 1 vez (preguicoso, na
+// 1a chamada) e ficam em cache; mutex proprio serializa as duas
+// rotas sem travar o chat de texto.
+static std::mutex g_voz_mutex;
+static std::unique_ptr<stt::ITranscriptionBackend> g_whisper;
+static std::string g_whisper_erro;
+static std::unique_ptr<tts::ISintetizadorFala> g_tts;
+static std::string g_tts_rota;
 static constexpr int kMaxConexoes = 8;
 
 static long long agora_unix() { return (long long)std::time(nullptr); }
@@ -837,7 +963,8 @@ static bool origem_ok(const HttpRequest& req) {
         if (!std::isdigit((unsigned char)c) && c != '.' && c != ':') so_ip = false;
     return so_ip;
 }
-static bool legado_ok(const HttpRequest& req, sock_t fd, bool escrita) {
+static bool legado_ok(const HttpRequest& req, sock_t fd, bool escrita,
+                      bool exigir_json = true) {
     if (!g_api_key.empty() || g_opts.agente) {
         if (!auth_ok(req)) { send_erro_openai(fd, erro_auth()); return false; }
         if (!openai::host_permitido(req.host, g_host_ligado, g_opts.port)) {
@@ -850,7 +977,8 @@ static bool legado_ok(const HttpRequest& req, sock_t fd, bool escrita) {
                       "{\"error\":\"origem nao permitida (CSRF/rebinding)\"}");
         return false;
     }
-    if (escrita && req.content_type.rfind("application/json", 0) != 0) {
+    if (escrita && exigir_json &&
+        req.content_type.rfind("application/json", 0) != 0) {
         send_response(fd, 415, "Unsupported Media Type", "application/json",
                       "{\"error\":\"Content-Type deve ser application/json\"}");
         return false;
@@ -1064,7 +1192,9 @@ static void handle_identity(sock_t fd) {
         ",\"ctx_active\":" + std::to_string(g_state.backend ? context_budget(g_state) : 0) +
         ",\"turns\":" + std::to_string(g_state.history.size()) +
         ",\"branch\":" + std::to_string(g_state.branch) +
-        ",\"branches\":" + std::to_string(g_state.branch_starts.size()) + "}";
+        ",\"branches\":" + std::to_string(g_state.branch_starts.size()) +
+        ",\"voz_whisper\":" + std::string(g_opts.modelo_whisper.empty() ? "false" : "true") +
+        ",\"voz_tts\":" + std::string(g_opts.modelo_tts.empty() ? "false" : "true") + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
@@ -1277,6 +1407,134 @@ static void handle_agente(const HttpRequest& req, sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body, /*cors=*/false);
 }
 
+// ---------- voz no navegador (/api/voz/*) ----------
+// Microfone da pagina manda WAV PCM16 (a pagina grava e reamostra pra
+// 16 kHz em JS); aqui o Whisper transcreve. A resposta do chat volta
+// pra pagina, que pede /api/voz/falar e toca o WAV (Piper neural se
+// houver modelo+onnxruntime, senao formante rotulado no header).
+static bool arquivo_existe(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return f.good();
+}
+static std::string procurar_voz_padrao(std::initializer_list<const char*> nomes) {
+    for (const char* base : {"~/Modelos/", "~/models/", "./Modelos/",
+                             "./models/", "~/storage/shared/Modelos/"})
+        for (const char* nome : nomes) {
+            std::string p = expandir_home(std::string(base) + nome);
+            if (arquivo_existe(p)) return p;
+        }
+    return "";
+}
+
+static void handle_voz_transcrever(const HttpRequest& req, sock_t fd) {
+    if (req.content_type.rfind("audio/", 0) != 0) {
+        send_response(fd, 415, "Unsupported Media Type", "application/json",
+                      "{\"error\":\"Content-Type deve ser audio/wav\"}");
+        return;
+    }
+    if (g_opts.modelo_whisper.empty()) {
+        send_response(fd, 503, "Service Unavailable", "application/json",
+                      "{\"error\":\"sem modelo Whisper: suba com "
+                      "--whisper ~/Modelos/ggml-base-q5_1.bin\"}");
+        return;
+    }
+    AudioWav wav;
+    std::string err;
+    std::vector<uint8_t> bytes(req.body.begin(), req.body.end());
+    if (!decode_wav_pcm16(bytes, wav, err)) {
+        send_response(fd, 400, "Bad Request", "application/json",
+                      "{\"error\":\"audio invalido: " + json_escape(err) + "\"}");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_voz_mutex);
+    if (!g_whisper && g_whisper_erro.empty()) {
+        stt::ModelProbe probe;
+        if (!stt::sondar_modelo(g_opts.modelo_whisper, probe, err))
+            g_whisper_erro = err;
+        else if (!stt::stt_support_message(probe.arch).empty())
+            g_whisper_erro = stt::stt_support_message(probe.arch);
+        else {
+            g_whisper = stt::create_stt_backend(probe.arch);
+            if (!g_whisper || !g_whisper->load(probe, err)) {
+                g_whisper_erro = err.empty() ? "backend nao carregou" : err;
+                g_whisper.reset();
+            }
+        }
+    }
+    if (!g_whisper) {
+        send_response(fd, 503, "Service Unavailable", "application/json",
+                      "{\"error\":\"Whisper nao carregou: " +
+                      json_escape(g_whisper_erro) + "\"}");
+        return;
+    }
+    stt::AudioBuffer audio;
+    audio.sample_rate = wav.sample_rate;
+    audio.samples = wav.mono;
+    stt::TranscribeOptions opts;
+    opts.language = "pt";
+    stt::TranscribeResult r;
+    if (!g_whisper->transcribe(audio, opts, r, err)) {
+        send_response(fd, 500, "Internal Server Error", "application/json",
+                      "{\"error\":\"transcricao falhou: " +
+                      json_escape(err) + "\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"texto\":\"" + json_escape(r.text) +
+                  "\",\"idioma\":\"" + json_escape(r.language) + "\"}");
+}
+
+static std::string wav_bytes(const tts::AudioFala& audio) {
+    std::string out;
+    auto txt = [&](const char* s) { out.append(s, 4); };
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out += (char)((v >> (8 * i)) & 0xff);
+    };
+    auto u16 = [&](uint16_t v) {
+        out += (char)(v & 0xff); out += (char)((v >> 8) & 0xff);
+    };
+    uint32_t dados = (uint32_t)audio.amostras.size() * 2;
+    txt("RIFF"); u32(36 + dados); txt("WAVE");
+    txt("fmt "); u32(16); u16(1); u16(1);
+    u32((uint32_t)audio.taxa_amostragem);
+    u32((uint32_t)audio.taxa_amostragem * 2); u16(2); u16(16);
+    txt("data"); u32(dados);
+    for (int16_t s : audio.amostras) u16((uint16_t)s);
+    return out;
+}
+
+static void handle_voz_falar(const HttpRequest& req, sock_t fd) {
+    std::string texto;
+    if (!json::get_string(req.body, "texto", texto) || texto.empty()) {
+        send_response(fd, 400, "Bad Request", "application/json",
+                      "{\"error\":\"campo 'texto' obrigatorio\"}");
+        return;
+    }
+    if (texto.size() > 1200) texto.resize(1200);
+    std::lock_guard<std::mutex> lock(g_voz_mutex);
+    if (!g_tts) {
+        auto criado = tts::criar_sintetizador(
+            tts::MotorTTS::Auto, g_opts.modelo_tts,
+            /*permitir_fallback_formante=*/true);
+        if (!criado.motor) {
+            send_response(fd, 503, "Service Unavailable", "application/json",
+                          "{\"error\":\"" + json_escape(criado.erro) + "\"}");
+            return;
+        }
+        g_tts = std::move(criado.motor);
+        g_tts_rota = criado.rota;
+    }
+    tts::AudioFala audio = g_tts->sintetizar(texto, tts::OpcoesFala{});
+    if (audio.amostras.empty()) {
+        send_response(fd, 500, "Internal Server Error", "application/json",
+                      "{\"error\":\"TTS nao gerou audio\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "audio/wav", wav_bytes(audio),
+                  /*cors=*/false,
+                  "X-Luna-Rota: " + g_tts_rota + "\r\n");
+}
+
 static void handle_connection(sock_t fd) {
     HttpRequest req;
     if (read_request(fd, req)) {
@@ -1304,6 +1562,13 @@ static void handle_connection(sock_t fd) {
             handle_v1_models(req, fd);
         } else if (req.method == "POST" && path == "/v1/chat/completions") {
             handle_v1_chat(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/transcrever") {
+            // audio/wav nao e "simple request": cross-site cai no
+            // preflight sem CORS; mesma trava de origem/chave do legado.
+            if (legado_ok(req, fd, true, /*exigir_json=*/false))
+                handle_voz_transcrever(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/falar") {
+            if (legado_ok(req, fd, true)) handle_voz_falar(req, fd);
         } else if (req.method == "POST" && path == "/api/agente") {
             handle_agente(req, fd);
         } else if (req.method == "OPTIONS") {
@@ -1317,6 +1582,23 @@ static void handle_connection(sock_t fd) {
 
 int run_http_server(const ServeOptions& opts) {
     g_opts = opts;
+    // Voz do navegador sem flag nova: procura Whisper/Piper nos
+    // lugares padrao (~/Modelos/...), pra o comando de sempre ja
+    // subir com microfone funcionando.
+    g_opts.modelo_whisper = expandir_home(g_opts.modelo_whisper);
+    g_opts.modelo_tts = expandir_home(g_opts.modelo_tts);
+    if (g_opts.modelo_whisper.empty())
+        g_opts.modelo_whisper = procurar_voz_padrao(
+            {"ggml-base-q5_1.bin", "ggml-small-q5_1.bin",
+             "ggml-tiny-q5_1.bin"});
+    if (g_opts.modelo_tts.empty())
+        g_opts.modelo_tts = procurar_voz_padrao(
+            {"pt_BR-faber-medium.onnx"});
+    std::fprintf(stderr, "[serve] voz navegador: whisper=%s piper=%s\n",
+                 g_opts.modelo_whisper.empty() ? "(nao achado)"
+                                               : g_opts.modelo_whisper.c_str(),
+                 g_opts.modelo_tts.empty() ? "(nao achado, formante rotulado)"
+                                           : g_opts.modelo_tts.c_str());
     g_models_dir = opts.models_dir;
     g_state.ctx_budget = opts.ctx;
     const int port = opts.port;

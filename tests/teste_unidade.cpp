@@ -3239,6 +3239,11 @@ static void teste_httpserver() {
     CHECA(body.find("id=\"tempInput\"") != std::string::npos);
     CHECA(body.find("id=\"maxInput\"") != std::string::npos);
     CHECA(body.find("id=\"stopBtn\"") != std::string::npos);
+    // Voz no navegador: botao de microfone + captura + rotas de voz.
+    CHECA(body.find("id=\"micBtn\"") != std::string::npos);
+    CHECA(body.find("getUserMedia") != std::string::npos);
+    CHECA(body.find("/api/voz/transcrever") != std::string::npos);
+    CHECA(body.find("/api/voz/falar") != std::string::npos);
     CHECA(body.find("data-theme=\"dark\"") != std::string::npos);
     // Escape antes do markdown: a página tem o escapador e o renderizador
     // que o usa; e não tem o padrão antigo (texto cru jogado em innerHTML).
@@ -3326,6 +3331,45 @@ static void teste_httpserver() {
         CHECA(http_split(resp, st, headers, b));
         CHECA(st.find("415") != std::string::npos);
         CHECA(!fs::exists("outputs/pwned.txt"));
+    }
+    // Voz: falar devolve WAV de verdade (Piper se houver, senao
+    // formante rotulado no header); transcrever sem Whisper recusa
+    // com motivo (503), com Whisper aceita WAV de silencio (200).
+    {
+        std::string payload = "{\"texto\":\"ola Sergio\"}";
+        std::string req = "POST /api/voz/falar HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(payload.size()) + "\r\n\r\n" + payload;
+        std::string resp, headers, b;
+        CHECA(http_raw(req, porta, resp, 30000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("200") != std::string::npos);
+        CHECA(b.rfind("RIFF", 0) == 0 && b.size() > 1000);
+        CHECA(headers.find("X-Luna-Rota:") != std::string::npos);
+        // WAV PCM16 16 kHz mono de 0,5 s de silencio.
+        std::string wav = "RIFF";
+        auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) wav += (char)((v >> (8*i)) & 0xff); };
+        auto u16 = [&](uint16_t v) { wav += (char)(v & 0xff); wav += (char)(v >> 8); };
+        u32(36 + 16000); wav += "WAVEfmt "; u32(16); u16(1); u16(1);
+        u32(16000); u32(32000); u16(2); u16(16); wav += "data"; u32(16000);
+        wav.append(16000, '\0');
+        req = "POST /api/voz/transcrever HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: audio/wav\r\nContent-Length: " +
+            std::to_string(wav.size()) + "\r\n\r\n" + wav;
+        CHECA(http_raw(req, porta, resp, 60000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("200") != std::string::npos ||
+              st.find("503") != std::string::npos);
+        CHECA(b.find("\"texto\"") != std::string::npos ||
+              b.find("Whisper") != std::string::npos);
+        // Cross-site na voz tambem e recusado (CSRF).
+        req = "POST /api/voz/falar HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Origin: https://evil.example\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(payload.size()) + "\r\n\r\n" + payload;
+        CHECA(http_raw(req, porta, resp, 5000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("403") != std::string::npos);
     }
 #endif
 }

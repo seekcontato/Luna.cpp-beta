@@ -516,26 +516,74 @@ class TurnoVoz:
 
 
 # ------------------------------------------------------------- gravar ---
-def gravar_push_to_talk(pasta, log=print):
-    """Enter começa, Enter para (termux-microphone-record grava arquivo;
-    -q encerra). Devolve (caminho, segundos_gravando, t_soltou_botao)."""
+def _parar_gravacao():
+    """termux-microphone-record -q encerra a gravação em andamento.
+    Erro aqui não é fatal sozinho: quem chama confere o arquivo."""
+    try:
+        return rodar(["termux-microphone-record", "-q"], timeout=15)
+    except Exception:
+        return None
+
+
+def gravar_push_to_talk(pasta, log=print, limite_s=120):
+    """Enter começa, Enter para. Devolve (caminho, segundos, t_soltou).
+
+    Uso correto do termux-microphone-record (medido no A32 do Sergio):
+    o comando de INÍCIO bloqueia até a gravação acabar — com `-l <seg>`
+    ele espera esse limite, sem `-l` espera o padrão/infinito. Rodar o
+    início com subprocess.run(timeout=30) era o bug: estourava
+    TimeoutExpired, o prompt "Enter pra parar" nunca aparecia e o `-q`
+    nunca era mandado. O jeito certo: iniciar em SEGUNDO PLANO (Popen)
+    com `-l <limite>` como teto de segurança, esperar o Enter do
+    usuário e encerrar com um segundo comando `-q`; aí sim esperar o
+    processo de início terminar e o arquivo fechar."""
     if not shutil.which("termux-microphone-record"):
         raise ErroVoz("não achei termux-microphone-record "
                       "(Termux: pkg install termux-api, e o app "
                       "Termux:API instalado com permissão de microfone)")
     caminho = os.path.join(pasta, "gravacao.m4a")
+    if os.path.exists(caminho):
+        os.remove(caminho)
     input("Aperte Enter e fale... ")
-    r = rodar(["termux-microphone-record", "-f", caminho,
-               "-r", "16000", "-c", "1"], timeout=30)
-    if r.returncode != 0:
-        raise ErroVoz("termux-microphone-record não começou: "
-                      + (r.stderr or r.stdout).strip()[-300:])
+    # Limpa gravação presa de uma tentativa anterior (ex.: o timeout
+    # antigo matou o cliente mas o serviço pode ter seguido gravando).
+    _parar_gravacao()
+    proc = subprocess.Popen(
+        ["termux-microphone-record", "-f", caminho,
+         "-l", str(int(limite_s)), "-r", "16000", "-c", "1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     t_ini = time.monotonic()
+    # Se o início morrer na hora com erro (sem permissão, sem API),
+    # avisa já em vez de esperar o Enter à toa. Sair com código 0
+    # rápido também é aceito: em algumas versões o início retorna e
+    # quem grava é o serviço, encerrado depois pelo -q.
+    time.sleep(0.4)
+    if proc.poll() is not None and proc.returncode != 0:
+        saida, erro = proc.communicate()
+        raise ErroVoz("termux-microphone-record não começou: "
+                      + (erro or saida).strip()[-300:])
     try:
-        input("Gravando... aperte Enter pra parar. ")
-    finally:
-        rodar(["termux-microphone-record", "-q"], timeout=30)
+        input(f"Gravando (máx. {int(limite_s)}s)... "
+              "aperte Enter pra parar. ")
+    except KeyboardInterrupt:
+        _parar_gravacao()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+        raise
     t_fim = time.monotonic()
+    _parar_gravacao()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        # -q não destravou o cliente: mata o cliente (o arquivo é
+        # conferido logo abaixo; se fechou, seguimos com ele).
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
     # o arquivo fecha de forma assíncrona no Android: espera estabilizar
     ultimo = -1
     for _ in range(50):
@@ -650,6 +698,9 @@ def main(argv=None):
                     help="auto sem neural cai pro formante ROTULADO")
     ap.add_argument("--max-tokens", type=int, default=160,
                     help="teto da resposta (menor = turno mais curto)")
+    ap.add_argument("--limite-gravacao", type=int, default=120,
+                    help="teto da gravação em segundos (-l do "
+                         "termux-microphone-record; Enter para antes)")
     ap.add_argument("--player", default="auto",
                     help="auto|termux-media-player|ffplay|mpv|paplay")
     ap.add_argument("--sem-voz", action="store_true",
@@ -686,7 +737,8 @@ def main(argv=None):
                 n += 1
                 pasta = os.path.join(cfg.pasta, f"turno-{n:02d}")
                 os.makedirs(pasta, exist_ok=True)
-                caminho, dur, t_soltou = gravar_push_to_talk(pasta)
+                caminho, dur, t_soltou = gravar_push_to_talk(
+                    pasta, limite_s=max(5, args.limite_gravacao))
                 rel = um_turno(cfg, chat, caminho, t_soltou, n)
                 rel["gravacao_s"] = dur
                 relatorios.append(rel)

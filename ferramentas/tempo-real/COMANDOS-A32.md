@@ -42,7 +42,7 @@ termux-microphone-record -f ~/teste-voz.m4a -l 5
 Fala uma frase curta, tipo "qual é a capital do Brasil?". Depois:
 
 ```bash
-python3 ferramentas/tempo-real/conversa_voz.py arquivo ~/teste-voz.m4a --modelo-llm ~/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --modelo-whisper ~/Modelos/ggml-base-q5_1.bin --motor neural --modelo-tts ~/Modelos/pt_BR-faber-medium.onnx --relatorio ~/relatorio-voz.json
+python3 ferramentas/tempo-real/conversa_voz.py arquivo ~/teste-voz.m4a --modelo-llm ~/storage/shared/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --modelo-whisper ~/Modelos/ggml-base-q5_1.bin --motor neural --modelo-tts ~/Modelos/pt_BR-faber-medium.onnx --relatorio ~/relatorio-voz.json
 ```
 
 Ela transcreve, responde e fala a resposta frase a frase. Os tempos
@@ -52,7 +52,7 @@ faltam pra fechar a estimativa. Manda essa saída de volta.
 ## 5. Conversa push-to-talk (o uso de verdade)
 
 ```bash
-python3 ferramentas/tempo-real/conversa_voz.py conversa --modelo-llm ~/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --modelo-whisper ~/Modelos/ggml-base-q5_1.bin --motor neural --modelo-tts ~/Modelos/pt_BR-faber-medium.onnx --relatorio ~/relatorio-voz.json
+python3 ferramentas/tempo-real/conversa_voz.py conversa --modelo-llm ~/storage/shared/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --modelo-whisper ~/Modelos/ggml-base-q5_1.bin --motor neural --modelo-tts ~/Modelos/pt_BR-faber-medium.onnx --relatorio ~/relatorio-voz.json
 ```
 
 Como usar: Enter, fala, Enter pra parar. Ela pensa e responde
@@ -71,3 +71,39 @@ permissão de microfone a gravação não gera arquivo; sem ffmpeg o
 m4a não converte; build sem onnxruntime recusa o motor neural
 (nunca troca pra voz robô sem avisar — pra aceitar a robô rotulada,
 usa `--motor formante`).
+
+## 7. No navegador (serve com voz) — o caminho preferido
+
+Atualiza e compila (com onnxruntime, pro Piper falar de verdade):
+
+```bash
+git pull
+```
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_TTS_ONNXRUNTIME=ON
+```
+
+```bash
+cmake --build build -j$(nproc)
+```
+
+Sobe o serve (Whisper e Piper são achados sozinhos em `~/Modelos`):
+
+```bash
+./build/luna serve -m ~/storage/shared/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --port 8080 --host 127.0.0.1
+```
+
+Abre no navegador do celular: `http://127.0.0.1:8080`
+
+Toca no botão 🎤, permite o microfone, fala e toca no ■ pra parar:
+ele transcreve (Whisper), manda pro modelo e a resposta volta
+falada (Piper) se "ouvir respostas" estiver marcado. Tem que ser
+`127.0.0.1` no próprio aparelho — pelo IP da rede em http o
+navegador não libera o microfone.
+
+Nota da correção: o comando de início do
+`termux-microphone-record` bloqueia até a gravação acabar; o
+`conversa_voz.py` agora inicia em segundo plano com `-l <limite>`
+(teto, padrão 120s) e para com `-q` no segundo Enter — era isso
+que estourava o timeout de 30s antes.
