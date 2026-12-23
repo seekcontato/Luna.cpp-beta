@@ -3,11 +3,6 @@
 #include "luna/models.h"
 #include "luna/jsonlite.h"
 #include "luna/quant.h"
-#include "luna/webui.h"
-#include "luna/apikey.h"
-#include "luna/api_openai.h"
-#include "luna/custo_tokens.h"
-#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -557,7 +552,7 @@ static bool json_get_bool(const std::string& body, const std::string& key, bool&
 // corpo. Suporta só GET e POST, que é tudo que essa API precisa.
 // -----------------------------------------------------------------------------
 struct HttpRequest {
-    std::string method, path, body, auth;
+    std::string method, path, body;
 };
 
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
@@ -611,18 +606,6 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         std::string line = headers.substr(p, nl - p);
         std::string lower = line;
         for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
-        if (lower.rfind("authorization:", 0) == 0) {
-            std::string v = line.substr(14);
-            size_t b = v.find_first_not_of(" \t");
-            if (b != std::string::npos) v = v.substr(b);
-            if (v.rfind("Bearer ", 0) == 0) v = v.substr(7);
-            req.auth = v;
-        }
-        if (lower.rfind("x-api-key:", 0) == 0) {
-            std::string v = line.substr(10);
-            size_t b = v.find_first_not_of(" \t");
-            if (b != std::string::npos) req.auth = v.substr(b);
-        }
         if (lower.rfind("content-length:", 0) == 0) {
             long long v = std::atoll(line.c_str() + 15);
             if (v < 0) return false;
@@ -727,12 +710,6 @@ static void send_chunked_end(sock_t fd) {
 // chamadas concorrentes de forward() no mesmo ChatState).
 // -----------------------------------------------------------------------------
 static ChatState   g_state;
-static CalculadoraCusto g_custo;
-static long long g_req_counter = 0;
-static bool auth_ok(const HttpRequest& req) {
-    if (!apikey_existe("")) return true;  // sem chave gerada = aberto (local)
-    return apikey_verificar("", req.auth);
-}
 static std::mutex  g_mutex;
 static std::string g_models_dir;
 
@@ -804,7 +781,6 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     // Antes, "tokens" era uma estimativa (tamanho/3): a contagem real
     // já vem do callback, token a token.
     int approx_tokens = generated_tokens;
-    g_custo.registrar(g_state.identity.name, (long long)prompt.size() / 3, approx_tokens);
     // Ramificação (1.8.4): a página mostra a marca quando o turno trocou
     // de ramificação (o resumo + últimos turnos foram herdados).
     std::string branch_field = ",\"branch\":" + std::to_string(g_state.branch);
@@ -959,62 +935,6 @@ static void handle_history(sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
-static void handle_v1_models(sock_t fd) {
-    auto models = discover_models(g_models_dir);
-    std::vector<std::string> ids;
-    for (auto& m : models) if (is_runnable_model(m)) ids.push_back(m.filename);
-    send_response(fd, 200, "OK", "application/json; charset=utf-8",
-                  api_openai::build_models_response(ids, (int64_t)std::time(nullptr)));
-}
-static void handle_v1_chat(const HttpRequest& req, sock_t fd) {
-    api_openai::ChatCompletionRequest cr; std::string erro;
-    if (!api_openai::parse_chat_completion_request(req.body, cr, erro)) {
-        send_response(fd, 400, "Bad Request", "application/json", api_openai::build_error_response(erro));
-        return;
-    }
-    std::string prompt;
-    for (auto& m : cr.messages) if (m.role == "user") prompt = m.content;
-    if (prompt.empty() && !cr.messages.empty()) prompt = cr.messages.back().content;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_state.backend) {
-        send_response(fd, 503, "Service Unavailable", "application/json",
-                      api_openai::build_error_response("nenhum modelo carregado", "server_error"));
-        return;
-    }
-    if (cr.has_temperature) g_state.sampling.temperature = (float)cr.temperature;
-    g_state.sampling.repeat_penalty = 1.25f;
-    if (cr.max_tokens > 0) g_state.max_tokens = std::min(cr.max_tokens, 4096);
-    chat_init(g_state, false);
-    std::string id = api_openai::format_completion_id((uint64_t)++g_req_counter);
-    int64_t created = (int64_t)std::time(nullptr);
-    std::string model = cr.model.empty() ? g_state.identity.name : cr.model;
-    int gen = 0;
-    if (cr.stream) {
-        std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        send_raw(fd, head);
-        send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, "", "", true));
-        std::string text = chat_reply(g_state, prompt, false, false,
-            [&](const std::string& piece, int n, double) {
-                gen = n;
-                send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, piece));
-            });
-        (void)text;
-        send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, "", "stop"));
-        send_raw(fd, api_openai::build_stream_done_sse());
-    } else {
-        std::string text = chat_reply(g_state, prompt, false, false,
-            [&](const std::string&, int n, double) { gen = n; });
-        send_response(fd, 200, "OK", "application/json; charset=utf-8",
-            api_openai::build_chat_completion_response(id, created, model, text, "stop",
-                (int)prompt.size() / 3, gen));
-    }
-    g_custo.registrar(model, (long long)prompt.size() / 3, gen);
-}
-static void handle_custo(sock_t fd) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    send_response(fd, 200, "OK", "text/plain; charset=utf-8", g_custo.relatorio());
-}
-
 static void handle_connection(sock_t fd) {
     HttpRequest req;
     if (read_request(fd, req)) {
@@ -1022,18 +942,8 @@ static void handle_connection(sock_t fd) {
         size_t qm = path.find('?');
         if (qm != std::string::npos) path = path.substr(0, qm);
 
-        bool precisa_auth = path.rfind("/api/", 0) == 0 || path.rfind("/v1/", 0) == 0;
-        if (precisa_auth && !auth_ok(req)) {
-            send_response(fd, 401, "Unauthorized", "application/json",
-                          api_openai::build_error_response("chave de API ausente ou invalida", "authentication_error"));
-        } else if (req.method == "GET" && path == "/") {
-            send_response(fd, 200, "OK", "text/html; charset=utf-8", webui_html());
-        } else if (req.method == "GET" && path == "/v1/models") {
-            handle_v1_models(fd);
-        } else if (req.method == "POST" && path == "/v1/chat/completions") {
-            handle_v1_chat(req, fd);
-        } else if (req.method == "GET" && path == "/api/custo") {
-            handle_custo(fd);
+        if (req.method == "GET" && path == "/") {
+            send_response(fd, 200, "OK", "text/html; charset=utf-8", HTML_PAGE);
         } else if (req.method == "GET" && path == "/api/models") {
             handle_models(fd);
         } else if (req.method == "GET" && path == "/api/identity") {
@@ -1061,8 +971,6 @@ int run_http_server(int port, const std::string& initial_model, const std::strin
                      int ctx) {
     g_models_dir = models_dir;
     g_state.ctx_budget = ctx;
-    g_custo.carregar_config("");
-    if (apikey_existe("")) std::fprintf(stderr, "[serve] chave de API ativa: /api e /v1 exigem Authorization: Bearer <chave>\n");
 
 #if defined(_WIN32)
     WSADATA wsa;

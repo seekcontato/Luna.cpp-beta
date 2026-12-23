@@ -81,7 +81,7 @@ private:
 
     // ---- Prefill em lote: cada linha de peso e lida UMA vez para ate
     // MAX_BATCH tokens (antes: modelo inteiro relido a cada token do prompt).
-    static constexpr int MAX_BATCH = 64;  // buffers de lote dimensionados por ele
+    static constexpr int MAX_BATCH = 32;
     void forward_chunk(const int32_t* tokens, int B, int start_pos, bool want_logits);
     void quantize_act(const float* x, int B, int n_in);
     void matmul_batch(float* o, const float* x, const TensorInfo& t,

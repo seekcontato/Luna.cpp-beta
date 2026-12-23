@@ -10,24 +10,6 @@
 #include "luna/httpserver.h"
 #include "luna/embed.h"
 #include "luna/pool.h"
-#include "luna/apikey.h"
-// Pecas novas do cerebro (frentes paralelas opiniao/sono/puro): a
-// interface detecta o header em tempo de compilacao e liga o que ja
-// existe; o que ainda nao existe vira declaracao honesta no comando,
-// nunca fingimento. Ponto exato de ligacao de cada peca: ver os
-// comentarios em opiniao_texto()/dormir_texto()/resposta_sem_modelo().
-#if __has_include("luna/cerebro_opiniao.h")
-#include "luna/cerebro_opiniao.h"
-#define LUNA_CEREBRO_TEM_OPINIAO 1
-#endif
-#if __has_include("luna/cerebro_sono.h")
-#include "luna/cerebro_sono.h"
-#define LUNA_CEREBRO_TEM_SONO 1
-#endif
-#if __has_include("luna/cerebro_puro.h")
-#include "luna/cerebro_puro.h"
-#define LUNA_CEREBRO_TEM_PURO 1
-#endif
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -78,7 +60,6 @@ static void usage(const char* p) {
         "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
         "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
-        "  %s cerebro [palavras|emocao|opiniao [tema]|dormir]  (estado do cerebro, sem carregar modelo)\n"
         "  %s gpu [bench]                 (GPU Vulkan: dispositivo e disponibilidade;\n"
         "             'gpu bench' compara GPU vs CPU num matmul sintetico — ver MELHORIAS.md §17)\n"
         "\n"
@@ -93,11 +74,6 @@ static void usage(const char* p) {
         "Opcoes (run/chat/serve):\n"
         "  --ctx N        janela de contexto em tokens (padrao 2048, limitada pelo modelo)\n"
         "  --think        Qwen3: deixa o modelo pensar antes de responder (mais lento; padrao: desligado)\n"
-        "  --cerebro      liga o cerebro (memoria/emocao/gate em ~/.luna/cerebro)\n"
-        "  --galho NOME   ramificacao de contexto do cerebro p/ criar/retomar no chat\n"
-        "                 padrao: LIGADO no chat/auto-chat, desligado em run/serve\n"
-        "  --sem-cerebro  desliga o cerebro mesmo no chat (ultima flag vence)\n"
-        "  --cerebro-dir D  diretorio do cerebro (ou $LUNA_CEREBRO_DIR)\n"
         "\n"
         "<modelo> pode ser um caminho completo OU um pedaco do nome do arquivo\n"
         "(ex: \"qwen2.5-0.5b\") -- procura em ./models/ e na pasta atual.\n"
@@ -112,7 +88,7 @@ static void usage(const char* p) {
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
         "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -497,10 +473,6 @@ struct Opts {
     std::string out;
     std::string models_dir = "models";
     bool  think = false;
-    bool  cerebro = false;
-    bool  cerebro_definido = false;  // --cerebro/--sem-cerebro foi passado?
-    std::string cerebro_dir;
-    std::string galho;
     int   ctx = 0;
     float temp = 0.7f;
     int   max_tokens = 200;
@@ -524,10 +496,6 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--dir")      o.models_dir = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
-        else if (a == "--cerebro")     { o.cerebro = true;  o.cerebro_definido = true; }
-        else if (a == "--sem-cerebro") { o.cerebro = false; o.cerebro_definido = true; }
-        else if (a == "--cerebro-dir") o.cerebro_dir = next();
-        else if (a == "--galho")       o.galho = next();
         else if (a == "--help" || a == "-h") { /* tratado no main */ }
     }
 }
@@ -535,9 +503,6 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
 static void apply_opts(ChatState& S, const Opts& o) {
     S.ctx_budget = o.ctx;
     S.think = o.think;
-    S.cerebro = o.cerebro;
-    S.cerebro_dir = o.cerebro_dir;
-    S.galho_nome_opt = o.galho;
     S.sampling.temperature = o.temp;
     S.sampling.repeat_penalty = 1.25f;
     S.max_tokens = o.max_tokens;
@@ -558,9 +523,6 @@ static int run_with_model(const std::string& path, Opts& o, const std::string& p
     apply_opts(S, o);
     bool to_stdout = o.out.empty();
     if (!load_model_smart(S, path, /*verbose=*/!to_stdout)) return 1;
-    S.cerebro_origem = "run";
-    S.galho_retomar = false;  // pergunta avulsa nao retoma nem grava galho
-    cerebro_preparar(S, true);
     chat_init(S, false);
 
     std::string text = chat_reply(S, prompt, to_stdout, /*live_stats=*/true);
@@ -610,8 +572,6 @@ static int cmd_run(int argc, char** argv) {
     return run_with_model(path, o, prompt);
 }
 
-static void banner_chat(const ChatState& S);
-
 // ---------- auto ----------
 // Escolhe o modelo (lista numerada) e pergunta o que voce quer: com
 // pergunta digitada, responde uma vez (como `run`); com Enter vazio,
@@ -634,355 +594,13 @@ static int cmd_auto(int argc, char** argv) {
     if (!prompt.empty()) return run_with_model(path, o, prompt);
 
     // Enter vazio: chat com o modelo escolhido.
-    if (!o.cerebro_definido) o.cerebro = true;  // padrao no chat: ligado
     ChatState S;
     apply_opts(S, o);
     if (!load_model_smart(S, path, true)) return 1;
-    cerebro_preparar(S, true);
     chat_init(S, true);
-    banner_chat(S);
+    std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
+    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
     return chat_loop(S);
-}
-
-// ===========================================================================
-// Interface do cérebro no chat (frente interface/comandos)
-// ---------------------------------------------------------------------------
-// Cérebro LIGADO POR PADRÃO no chat (e no auto que abre chat): é no chat
-// que memória/identidade/emoção/gate fazem sentido — o modelo usa o
-// cérebro, e sem ele o chat seria só o modelo cru. `run` (pergunta única,
-// scriptável) e `serve` continuam desligados por padrão, para não gravar
-// memória de pergunta avulsa nem mudar o comportamento de script/API.
-// Quem não quer: --sem-cerebro na linha de comando (última flag vence) ou
-// /cerebro off dentro do chat. Se o diretório do cérebro não abrir,
-// cerebro_preparar() desliga sozinho e o chat segue sem ele (nunca trava).
-// Custo honesto: o bloco efêmero do cérebro sai da janela por rollback
-// (só o turno limpo é reprocessado) e o prefixo de sistema é reaproveitado
-// entre galhos — sem rebuild a cada turno. /custo e /cerebro mostram o
-// estado, e desligar é um comando.
-// ===========================================================================
-
-// resolve_any é definido mais abaixo (perto do mmproj/describe); a troca
-// de modelo em runtime (/modelo) precisa dele aqui.
-static bool resolve_any(const std::string& query, std::string& out_path,
-                        ResolveKind kind);
-
-static std::string aparar(const std::string& t) {
-    size_t a = t.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = t.find_last_not_of(" \t\r\n");
-    return t.substr(a, b - a + 1);
-}
-
-// Argumento depois do comando: arg_de("/opiniao gatos", "/opiniao") = "gatos".
-static std::string arg_de(const std::string& line, const std::string& cmd) {
-    if (line.size() <= cmd.size()) return "";
-    return aparar(line.substr(cmd.size()));
-}
-
-static bool eh_comando(const std::string& line, const std::string& cmd) {
-    return line == cmd ||
-           (line.size() > cmd.size() && line.compare(0, cmd.size(), cmd) == 0 &&
-            line[cmd.size()] == ' ');
-}
-
-static const char* kComandosChat =
-    "Comandos: /quem /cerebro [on|off] /galho [nome] /galhos /palavras /emocao "
-    "/opiniao [tema] /dormir /modelo [nome|lista|off] /custo /think on|off /clear "
-    "/temp F /max N /save arq /ramificacoes /ramificar /exit /help\n";
-
-static std::string ajuda_chat() {
-    return
-        "/quem              quem está plugado: modelo + cérebro (ou modelo desplugado)\n"
-        "/cerebro           status completo do cérebro (memória, emoção, gate, peças)\n"
-        "/cerebro on|off    liga/desliga o cérebro nesta sessão (padrão no chat: ligado;\n"
-        "                   --sem-cerebro desliga desde o início)\n"
-        "/palavras          palavras reconstruídas que o cérebro aprendeu das respostas\n"
-        "/emocao            estado emocional funcional atual (nome, intensidade, motivo)\n"
-        "/emocao lista      os 29 sentimentos da lista que nomeiam os estados\n"
-        "/opiniao           preferências/opiniões aprendidas da experiência dela\n"
-        "/opiniao <tema>    opinião dela sobre o tema (honesta se ainda não tiver)\n"
-        "/dormir            consolidação: grava memória/emoção/vocabulário agora\n"
-        "/modelo            modelo plugado agora (o cérebro continua sem modelo)\n"
-        "/modelo <nome>     pluga/troca o modelo em runtime (nome parcial ou caminho;\n"
-        "                   a conversa em memória recomeça, o cérebro não perde nada)\n"
-        "/modelo lista      modelos .gguf achados nas pastas de modelo\n"
-        "/modelo off        despluga o modelo (cérebro puro responde o que sabe)\n"
-        "/custo             calculadora de custo por tokens (local = zero; compara c/ API)\n"
-        "/custo preco E S   define preço de referência por mil tokens (entrada/saída)\n"
-        "/think on|off      Qwen3: pensamento antes da resposta\n"
-        "/galhos            ramificações de contexto do cérebro (galhos por conversa/tema)\n"
-        "/galho <nome>      cria/retoma um galho: contexto próprio, não mistura c/ outros\n"
-        "/clear             apaga a conversa do galho atual (não apaga fatos do cérebro)\n"
-        "/ramificacoes      lista as ramificações da conversa\n"
-        "/ramificar         força a troca de ramificação agora\n"
-        "/temp F /max N /save arq.txt /exit\n";
-}
-
-// --- /emocao ----------------------------------------------------------------
-static std::string emocao_texto(const cerebro::Integracao& ig, bool lista) {
-    if (lista) {
-        std::string o = "os 29 sentimentos que nomeiam os estados funcionais:\n";
-        const auto& l = cerebro::Emocao::lista29();
-        for (size_t i = 0; i < l.size(); ++i)
-            o += "  " + std::to_string(i + 1) + ". " + l[i] + "\n";
-        o += "(adoracao, desejo sexual, inveja, nojo/repulsa e romance sao so\n"
-             " vocabulario reconhecido: nunca viram estado dela.)\n";
-        return o;
-    }
-    auto est = ig.emocao.atual();
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "%.2f", est.intensidade);
-    std::string o = "emocao funcional: " + est.nome + " (intensidade " + buf + ")\n";
-    if (!est.motivo.empty()) o += "motivo: " + est.motivo + "\n";
-    o += ig.emocao.sinais() + "\n";
-    o += "(estado funcional nomeado por regra transparente, para modular o tom;\n"
-         " nao e sentimento humano. /emocao lista mostra os 29 nomes.)\n";
-    return o;
-}
-
-// --- /opiniao ---------------------------------------------------------------
-// Ligação real quando o header existe: abre a peça no MESMO diretório do
-// cérebro e lê o arquivo de preferências. O que ainda NÃO está ligado aqui
-// (é da integração/coordenador, fora desta frente): registrar sinais no
-// pos_turno (detectar_e_registrar) e injetar sinal_para_prompt no turno —
-// sem isso, /opiniao mostra o que estiver gravado e declara o limite.
-static std::string opiniao_texto(const cerebro::Integracao& ig,
-                                 const std::string& tema) {
-#ifdef LUNA_CEREBRO_TEM_OPINIAO
-    cerebro::OpiniaoAprendida op;
-    if (!op.abrir(ig.dir))
-        return "opiniao: nao consegui abrir as preferencias em '" + ig.dir + "'\n";
-    std::string o;
-    if (!tema.empty()) {
-        auto r = op.opiniao(tema);
-        o += r.texto + "\n";
-        char buf[192];
-        std::snprintf(buf, sizeof(buf),
-                      "  tema '%s': valencia %.2f, confianca %.2f, %d experiencia(s)%s\n",
-                      r.tema.c_str(), r.valencia, r.confianca, r.experiencias,
-                      r.tem ? "" : " (ainda sem opiniao formada)");
-        o += buf;
-    } else {
-        o += op.relatorio();
-        if (o.empty() || o.back() != '\n') o += "\n";
-        o += "uso: /opiniao <tema> pergunta a opiniao dela sobre um tema.\n";
-    }
-    o += "(opiniao = posicao aprendida da experiencia dela, anti-eco: a sua\n"
-         " posicao declarada nunca vira a dela. Registro de sinais por turno\n"
-         " ainda nao esta ligado na integracao -- leitura ligada, escrita nao.)\n";
-    return o;
-#else
-    (void)ig; (void)tema;
-    return "opiniao: a peca de opiniao/preferencias ainda nao esta neste build\n"
-           "(header luna/cerebro_opiniao.h ausente). Quando ela entrar, este\n"
-           "comando le as preferencias aprendidas do diretorio do cerebro.\n";
-#endif
-}
-
-// --- /dormir ----------------------------------------------------------------
-// Consolidação que já é real hoje: grava atomicamente memória, emoção e
-// vocabulário (cada peça já escreve via temporário+rename) e declara os
-// números. O sono profundo (resumo/poda/reorganização) é a peça
-// cerebro_sono da frente paralela; quando o header existir, o ponto de
-// ligação é aqui: chamar a consolidação dela ANTES deste relatório e
-// somar o resumo dela ao texto (a API dela ainda não é conhecida aqui,
-// por isso nada é chamado às cegas).
-static std::string dormir_texto(cerebro::Integracao& ig) {
-    std::string consolidacao;
-#ifdef LUNA_CEREBRO_TEM_SONO
-    {
-        cerebro::Sono sono;
-        if (sono.abrir(ig.dir)) {
-            auto r = sono.consolidar(ig.memoria);
-            consolidacao = r.relatorio();
-            if (consolidacao.empty() || consolidacao.back() != '\n') consolidacao += "\n";
-            consolidacao += sono.relatorio();
-            if (consolidacao.empty() || consolidacao.back() != '\n') consolidacao += "\n";
-        } else {
-            consolidacao = "sono: nao consegui abrir o livro do sono em '" + ig.dir +
-                           "' -- so a gravacao abaixo.\n";
-        }
-    }
-#endif
-    bool ok_mem = ig.memoria.salvar();
-    bool ok_emo = ig.emocao.salvar();
-    bool ok_voc = ig.vocab_ok && ig.vocabulario.salvar();
-#ifdef LUNA_CEREBRO_TEM_OPINIAO
-    cerebro::OpiniaoAprendida op;
-    bool ok_opi = op.abrir(ig.dir) && op.salvar();
-#else
-    bool ok_opi = false;
-#endif
-    auto est = ig.emocao.atual();
-    std::string o = "dormir: consolidacao feita agora.\n" + consolidacao;
-    o += "  memoria:    " + std::string(ok_mem ? "gravada" : "FALHOU") + " (" +
-         std::to_string(ig.memoria.total_episodios()) + " episodio(s), " +
-         std::to_string(ig.memoria.fatos().size()) + " fato(s))\n";
-    o += "  emocao:     " + std::string(ok_emo ? "gravada" : "FALHOU") + " (" +
-         est.nome + ")\n";
-    o += "  vocabulario:" + std::string(ok_voc ? " gravado" : " nao gravado") +
-         " (" + std::to_string(ig.vocabulario.total()) + " palavra(s) reconstruidas)\n";
-#ifdef LUNA_CEREBRO_TEM_OPINIAO
-    o += "  preferencias:" + std::string(ok_opi ? " gravadas" : " nao gravadas") + "\n";
-#endif
-    o += "  diretorio:  " + ig.dir + "\n";
-#ifdef LUNA_CEREBRO_TEM_SONO
-    o += "(repetido/confirmado/tema recorrente viram fato de longo prazo; o\n"
-         " esquecimento e logico -- a memoria ainda nao apaga episodio fisico.)\n";
-#else
-    o += "(sono profundo -- resumir/podar/reorganizar episodios -- e a peca\n"
-         " cerebro_sono, ainda nao neste build; isto foi so a gravacao segura\n"
-         " de tudo que o cerebro ja tinha em memoria.)\n";
-#endif
-    return o;
-}
-
-// --- /cerebro (status completo) ---------------------------------------------
-static std::string cerebro_status_texto(const ChatState& S) {
-    if (!S.cerebro_estado) {
-        return "cerebro: DESLIGADO nesta sessao.\n"
-               "  diretorio que seria usado: " +
-               cerebro::dir_padrao(S.cerebro_dir) + "\n"
-               "  ligue com /cerebro on (ou rode o chat sem --sem-cerebro:\n"
-               "  no chat o padrao e ligado). Sem cerebro, o modelo responde\n"
-               "  so com a conversa em memoria, sem lembrar de sessoes passadas.\n";
-    }
-    const cerebro::Integracao& ig = *S.cerebro_estado;
-    std::string o = cerebro::relatorio(ig);
-    o += "origem dos turnos: " + S.cerebro_origem + "\n";
-    o += "modelo plugado: " +
-         (S.backend ? S.identity.name + " (" + S.identity.arch + ")"
-                    : std::string("nenhum (desplugado; cerebro segue sozinho)")) +
-         "\n";
-    o += "pecas: memoria+identidade [ligada]  emocao [ligada]  "
-         "gate+vocabulario [ligada]\n";
-#ifdef LUNA_CEREBRO_TEM_OPINIAO
-    o += "       opiniao/preferencias [leitura ligada via /opiniao; "
-         "registro por turno pendente na integracao]\n";
-#else
-    o += "       opiniao/preferencias [ainda nao neste build]\n";
-#endif
-#ifdef LUNA_CEREBRO_TEM_SONO
-    o += "       sono/consolidacao [ligada via /dormir]\n";
-#else
-    o += "       sono/consolidacao [/dormir grava tudo; sono profundo pendente]\n";
-#endif
-#ifdef LUNA_CEREBRO_TEM_PURO
-    o += "       cerebro puro sem modelo [ligada: /modelo off e ele responde "
-         "o que sabe, honesto no resto]\n";
-#else
-    o += "       cerebro puro sem modelo [ainda nao neste build]\n";
-#endif
-    o += "comandos: /palavras /emocao /opiniao [tema] /dormir /cerebro off\n";
-    return o;
-}
-
-// --- /quem ------------------------------------------------------------------
-static std::string quem_texto(const ChatState& S) {
-    std::string o;
-    if (S.backend) {
-        o += "modelo plugado:\n" + identity_report(S);
-    } else {
-        o += "modelo: NENHUM plugado (desplugado com /modelo off).\n"
-             "  plugue com /modelo <nome> (ou /modelo lista).\n";
-    }
-    if (S.cerebro_estado) {
-        auto est = S.cerebro_estado->emocao.atual();
-        o += "cerebro: LIGADO (" + S.cerebro_estado->dir + "), " +
-             std::to_string(S.cerebro_estado->memoria.total_episodios()) +
-             " episodio(s), " +
-             std::to_string(S.cerebro_estado->memoria.fatos().size()) +
-             " fato(s), emocao funcional " + est.nome +
-             ", galho '" + (S.galho_nome.empty() ? std::string("principal") : S.galho_nome) +
-             "' (" + std::to_string(S.history.size()) + " turno(s) de contexto)"
-             " -- status completo em /cerebro\n";
-    } else {
-        o += "cerebro: desligado nesta sessao (/cerebro on liga)\n";
-    }
-    return o;
-}
-
-// --- /modelo ----------------------------------------------------------------
-// Plugar/desplugar/trocar em runtime É permitido pela engine:
-// load_model_smart() substitui gguf+backend no mesmo ChatState (é o mesmo
-// caminho do POST /api/model do serve). Limites honestos:
-//  - a conversa em memória recomeça (reset_conversation, como no serve);
-//    o cérebro (disco) não perde nada — é ele quem atravessa a troca.
-//  - se o novo modelo falhar ao carregar, o anterior JÁ foi descarregado
-//    (load_model_smart substitui no lugar): fica desplugado, cérebro
-//    intacto, e /modelo <nome> pluga de novo. Declarado na hora.
-//  - desplugado, não há geração de texto: gerar sem modelo é a peça
-//    cerebro_puro (frente paralela), ainda não ligada aqui.
-static void modelo_desplugar(ChatState& S) {
-    galho_salvar(S);
-    reset_conversation(S);
-    galho_recarregar(S);  // contexto do galho fica, mesmo sem modelo
-    S.backend.reset();
-    S.identity = ModelIdentity{};
-    S.model_path.clear();
-    S.initialized = false;
-}
-
-static std::string modelo_trocar(ChatState& S, const std::string& query) {
-    std::string path;
-    if (!resolve_any(query, path, ResolveKind::Runnable))
-        return "modelo: nao troquei nada (o atual continua plugado).\n";
-    if (path == S.model_path && S.backend)
-        return "modelo: '" + S.identity.name + "' ja esta plugado.\n";
-    std::string anterior = S.backend ? S.identity.name : "(nenhum)";
-    if (!load_model_smart(S, path, true)) {
-        // Mesmo tratamento do serve: estado limpo, sem backend meio-carregado.
-        S.backend.reset();
-        S.identity = ModelIdentity{};
-        S.model_path.clear();
-        S.tokens_seen.clear();
-        S.cached_pos = 0;
-        S.initialized = false;
-        return "modelo: FALHOU ao carregar '" + path + "' -- o anterior (" +
-               anterior + ") foi descarregado no caminho e agora nao ha\n"
-               "modelo plugado. O cerebro nao perdeu nada. Plugue com\n"
-               "/modelo <nome> (ou /modelo lista).\n";
-    }
-    galho_salvar(S);
-    reset_conversation(S);   // janela/KV são do modelo antigo
-    galho_recarregar(S);     // galho de contexto atravessa a troca
-    chat_init(S, true);
-    return "modelo trocado: " + anterior + " -> " + S.identity.name + " (" +
-           S.identity.arch + ", " + S.identity.quant + ")\n" +
-           (S.cerebro_estado
-                ? "o cerebro e o galho de contexto atravessaram a troca.\n"
-                : "cerebro desligado: a conversa recomecou do zero.\n");
-}
-
-// Sem modelo plugado, quem responde é o cérebro puro (se ligado):
-// identidade/fatos/emoção do que ele realmente sabe, "não sei" honesto
-// no resto — e o turno fica registrado na memória pela própria peça.
-static std::string resposta_sem_modelo(ChatState& S, const std::string& line) {
-#ifdef LUNA_CEREBRO_TEM_PURO
-    if (S.cerebro_estado)
-        return cerebro::responder_ou_honesto(*S.cerebro_estado, line) + "\n";
-    return "sem modelo plugado e cerebro desligado: nao sobrou quem responda.\n"
-           "/cerebro on liga o cerebro puro; /modelo <nome> pluga um modelo.\n";
-#else
-    (void)line;
-    if (S.cerebro_estado)
-        return "sem modelo plugado: o cerebro guarda memoria/emocao/palavras\n"
-               "(/cerebro, /palavras, /emocao, /dormir funcionam), mas responder\n"
-               "sem modelo e a peca cerebro_puro, ainda nao neste build.\n"
-               "Plugue um modelo com /modelo <nome> (ou /modelo lista).\n";
-    return "sem modelo plugado e cerebro desligado: nao sobrou quem responda.\n"
-           "/cerebro on ou /modelo <nome>.\n";
-#endif
-}
-
-static void banner_chat(const ChatState& S) {
-    std::printf("\n=== Luna Chat ===\n%s", quem_texto(S).c_str());
-    if (S.cerebro_estado)
-        std::printf("[cerebro] ligado (padrao no chat); /cerebro off desliga, "
-                    "--sem-cerebro ja comeca desligado.\n");
-    else
-        std::printf("[cerebro] desligado; /cerebro on liga.\n");
-    std::printf("%s\n", kComandosChat);
 }
 
 // ---------- loop do chat (compartilhado por `chat` e `auto`) ----------
@@ -997,156 +615,45 @@ static int chat_loop(ChatState& S) {
         if (line.empty()) continue;
 
         if (line == "/exit" || line == "/quit") break;
-        if (line == "/help" || line == "/ajuda") {
-            std::printf("%s\n", ajuda_chat().c_str());
+        if (line == "/help") {
+            std::printf("/quem            quem e o modelo carregado\n"
+                        "/clear           apaga a conversa atual\n"
+                        "/ramificacoes    lista as ramificacoes da conversa\n"
+                        "/ramificar       força a troca de ramificação agora\n"
+                        "/temp F /max N /save arq.txt /exit\n");
             continue;
         }
-        if (eh_comando(line, "/think")) {
-            std::string v = arg_de(line, "/think");
-            if ((v == "on" || v == "off") && S.backend) {
+        if (line.rfind("/think", 0) == 0) {
+            std::string v = line.size() > 7 ? line.substr(7) : "";
+            if (v == "on" || v == "off") {
                 S.think = (v == "on");
-                S.prefixo_valido = false;
                 S.backend->reset();
                 S.initialized = false;      // refaz a janela no novo formato
                 chat_init(S, true);
             }
-            std::printf("pensamento (<think>): %s%s\n\n", S.think ? "ligado" : "desligado",
-                        S.backend ? "" : " (sem modelo plugado)");
+            std::printf("pensamento (<think>): %s\n\n", S.think ? "ligado" : "desligado");
             continue;
         }
-        if (line == "/quem") { std::printf("%s\n", quem_texto(S).c_str()); continue; }
-        if (eh_comando(line, "/cerebro") || eh_comando(line, "/cérebro")) {
-            std::string v = arg_de(line, eh_comando(line, "/cerebro") ? "/cerebro" : "/cérebro");
-            if (v == "on" || v == "ligar") {
-                S.cerebro = true;
-                cerebro_preparar(S, true);
-                if (S.backend) { S.initialized = false; chat_init(S, true); }
-            } else if (v == "off" || v == "desligar") {
-                cerebro_desligar(S);
-                if (S.backend) chat_init(S, true);
-            } else if (!v.empty() && v != "status") {
-                std::printf("uso: /cerebro [on|off]   (sem argumento: status completo)\n\n");
-                continue;
-            }
-            std::printf("%s\n", cerebro_status_texto(S).c_str());
-            continue;
-        }
-        if (line == "/galhos") { std::printf("%s\n", galhos_report(S).c_str()); continue; }
-        if (eh_comando(line, "/galho")) {
-            std::string nome = arg_de(line, "/galho");
-            if (nome.empty()) { std::printf("%s\n", galhos_report(S).c_str()); continue; }
-            std::string msg;
-            galho_trocar(S, nome, true, msg);
-            std::printf("%s\n", msg.c_str());
-            last_reply.clear();
-            continue;
-        }
-        if (line == "/palavras") {
-            if (S.cerebro_estado) std::printf("%s\n", cerebro::palavras(*S.cerebro_estado).c_str());
-            else std::printf("cerebro desligado -- sem palavras reconstruidas. /cerebro on liga.\n\n");
-            continue;
-        }
-        if (eh_comando(line, "/emocao") || eh_comando(line, "/emoção")) {
-            if (!S.cerebro_estado) {
-                std::printf("cerebro desligado -- sem estado emocional. /cerebro on liga.\n\n");
-                continue;
-            }
-            std::string v = arg_de(line, eh_comando(line, "/emocao") ? "/emocao" : "/emoção");
-            std::printf("%s\n", emocao_texto(*S.cerebro_estado, v == "lista").c_str());
-            continue;
-        }
-        if (eh_comando(line, "/opiniao") || eh_comando(line, "/opinião")) {
-            if (!S.cerebro_estado) {
-                std::printf("cerebro desligado -- sem opinioes aprendidas. /cerebro on liga.\n\n");
-                continue;
-            }
-            std::string tema = arg_de(line, eh_comando(line, "/opiniao") ? "/opiniao" : "/opinião");
-            std::printf("%s\n", opiniao_texto(*S.cerebro_estado, tema).c_str());
-            continue;
-        }
-        if (line == "/dormir") {
-            if (!S.cerebro_estado) {
-                std::printf("cerebro desligado -- nada para consolidar. /cerebro on liga.\n\n");
-                continue;
-            }
-            std::printf("%s\n", dormir_texto(*S.cerebro_estado).c_str());
-            continue;
-        }
-        if (eh_comando(line, "/modelo")) {
-            std::string v = arg_de(line, "/modelo");
-            if (v.empty()) {
-                std::printf("%s", quem_texto(S).c_str());
-                std::printf("uso: /modelo <nome> pluga/troca, /modelo lista, /modelo off despluga\n\n");
-            } else if (v == "lista") {
-                auto models = scan_models_default();
-                std::vector<ModelEntry> rodaveis;
-                for (auto& m : models) if (is_runnable_model(m)) rodaveis.push_back(m);
-                if (rodaveis.empty()) std::printf("nenhum modelo .gguf rodavel achado nas pastas de modelo.\n\n");
-                else { print_model_list(rodaveis); std::printf("plugue com /modelo <nome-parcial>\n\n"); }
-            } else if (v == "off" || v == "desplugar" || v == "nenhum") {
-                if (!S.backend) std::printf("ja nao ha modelo plugado.\n\n");
-                else {
-                    std::string nome = S.identity.name;
-                    modelo_desplugar(S);
-                    last_reply.clear();
-                    std::printf("modelo desplugado: %s\n%s\n", nome.c_str(),
-                                S.cerebro_estado
-                                    ? "o cerebro puro assume: responde o que sabe, honesto no resto. /modelo <nome> pluga de novo."
-                                    : "cerebro desligado: nao sobrou nada em memoria. /modelo <nome> pluga de novo.");
-                }
-            } else {
-                std::printf("%s\n", modelo_trocar(S, v).c_str());
-                last_reply.clear();
-            }
-            continue;
-        }
-        if (eh_comando(line, "/custo")) {
-            std::string v = arg_de(line, "/custo");
-            if (v.rfind("preco ", 0) == 0 || v.rfind("preço ", 0) == 0) {
-                // /custo preco <entrada/mil> <saida/mil> [moeda]
-                std::string resto = aparar(v.substr(v.find(' ') + 1));
-                char* fim1 = nullptr;
-                double e = std::strtod(resto.c_str(), &fim1);
-                double sd = fim1 ? std::strtod(fim1, nullptr) : 0;
-                if (fim1 && fim1 != resto.c_str()) {
-                    PrecoTokens pr = S.custo.preco();
-                    pr.entrada_por_mil = e;
-                    pr.saida_por_mil = sd;
-                    S.custo.definir_preco(pr);
-                    std::printf(S.custo.salvar_config("")
-                                    ? "preco de referencia salvo.\n"
-                                    : "preco definido nesta sessao (nao consegui salvar).\n");
-                } else {
-                    std::printf("uso: /custo preco 0.50 1.50   (por mil tokens, entrada e saida)\n\n");
-                    continue;
-                }
-            } else if (!v.empty()) {
-                std::printf("uso: /custo   ou   /custo preco <entrada/mil> <saida/mil>\n\n");
-                continue;
-            }
-            std::printf("%s\n", S.custo.relatorio().c_str());
-            continue;
-        }
+        if (line == "/quem") { std::printf("%s\n", identity_report(S).c_str()); continue; }
         if (line == "/ramificacoes") { std::printf("%s\n", branches_report(S).c_str()); continue; }
         if (line == "/ramificar") {
-            if (!S.backend) std::printf("sem modelo plugado -- nada para ramificar\n\n");
-            else if (force_branch(S, true)) std::printf("[%s]\n\n", S.branch_note.c_str());
+            if (force_branch(S, true)) std::printf("[%s]\n\n", S.branch_note.c_str());
             else std::printf("a conversa ainda cabe na janela — nada para ramificar\n\n");
             continue;
         }
         if (line == "/clear") {
             reset_conversation(S);
-            galho_limpar(S);  // apaga turnos/resumo DESTE galho (fatos ficam)
-            if (S.backend) chat_init(S, true);
-            std::printf("conversa do galho '%s' apagada (fatos do cerebro nao foram apagados)\n\n",
-                        S.galho_nome.empty() ? "principal" : S.galho_nome.c_str());
+            chat_init(S, true);
+            std::printf("conversa apagada\n\n");
             continue;
         }
-        if (eh_comando(line, "/temp")) {
-            std::string arg = arg_de(line, "/temp");
+        if (line.rfind("/temp", 0) == 0) {
+            // c_str()+6 em "/temp" (5 chars) lia alem do fim da string; e
+            // "/temp abc" virava 0 (guloso) sem avisar. Agora valida.
+            const char* arg = line.size() > 6 ? line.c_str() + 6 : "";
             char* endp = nullptr;
-            float v = (float)std::strtod(arg.c_str(), &endp);
-            if (endp != arg.c_str() && v >= 0.f) {
+            float v = (float)std::strtod(arg, &endp);
+            if (endp != arg && v >= 0.f) {
                 S.sampling.temperature = v;
                 std::printf("temp: %.2f%s\n\n", v, v == 0.f ? " (guloso)" : "");
             } else {
@@ -1154,26 +661,16 @@ static int chat_loop(ChatState& S) {
             }
             continue;
         }
-        if (eh_comando(line, "/max")) {
-            int v = std::atoi(arg_de(line, "/max").c_str());
+        if (line.rfind("/max", 0) == 0) {
+            int v = line.size() > 5 ? std::atoi(line.c_str() + 5) : 0;
             if (v > 0) { S.max_tokens = v; std::printf("max: %d\n\n", v); }
             else std::printf("uso: /max 200\n\n");
             continue;
         }
-        if (eh_comando(line, "/save")) {
-            std::string fname = arg_de(line, "/save");
-            if (fname.empty()) fname = "resposta.txt";
+        if (line.rfind("/save", 0) == 0) {
+            std::string fname = line.size() > 6 ? line.substr(6) : "resposta.txt";
             if (last_reply.empty()) { std::printf("nada pra salvar ainda\n\n"); continue; }
             std::printf(save_text_to_file(fname, last_reply) ? "salvo em '%s'\n\n" : "nao consegui escrever em '%s'\n\n", fname.c_str());
-            continue;
-        }
-        if (!line.empty() && line[0] == '/') {
-            std::printf("comando desconhecido: %s\n%s\n", line.c_str(), kComandosChat);
-            continue;
-        }
-        if (!S.backend) {
-            std::printf("\033[32mluna > \033[0m%s\n",
-                        resposta_sem_modelo(S, line).c_str());
             continue;
         }
 
@@ -1201,13 +698,14 @@ static int cmd_chat(int argc, char** argv) {
         if (!pick_model_interactive(models, path)) return 1;
     } else if (!resolve_or_report(o.model, path)) return 1;
 
-    if (!o.cerebro_definido) o.cerebro = true;  // padrao no chat: ligado
     ChatState S;
     apply_opts(S, o);
     if (!load_model_smart(S, path, true)) return 1;
-    cerebro_preparar(S, true);
     chat_init(S, true);
-    banner_chat(S);
+
+    std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
+    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
+
     return chat_loop(S);
 }
 
@@ -1980,59 +1478,7 @@ static int cmd_serve(int argc, char** argv) {
             return 1;
         }
     }
-    if (o.cerebro) std::fprintf(stderr, "[cerebro] aviso: serve ainda nao usa o cerebro (fase 2) -- servindo sem ele\n");
     return run_http_server(o.port, path, o.models_dir, o.ctx);
-}
-
-static int cmd_chave(int argc, char** argv) {
-    if (argc >= 3 && std::string(argv[2]) == "gerar") {
-        std::string chave = apikey_gerar_e_salvar("");
-        if (chave.empty()) { std::printf("nao consegui gerar a chave\n"); return 1; }
-        std::printf("chave de API (mostrada uma unica vez, guarde agora):\n%s\n", chave.c_str());
-        std::printf("uso: Authorization: Bearer %s\n", apikey_mascara(chave).c_str());
-        return 0;
-    }
-    std::printf(apikey_existe("") ? "chave de API: ativa (hash em ~/.luna/api_key.hash)\n"
-                                   : "chave de API: nenhuma. Gere com: luna chave gerar\n");
-    return 0;
-}
-static int cmd_custo(int argc, char** argv) {
-    CalculadoraCusto c;
-    c.carregar_config("");
-    if (argc >= 5 && std::string(argv[2]) == "preco") {
-        PrecoTokens pr; pr.entrada_por_mil = std::atof(argv[3]); pr.saida_por_mil = std::atof(argv[4]);
-        if (argc >= 6) pr.moeda = argv[5];
-        c.definir_preco(pr);
-        if (!c.salvar_config("")) { std::printf("nao consegui salvar o preco\n"); return 1; }
-        std::printf("preco salvo.\n");
-    }
-    std::printf("%s", c.relatorio().c_str());
-    std::printf("uso na conversa: comando /custo no chat, GET /api/custo no serve.\n");
-    return 0;
-}
-static int cmd_cerebro(int argc, char** argv) {
-    Opts o; parse_opts(argc, argv, 2, o);
-    std::string dir = cerebro::dir_padrao(o.cerebro_dir);
-    cerebro::Integracao ig;
-    // somente leitura na pratica: abrir cria dir/arquivos versionados se faltarem
-    if (!cerebro::abrir(ig, dir, false)) { std::printf("cerebro: nao consegui abrir '%s'\n", dir.c_str()); return 1; }
-    std::string sub = argc >= 3 ? argv[2] : "";
-    if (sub == "palavras") std::printf("%s\n", cerebro::palavras(ig).c_str());
-    else if (sub == "emocao") std::printf("%s", emocao_texto(ig, argc >= 4 && std::string(argv[3]) == "lista").c_str());
-    else if (sub == "opiniao") {
-        std::string tema;
-        for (int i = 3; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--cerebro-dir") { ++i; continue; }  // valor da opcao, nao tema
-            if (a.rfind("--", 0) == 0) continue;
-            if (!tema.empty()) tema += ' ';
-            tema += a;
-        }
-        std::printf("%s", opiniao_texto(ig, tema).c_str());
-    }
-    else if (sub == "dormir") std::printf("%s", dormir_texto(ig).c_str());
-    else std::printf("%s", cerebro::relatorio(ig).c_str());
-    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -2041,7 +1487,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.9.0-beta (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.5 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "embed")                 return cmd_embed(argc, argv);
     if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
@@ -2053,9 +1499,6 @@ int main(int argc, char** argv) {
     if (cmd == "validate" && argc >= 3) return cmd_validate(argv[2]);
     if (cmd == "run")                   return cmd_run(argc, argv);
     if (cmd == "chat")                  return cmd_chat(argc, argv);
-    if (cmd == "cerebro")               return cmd_cerebro(argc, argv);
-    if (cmd == "chave")                 return cmd_chave(argc, argv);
-    if (cmd == "custo")                 return cmd_custo(argc, argv);
     if (cmd == "serve")                 return cmd_serve(argc, argv);
     if (cmd == "about")                 return cmd_about(argc, argv);
     if (cmd == "bench")                 return cmd_bench(argc, argv);

@@ -2,8 +2,6 @@
 #include "luna/gguf.h"
 #include "luna/backend.h"
 #include "luna/sampler.h"
-#include "luna/cerebro_integracao.h"
-#include "luna/custo_tokens.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,34 +55,6 @@ struct ChatState {
     std::vector<size_t>      branch_starts{0};   // history[i] onde começa cada ramificação
     std::vector<std::string> branch_summaries{""}; // resumo herdado por cada ramificação ("" na 1)
     std::string branch_note;             // marca da última troca ("", se não trocou)
-
-    // ---- cérebro (1.9.0-beta; desligado por padrão = 1.8.5 intacta) ----
-    bool cerebro = false;
-    std::string cerebro_dir;
-    std::string cerebro_origem = "chat";
-    std::unique_ptr<cerebro::Integracao> cerebro_estado;
-    bool cerebro_rebuild_pendente = false;  // legado: só fallback raro (msg gigante)
-    std::string cerebro_gate_nota;
-    // ---- ramificações de contexto do cérebro (galhos persistentes) ----
-    std::string galho_nome_opt;   // --galho <nome> (vazio = retoma o ativo)
-    bool galho_retomar = true;    // chat retoma; run avulso não
-    std::string galho_id;         // galho atual ("" = sem cérebro/sem galho)
-    std::string galho_nome;
-    // Primeira janela depois de retomar um galho: resumo+turnos têm
-    // teto de tokens próprio (retomada barata — no telefone, retomar
-    // 9 turnos custou 654 tokens / 73,7s só na abertura). Limpa no
-    // fim do primeiro turno respondido; rebuilds seguintes voltam à
-    // regra normal da janela.
-    bool galho_retomada_pendente = false;
-    // ---- reaproveitamento de prefixo/KV entre turnos e galhos ----
-    std::vector<int32_t> prefixo_ids;    // tokens do sistema já no KV
-    std::vector<float> prefixo_estado;   // estado recorrente no fim do prefixo
-    std::string prefixo_modelo;
-    bool prefixo_valido = false;
-    long long ctx_prefixo_reaproveitado = 0;  // tokens de prefixo não reprocessados
-    long long ctx_rollbacks = 0;              // blocos efêmeros retirados sem rebuild
-    long long ctx_rebuilds = 0;               // rebuilds completos de janela
-    CalculadoraCusto custo;  // calculadora de custo por tokens (local = zero)
 };
 
 // Checagem de RAM + carrega o modelo + lê a identidade dele.
@@ -130,15 +100,6 @@ std::string branches_report(const ChatState& S);
 // Esquece a conversa atual (janela + histórico em memória).
 void reset_conversation(ChatState& S);
 
-bool cerebro_preparar(ChatState& S, bool verbose);
-void cerebro_desligar(ChatState& S);
-// Galhos de contexto: troca/retoma (salva o atual antes), lista e recarrega
-// o galho atual na memória (troca de modelo não apaga o contexto).
-bool galho_trocar(ChatState& S, const std::string& nome, bool verbose, std::string& msg);
-std::string galhos_report(const ChatState& S);
-void galho_salvar(ChatState& S);
-void galho_recarregar(ChatState& S);
-void galho_limpar(ChatState& S);
 bool save_text_to_file(const std::string& path, const std::string& text);
 
 }

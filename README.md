@@ -1,18 +1,5 @@
 # luna-lite
 
-> Versão 1.9.0-beta — a luna é o cérebro (motor de referência), o modelo
-> GGUF é só um módulo de linguagem plugável: memória episódica, emoção
-> funcional nomeada, opinião aprendida, sono/consolidação, gate
-> anti-invenção, palavras reconstruídas e **ramificações de contexto
-> persistentes** (galhos por conversa/tema, retomáveis entre execuções:
-> `/galho <nome>`, `/galhos`, `--galho <nome>`; resumo + últimos turnos,
-> galhos não misturam). Cérebro ligado por padrão no chat
-> (`--sem-cerebro` desliga; dados em `~/.luna/cerebro`). O bloco efêmero
-> de sinais sai da janela por rollback (sem rebuild a cada turno) e o
-> prefixo de sistema é reaproveitado do KV entre galhos. Retomar um
-> galho é barato: últimos 4 turnos + resumo curto, teto de 224 tokens
-> de resumo/turnos na primeira janela (§33). Beta: main
-> estável continua 1.8.5 até aprovação. Ver MELHORIAS.md §27-33.
 > Versão 1.8.5 — prompt de sistema universal: um só para todos os modelos,
 > sem menção ao luna e sem o nome do modelo (ver [MELHORIAS.md](MELHORIAS.md) §26).
 > A 1.8.4 continua documentada lá (§25): ramificações — quando a conversa enche a janela de
@@ -516,7 +503,7 @@ Agora os tokens são processados **em lote** (32 por vez, ajustável):
 - o prompt do sistema é reprocessado em lote também.
 
 ```bash
-LUNA_BATCH=32 ./build/luna run modelo.gguf "..."   # força 32 (padrão: 32; prefill grande usa 64)
+LUNA_BATCH=32 ./build/luna run modelo.gguf "..."   # padrão
 LUNA_BATCH=1  ./build/luna run modelo.gguf "..."   # modo antigo (1 token/vez)
 ```
 

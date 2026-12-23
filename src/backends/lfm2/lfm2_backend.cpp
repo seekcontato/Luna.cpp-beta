@@ -417,16 +417,6 @@ void Lfm2Backend::forward_no_logits(int32_t token, int pos) {
     forward_hidden(pos, false);
 }
 
-void Lfm2Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
-    if (!tokens || n <= 0) return;
-    // Só o último token precisa de logits: a cabeça de projeção é
-    // calculada uma vez por lote, não por token do prefill.
-    for (int i = 0; i < n; ++i) {
-        if (i + 1 == n) forward(tokens[i], start_pos + i);
-        else forward_no_logits(tokens[i], start_pos + i);
-    }
-}
-
 void Lfm2Backend::forward(int32_t tid, int pos) {
     int H = cfg_.hidden_size;
 

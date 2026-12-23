@@ -38,21 +38,6 @@ public:
 
     virtual void reset() = 0;
 
-    // ---- Rollback de posição (cérebro/ramificações) ----
-    // Voltar a janela para uma posição anterior e reprocessar dali em
-    // diante (sobrescrevendo o KV) só é seguro se TODO o estado
-    // sequencial for restaurável. Atenção pura (qwen2/qwen3/gpt2): o KV
-    // é posicional e causal, sobrescrever basta — estado recorrente
-    // vazio. Híbridos com shortconv (lfm2/lfm3): o estado da convolução
-    // é sequencial e precisa de foto/restauração (conv_state_).
-    // snapshot_estado() devolve o estado recorrente atual (vazio =
-    // nenhum); restaurar_estado() o repõe. Quem usa: rollback do bloco
-    // efêmero do cérebro e reaproveitamento do prefixo entre galhos.
-    virtual std::vector<float> snapshot_estado() const { return {}; }
-    virtual void restaurar_estado(const std::vector<float>& estado) {
-        (void)estado;  // atenção pura: nada recorrente para restaurar
-    }
-
     // ---- Embeddings (1.7.0): hidden state do último token processado ----
     // Depois de forward()/forward_no_logits(), o vetor hidden final (já
     // normalizado pela norm de saída) fica disponível aqui — é o que o

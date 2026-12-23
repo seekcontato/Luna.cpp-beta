@@ -79,7 +79,7 @@ private:
     void kv_load (int layer, int pos, int which, int off, float* dst, int len);
 
     // ---- Buffers (row-major: [batch][n]) ----
-    static constexpr int MAX_BATCH = 64;  // buffers de lote dimensionados por ele
+    static constexpr int MAX_BATCH = 32;
     std::vector<float> x_, xb_, q_, k_, v_, attn_out_;
     std::vector<float> gate_, up_, ff_, down_;
     std::vector<float> logits_;
