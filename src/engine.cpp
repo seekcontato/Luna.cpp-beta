@@ -717,7 +717,8 @@ static bool grammar_token_especial(const std::string& ts, int32_t id,
 
 std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         bool stream_stdout, bool live_stats,
-                        const TokenCallback& on_token) {
+                        const TokenCallback& on_token,
+                        const std::atomic<bool>* cancelar) {
     S.branch_note.clear();   // só vale se ESTE turno trocar de ramificação
     S.grammar_note.clear();
     chat_init(S, live_stats);
@@ -811,7 +812,9 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     auto t_prev = t1;
     int gen = 0;
     std::string pending;   // bytes de um caractere UTF-8 ainda incompleto (emoji/acento partido entre tokens)
+    bool cancelado = false;
     for (int s = 0; s < S.max_tokens && pos < hard_limit; ++s) {
+        if (cancelar && cancelar->load()) { cancelado = true; break; }
         std::memcpy(logits.data(), S.backend->logits(), logits.size() * sizeof(float));
         if (usa_grammar) {
             // Máscara ANTES do sampler (penalidades/temperatura/top-k
@@ -942,11 +945,14 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     }
     if (S.think) out = strip_think(out);
 
-    // 4) guarda o turno no histórico (só em memória).
+    // 4) guarda o turno no histórico (só em memória). Cancelado no meio
+    // (barge-in): o parcial que ja foi falado entra no historico, mas a
+    // janela recompoe no proximo turno — sem <|im_end|> o KV esta aberto.
     if (!out.empty()) {
         Turn turn{user_msg_in, out};
         S.history.push_back(turn);
     }
+    if (cancelado || (cancelar && cancelar->load())) S.initialized = false;
     return out;
 }
 

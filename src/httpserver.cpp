@@ -9,6 +9,7 @@
 #include "luna/transcricao.h"
 #include "luna/tts.h"
 #include "luna/tts_neural.h"
+#include "luna/ligacao.h"
 #include <fstream>
 #include <memory>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <random>
+#include <map>
 
 #if defined(_WIN32)
   #include <winsock2.h>
@@ -35,6 +37,7 @@
   #include <netinet/tcp.h>
   #include <arpa/inet.h>
   #include <unistd.h>
+  #include <csignal>
   using sock_t = int;
   #define LUNA_INVALID_SOCK (-1)
   #define LUNA_CLOSESOCK close
@@ -134,6 +137,19 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   #prompt { flex: 1; resize: none; border-radius: 10px; border: 1px solid var(--border); background: var(--input); color: var(--text); padding: 10px 12px; font-size: 14.5px; font-family: inherit; max-height: 140px; }
   footer { padding: 6px 12px calc(8px + env(safe-area-inset-bottom, 0px)); font-size: 11.5px; color: var(--muted); text-align: center; background: var(--panel); border-top: 1px solid var(--border); }
   .hidden { display: none !important; }
+  /* ---- ligação (tempo real): painel + orbe de estado ---- */
+  #ligacaoBar { display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+    border-top: 1px solid var(--border); background: var(--panel); font-size: 13px; }
+  #ligacaoOrbe { width: 16px; height: 16px; border-radius: 50%; flex: none;
+    background: var(--muted); transition: background .2s; }
+  #ligacaoOrbe.ouvindo { background: #2fbf71; animation: ligacaoPulso 1.6s infinite; }
+  #ligacaoOrbe.pensando { background: #f5a623; animation: ligacaoPulso .7s infinite; }
+  #ligacaoOrbe.falando { background: var(--accent); animation: ligacaoPulso .45s infinite; }
+  @keyframes ligacaoPulso { 0%,100% { transform: scale(1); } 50% { transform: scale(1.35); } }
+  #ligacaoEstado { color: var(--muted); min-width: 0; }
+  #ligacaoParcial { flex: 1; min-width: 0; color: var(--text); font-style: italic;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #ligacaoBar label { color: var(--muted); display: flex; align-items: center; gap: 4px; }
   @media (min-width: 700px) { .msg { max-width: 75%; } #log { padding: 16px 24px; } }
 </style>
 </head>
@@ -161,6 +177,13 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
 </div>
 <div id="status" class="hidden"></div>
 <div id="log"></div>
+<div id="ligacaoBar">
+  <span id="ligacaoOrbe"></span>
+  <button id="ligacaoBtn" onclick="alternarLigacao()">&#x1F4DE; Ligar</button>
+  <span id="ligacaoEstado">ligação desligada</span>
+  <span id="ligacaoParcial"></span>
+  <label title="Mostrar a transcrição enquanto você fala (desligado por padrão: cada parcial é um Whisper inteiro e pesa no aparelho)"><input id="ligacaoParcialChk" type="checkbox" onchange="ligacao.setParcial(this.checked)"> parcial</label>
+</div>
 <div id="bar">
   <textarea id="prompt" rows="1" placeholder="Pergunta..."></textarea>
   <button id="micBtn" class="iconbtn" onclick="toggleMic()" title="Falar (microfone)">&#x1F3A4;</button>
@@ -644,6 +667,864 @@ async function falarResposta(texto) {
   } catch (e) { showStatus('erro de rede na voz: ' + e, true); }
 }
 
+// ===== cliente de ligação (frentes-ligacao/cliente/ligacao.js) =====
+// ligacao.js — cliente de ligação (tempo real) do luna-lite no navegador.
+//
+// NÃO é push-to-talk: ao ligar, o microfone fica aberto o tempo todo,
+// um VAD de energia adaptativo detecta início/fim de fala, a frase vai
+// pro Whisper (/api/voz/transcrever), a resposta vem em streaming
+// (/api/generate, NDJSON), cada frase completa vai pro Piper
+// (/api/voz/falar) e toca numa fila sem gap. Se a pessoa falar por cima
+// (barge-in), o áudio para na hora e os fetch em voo são abortados.
+//
+// Este arquivo é a fonte única: o patch do httpserver.cpp embute este
+// mesmo texto na página (ver gerar-patch.py). A lógica pura (VAD, fila,
+// divisor de frases, WAV, reamostragem) não depende de DOM e é testada
+// em Node (testes-ligacao.js); a parte de navegador fica no fim e só
+// roda se houver window/document.
+//
+// Protocolo: usa as rotas que já existem. Duas rotas NOVAS são apenas
+// PROPOSTAS (ver PROTOCOLO.md) e o cliente funciona sem elas:
+//   POST /api/ligacao/transcrever-parcial  (WAV parcial -> {texto})
+//   POST /api/ligacao/cancelar             ({sessao, turno})
+// Sem a primeira, a parcial cai pra rota legada com intervalo maior;
+// sem a segunda, o cancelamento é só abortar o fetch (o servidor pode
+// continuar gerando até o próximo token falhar ao enviar — limite
+// conhecido do handle_generate atual).
+(function (global) {
+  'use strict';
+
+  // ------------------------------------------------------------------
+  // Utilidades puras
+  // ------------------------------------------------------------------
+
+  function rms(amostras) {
+    if (!amostras.length) return 0;
+    let soma = 0;
+    for (let i = 0; i < amostras.length; i++) soma += amostras[i] * amostras[i];
+    return Math.sqrt(soma / amostras.length);
+  }
+
+  // Reamostra pra taxa alvo. Na descida (ex.: 48k -> 16k) usa média da
+  // janela (filtro caixa simples) em vez de só pegar 1 amostra a cada 3:
+  // menos aliasing pro Whisper, custo desprezível.
+  function reamostrar(amostras, taxaOrigem, taxaAlvo) {
+    if (taxaOrigem === taxaAlvo) return Float32Array.from(amostras);
+    const n = Math.floor(amostras.length * taxaAlvo / taxaOrigem);
+    const saida = new Float32Array(n);
+    const passo = taxaOrigem / taxaAlvo;
+    for (let i = 0; i < n; i++) {
+      const ini = i * passo;
+      if (passo > 1) {
+        const fim = Math.min(amostras.length, ini + passo);
+        let soma = 0, conta = 0;
+        for (let j = Math.floor(ini); j < fim; j++) { soma += amostras[j]; conta++; }
+        saida[i] = conta ? soma / conta : 0;
+      } else {
+        const j = Math.floor(ini), f = ini - j;
+        const a = amostras[j] || 0, b = amostras[j + 1] !== undefined ? amostras[j + 1] : a;
+        saida[i] = a * (1 - f) + b * f;
+      }
+    }
+    return saida;
+  }
+
+  // WAV PCM16 mono (mesmo formato que /api/voz/transcrever já aceita).
+  function wavPcm16Bytes(amostras, taxa) {
+    const buf = new ArrayBuffer(44 + amostras.length * 2);
+    const v = new DataView(buf);
+    const txt = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    txt(0, 'RIFF'); v.setUint32(4, 36 + amostras.length * 2, true); txt(8, 'WAVE');
+    txt(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true); v.setUint32(24, taxa, true);
+    v.setUint32(28, taxa * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    txt(36, 'data'); v.setUint32(40, amostras.length * 2, true);
+    for (let i = 0; i < amostras.length; i++) {
+      const s = Math.max(-1, Math.min(1, amostras[i]));
+      v.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
+    }
+    return new Uint8Array(buf);
+  }
+
+  function limparParaFala(texto) {
+    return texto
+      .replace(/```[\s\S]*?```/g, ' ')          // bloco de código não se lê em voz alta
+      .replace(/`([^`]*)`/g, '$1')
+      .replace(/[*_#>|]/g, '')
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')  // link markdown -> só o texto
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Extrai frases completas de um buffer que cresce (stream do LLM).
+  // Frase curta demais ("Oi.") espera a próxima pra não picar o Piper
+  // em pedidos minúsculos — a menos que seja o fim (final=true).
+  // Não corta decimal (3.14) nem reticências no meio.
+  function extrairFrases(buffer, final) {
+    const frases = [];
+    let resto = buffer;
+    const MIN = 14;   // caracteres mínimos pra valer um pedido de TTS
+    const MAX = 320;  // acima disso corta na vírgula/espaço mais perto
+    function acharCorte(desde) {
+      for (let i = desde; i < resto.length; i++) {
+        const c = resto[i];
+        if (c === '\n') return i + 1;
+        if (c === '.' || c === '!' || c === '?' || c === '…') {
+          const antes = resto[i - 1] || '', depois = resto[i + 1];
+          if (c === '.' && /\d/.test(antes) && depois !== undefined && /\d/.test(depois)) continue;
+          if (depois === '.') continue; // reticências: espera o último ponto
+          if (depois === undefined && !final) return -1; // pode vir mais texto colado
+          if (depois !== undefined && !/\s/.test(depois)) continue;
+          return i + 1;
+        }
+      }
+      return -1;
+    }
+    while (true) {
+      let corte = acharCorte(0);
+      // Frase curta demais ("Oi.") junta com a seguinte num pedido só.
+      while (corte > 0 && !final && resto.slice(0, corte).trim().length < MIN) {
+        const proximo = acharCorte(corte);
+        if (proximo < 0) { corte = -1; break; }
+        corte = proximo;
+      }
+      if (corte < 0 && resto.length > MAX) {
+        const janela = resto.slice(0, MAX);
+        corte = Math.max(janela.lastIndexOf(', '), janela.lastIndexOf('; '),
+                         janela.lastIndexOf(' '));
+        if (corte > 40) corte += 1; else corte = -1;
+      }
+      if (corte < 0) break;
+      const frase = resto.slice(0, corte).trim();
+      if (frase) frases.push(frase);
+      resto = resto.slice(corte).replace(/^\s+/, '');
+      if (!resto) break;
+    }
+    if (final && resto.trim()) { frases.push(resto.trim()); resto = ''; }
+    return { frases: frases, resto: resto };
+  }
+
+  // ------------------------------------------------------------------
+  // VAD de energia adaptativo, com histerese.
+  //
+  // Alimente com feedFrame(rmsDoQuadro, duracaoMs). Devolve eventos:
+  //   {tipo:'inicio'}                    fala confirmada (após onsetMs)
+  //   {tipo:'fim', falaMs, motivo}       silêncio >= endpointMs (ou teto)
+  //   {tipo:'descartado', falaMs}        ruído curto demais p/ ser fala
+  //
+  // Piso de ruído: EMA assimétrica só fora de fala — desce rápido,
+  // sobe devagar, pra uma fala que começa não virar "ruído de fundo".
+  // Limiar de entrada > limiar de saída (histerese): entre os dois, o
+  // estado não muda, então a voz não picota nas sílabas fracas.
+  // ganhoLimiar > 1 durante a reprodução (barge-in): o vazamento do
+  // alto-falante no mic precisa ser mais forte pra interromper, mesmo
+  // com echoCancellation ligado (que nem todo aparelho honra).
+  // ------------------------------------------------------------------
+  function Vad(opcoes) {
+    const o = opcoes || {};
+    this.endpointMs = o.endpointMs || 700;      // silêncio que fecha a frase (600–800)
+    this.onsetMs = o.onsetMs || 60;             // voz contínua p/ confirmar início
+    this.minFalaMs = o.minFalaMs || 250;        // abaixo disso é clique/ruído
+    this.maxFalaMs = o.maxFalaMs || 30000;      // teto de uma frase
+    this.fatorEntrada = o.fatorEntrada || 3.0;  // x piso de ruído
+    this.fatorSaida = o.fatorSaida || 1.8;
+    this.minEntrada = o.minEntrada || 0.012;    // RMS mínimo absoluto (sala quieta)
+    this.minSaida = o.minSaida || 0.007;
+    this.ganhoLimiar = 1;                       // >1 enquanto a Luna fala
+    this.pisoRuido = o.pisoInicial || 0.004;
+    this.estado = 'silencio';                   // silencio | candidato | fala
+    this._minNivel = Infinity; this._maxNivel = 0; this._somaNivel = 0; this._quadrosFala = 0;
+    this.candidatoMs = 0;
+    this.falaMs = 0;
+    this.silencioMs = 0;
+  }
+  Vad.prototype.limiares = function () {
+    const entrada = Math.max(this.minEntrada, this.pisoRuido * this.fatorEntrada) * this.ganhoLimiar;
+    let saida = Math.max(this.minSaida, this.pisoRuido * this.fatorSaida) * this.ganhoLimiar;
+    if (saida >= entrada) saida = entrada * 0.6; // histerese garantida
+    return { entrada: entrada, saida: saida };
+  };
+  Vad.prototype.feedFrame = function (nivel, durMs) {
+    const eventos = [];
+    const lim = this.limiares();
+    if (this.estado === 'silencio' || this.estado === 'candidato') {
+      // Aprende o fundo só quando não é voz provável.
+      if (nivel < lim.entrada) {
+        const alfa = nivel < this.pisoRuido ? 0.30 : 0.01;
+        this.pisoRuido += alfa * (nivel - this.pisoRuido);
+        if (this.pisoRuido < 0.0005) this.pisoRuido = 0.0005;
+      }
+      if (nivel >= lim.entrada) {
+        this.estado = 'candidato';
+        this.candidatoMs += durMs;
+        if (this.candidatoMs >= this.onsetMs) {
+          this.estado = 'fala';
+          this._minNivel = Infinity; this._maxNivel = 0;
+          this._somaNivel = 0; this._quadrosFala = 0;
+          this.falaMs = this.candidatoMs;
+          this.silencioMs = 0;
+          eventos.push({ tipo: 'inicio' });
+        }
+      } else {
+        this.estado = 'silencio';
+        this.candidatoMs = 0;
+      }
+    } else { // fala
+      this.falaMs += durMs;
+      if (nivel < this._minNivel) this._minNivel = nivel;
+      if (nivel > this._maxNivel) this._maxNivel = nivel;
+      this._somaNivel += nivel; this._quadrosFala++;
+      // Ruído estacionário (ventilador, TV longe): nível quase constante
+      // por segundos, sem as pausas/variação da voz. Vira piso de ruído
+      // em vez de "fala" eterna até o teto. Voz contínua e alta não cai
+      // aqui (média alta ou variação grande).
+      if (this.falaMs > 2500 && this._quadrosFala > 0) {
+        const media = this._somaNivel / this._quadrosFala;
+        if (media < 0.045 && this._maxNivel < this._minNivel * 1.5 + 0.002) {
+          this.pisoRuido = media;
+          const ev = this._fechar('ruido-estacionario');
+          ev.tipo = 'descartado';
+          eventos.push(ev);
+          return eventos;
+        }
+      }
+      if (nivel >= lim.saida) this.silencioMs = 0;
+      else this.silencioMs += durMs;
+      if (this.falaMs >= this.maxFalaMs) {
+        eventos.push(this._fechar('maximo'));
+      } else if (this.silencioMs >= this.endpointMs) {
+        eventos.push(this._fechar('silencio'));
+      }
+    }
+    return eventos;
+  };
+  Vad.prototype._fechar = function (motivo) {
+    const falaUtil = this.falaMs - this.silencioMs;
+    this.estado = 'silencio';
+    this.candidatoMs = 0; this.falaMs = 0; this.silencioMs = 0;
+    if (falaUtil < this.minFalaMs) return { tipo: 'descartado', falaMs: falaUtil };
+    return { tipo: 'fim', falaMs: falaUtil, motivo: motivo };
+  };
+  Vad.prototype.reiniciar = function () {
+    this.estado = 'silencio'; this.candidatoMs = 0; this.falaMs = 0; this.silencioMs = 0;
+  };
+
+  // ------------------------------------------------------------------
+  // Fila de fala sem gap.
+  //
+  // Quem chama entrega itens {duracaoSeg, tocar(quandoSeg) -> handle},
+  // onde handle tem parar() e pode chamar item.aoTerminar. A fila
+  // agenda cada item exatamente no fim do anterior (relógio do
+  // AudioContext no navegador; relógio falso nos testes), então frases
+  // do Piper tocam coladas mesmo que o TTS da próxima chegue durante a
+  // reprodução da atual. pararTudo() para o que toca E o que já estava
+  // agendado, e invalida a geração: item atrasado de um turno
+  // interrompido nunca entra.
+  // ------------------------------------------------------------------
+  function FilaFala(opcoes) {
+    const o = opcoes || {};
+    this.agora = o.agora || function () { return 0; };
+    this.aoEsvaziar = o.aoEsvaziar || function () {};
+    this.aoComecar = o.aoComecar || function () {};
+    this.proximoInicio = 0;
+    this.ativos = [];      // handles agendados/tocando
+    this.geracao = 0;
+    this.tocando = false;
+  }
+  FilaFala.prototype.enfileirar = function (item, geracao) {
+    if (geracao !== undefined && geracao !== this.geracao) return false;
+    const inicio = Math.max(this.agora() + 0.03, this.proximoInicio);
+    this.proximoInicio = inicio + item.duracaoSeg;
+    const self = this;
+    let handle = null;
+    const registro = { parar: function () { if (handle && handle.parar) handle.parar(); } };
+    this.ativos.push(registro);
+    if (!this.tocando) { this.tocando = true; this.aoComecar(); }
+    handle = item.tocar(inicio, function () { self._terminou(registro); });
+    return true;
+  };
+  FilaFala.prototype._terminou = function (registro) {
+    const i = this.ativos.indexOf(registro);
+    if (i >= 0) this.ativos.splice(i, 1);
+    if (!this.ativos.length && this.tocando) {
+      this.tocando = false;
+      this.proximoInicio = 0;
+      this.aoEsvaziar();
+    }
+  };
+  FilaFala.prototype.pararTudo = function () {
+    this.geracao++;
+    const ativos = this.ativos;
+    this.ativos = [];
+    this.tocando = false;
+    this.proximoInicio = 0;
+    ativos.forEach(function (r) { try { r.parar(); } catch (e) {} });
+  };
+  FilaFala.prototype.vazia = function () { return !this.ativos.length; };
+
+  const puro = {
+    rms: rms, reamostrar: reamostrar, wavPcm16Bytes: wavPcm16Bytes,
+    limparParaFala: limparParaFala, extrairFrases: extrairFrases,
+    Vad: Vad, FilaFala: FilaFala
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = puro;
+  global.LunaLigacaoPuro = puro;
+
+  // ------------------------------------------------------------------
+  // Parte de navegador (não roda em Node)
+  // ------------------------------------------------------------------
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  const TAXA_WHISPER = 16000;
+  const PRE_ROLL_MS = 300;          // áudio guardado antes do VAD confirmar
+  const PARCIAL_APOS_MS = 900;      // 1ª parcial depois de ~0,9 s de fala
+  const PARCIAL_INTERVALO_MS = 4000;   // parcial custa Whisper cheio (RTF>1 medido): espacada e desligada por padrao
+  const PARCIAL_INTERVALO_LEGADO_MS = 3000; // rota legada: Whisper cheio, pesa no A32
+  const PARCIAL_MAX_MS = 12000;     // parcial de fala maior que isso não compensa
+
+  // Worklet inline via Blob: sem arquivo extra pro servidor servir.
+  // Posta quadros de 128 amostras; o VAD agrupa por tempo.
+  const WORKLET_CODIGO =
+    'class LunaMic extends AudioWorkletProcessor {' +
+    '  process(entradas) {' +
+    '    const canal = entradas[0] && entradas[0][0];' +
+    '    if (canal && canal.length) this.port.postMessage(new Float32Array(canal));' +
+    '    return true;' +
+    '  }' +
+    '}' +
+    'registerProcessor("luna-mic", LunaMic);';
+
+  function criarLigacao(deps) {
+    deps = deps || {};
+    const fetchApi = deps.fetchApi || function (u, o) { return fetch(u, o); };
+    const mostrarStatus = deps.mostrarStatus || function () {};
+    const aoMudarEstado = deps.aoMudarEstado || function () {};
+    const aoTranscricao = deps.aoTranscricao || function () {}; // (texto, parcial)
+    const aoResposta = deps.aoResposta || function () {};       // (texto, fim)
+    // Ligacao = resposta falada curta: temp 0.5, teto 48 tokens
+    // (1-2 frases). Chat de texto mantem os campos da pagina.
+    const parametros = deps.parametros || function () { return { temp: 0.5, max_tokens: 48 }; };
+
+    let ligada = false;
+    let estado = 'desligado'; // desligado | ouvindo | pensando | falando
+    let stream = null, ctx = null, fonte = null, noMic = null, ganhoZero = null;
+    let vad = new Vad({ endpointMs: deps.endpointMs || 700 });
+    let fila = null;
+    let wakeLock = null;
+
+    // Anel de pré-roll + frase atual (amostras na taxa do contexto).
+    let preRoll = [];        // [{amostras, ms}]
+    let preRollMs = 0;
+    let frase = null;        // {quadros:[], ms, inicioEm} enquanto fala
+    let relogioMs = 0;       // tempo de áudio acumulado (não depende de timer)
+
+    // Turno atual: geração invalida qualquer resultado atrasado.
+    let geracao = 0;
+    let turno = 0;
+    const sessao = 'lig-' + Math.random().toString(36).slice(2, 10);
+    let abortos = [];        // AbortController do turno
+    let llmTerminou = true, ttsPendentes = 0;
+    let cadeiaTts = Promise.resolve(); // serializa pedidos ao Piper (ordem!)
+    let parcial = { emVoo: false, ultimoMs: 0, modo: 'proposto', ctrl: null, avisou: false };
+    let parcialLigada = deps.parcial !== false;
+
+    function setEstado(novo, detalhe) {
+      estado = novo;
+      aoMudarEstado(novo, detalhe || '');
+    }
+    function novoAbort() {
+      const c = new AbortController();
+      abortos.push(c);
+      return c;
+    }
+    function abortarTurno() {
+      abortos.forEach(function (c) { try { c.abort(); } catch (e) {} });
+      abortos = [];
+      if (parcial.ctrl) { try { parcial.ctrl.abort(); } catch (e) {} parcial.ctrl = null; }
+      parcial.emVoo = false;
+    }
+
+    // ---- captura ----
+    function aoQuadro(amostras) {
+      if (!ligada || !ctx) return;
+      const durMs = amostras.length * 1000 / ctx.sampleRate;
+      relogioMs += durMs;
+      // VAD em quadros de ~20 ms: acumula até juntar o bastante.
+      aoQuadro._buf = aoQuadro._buf || [];
+      aoQuadro._ms = (aoQuadro._ms || 0) + durMs;
+      aoQuadro._buf.push(amostras);
+      if (frase) { frase.quadros.push(amostras); frase.ms += durMs; }
+      else {
+        preRoll.push({ amostras: amostras, ms: durMs });
+        preRollMs += durMs;
+        while (preRollMs > PRE_ROLL_MS && preRoll.length > 1) {
+          preRollMs -= preRoll.shift().ms;
+        }
+      }
+      if (aoQuadro._ms < 20) return;
+      let total = 0;
+      aoQuadro._buf.forEach(function (q) { total += q.length; });
+      const junto = new Float32Array(total);
+      let off = 0;
+      aoQuadro._buf.forEach(function (q) { junto.set(q, off); off += q.length; });
+      const ms = aoQuadro._ms;
+      aoQuadro._buf = []; aoQuadro._ms = 0;
+
+      const eventos = vad.feedFrame(rms(junto), ms);
+      eventos.forEach(function (ev) {
+        if (ev.tipo === 'inicio') aoInicioFala();
+        else if (ev.tipo === 'fim') aoFimFala(ev);
+        else if (ev.tipo === 'descartado') { frase = null; }
+      });
+      if (frase && estado === 'ouvindo') talvezParcial();
+    }
+
+    function aoInicioFala() {
+      // Barge-in: voz confirmada enquanto pensa/fala corta tudo já.
+      // O onset mais longo + limiar maior nesse estado (ver setEstado
+      // de reprodução) evitam que o eco da própria Luna interrompa.
+      if (estado === 'pensando' || estado === 'falando') interromper('barge-in');
+      frase = { quadros: preRoll.map(function (p) { return p.amostras; }),
+                ms: preRollMs, inicioRelogio: relogioMs };
+      preRoll = []; preRollMs = 0;
+      parcial.ultimoMs = 0;
+      setEstado('ouvindo', 'ouvindo você…');
+    }
+
+    function montarWav16k(quadros, cortarFimMs) {
+      let total = 0;
+      quadros.forEach(function (q) { total += q.length; });
+      let tudo = new Float32Array(total);
+      let off = 0;
+      quadros.forEach(function (q) { tudo.set(q, off); off += q.length; });
+      if (cortarFimMs > 0 && ctx) {
+        const cortar = Math.floor(cortarFimMs * ctx.sampleRate / 1000);
+        if (cortar < tudo.length) tudo = tudo.slice(0, tudo.length - cortar);
+      }
+      const alvo = reamostrar(tudo, ctx.sampleRate, TAXA_WHISPER);
+      return new Blob([wavPcm16Bytes(alvo, TAXA_WHISPER)], { type: 'audio/wav' });
+    }
+
+    function talvezParcial() {
+      if (!parcialLigada || !frase || parcial.emVoo) return;
+      const falaMs = frase.ms - PRE_ROLL_MS;
+      if (falaMs < PARCIAL_APOS_MS || falaMs > PARCIAL_MAX_MS) return;
+      const intervalo = parcial.modo === 'proposto'
+        ? PARCIAL_INTERVALO_MS : PARCIAL_INTERVALO_LEGADO_MS;
+      if (falaMs - parcial.ultimoMs < intervalo && parcial.ultimoMs > 0) return;
+      parcial.ultimoMs = falaMs;
+      parcial.emVoo = true;
+      const gen = geracao;
+      const ctrl = new AbortController();
+      parcial.ctrl = ctrl;
+      const url = parcial.modo === 'proposto'
+        ? '/api/ligacao/transcrever-parcial' : '/api/voz/transcrever';
+      fetchApi(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav',
+                   'X-Luna-Sessao': sessao, 'X-Luna-Turno': String(turno + 1),
+                   'X-Luna-Parcial': '1' },
+        body: montarWav16k(frase.quadros.slice(), 0),
+        signal: ctrl.signal
+      }).then(function (r) {
+        if (r.status === 404 || r.status === 501) {
+          // Servidor sem a rota proposta: parcial pela rota legada,
+          // mais espaçada. Avisa uma vez só.
+          if (parcial.modo === 'proposto') {
+            parcial.modo = 'legado';
+            if (!parcial.avisou) {
+              parcial.avisou = true;
+              mostrarStatus('servidor sem transcrição parcial: usando a rota ' +
+                            'comum, mais espaçada (pesa mais no aparelho)');
+            }
+          }
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      }).then(function (d) {
+        if (d && d.texto && gen === geracao && frase) aoTranscricao(d.texto, true);
+      }).catch(function () { /* parcial é best-effort; a final manda */ })
+        .then(function () { parcial.emVoo = false; parcial.ctrl = null; });
+    }
+
+    function aoFimFala(ev) {
+      const quadros = frase ? frase.quadros : [];
+      frase = null;
+      if (parcial.ctrl) { try { parcial.ctrl.abort(); } catch (e) {} }
+      // Corta o silêncio do endpoint, deixando 200 ms de respiro.
+      const cortar = Math.max(0, vad.endpointMs - 200);
+      turno++;
+      const gen = ++geracao;
+      abortos = [];
+      setEstado('pensando', 'transcrevendo…');
+      const ctrl = novoAbort();
+      fetchApi('/api/voz/transcrever', {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav',
+                   'X-Luna-Sessao': sessao, 'X-Luna-Turno': String(turno) },
+        body: montarWav16k(quadros, cortar),
+        signal: ctrl.signal
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) {
+          return { ok: r.ok, status: r.status, d: d };
+        });
+      }).then(function (res) {
+        if (gen !== geracao || !ligada) return;
+        const texto = (res.d.texto || '').trim();
+        if (!res.ok) {
+          mostrarStatus('transcrição: ' + (res.d.error || res.status), true);
+          voltarAOuvir();
+          return;
+        }
+        if (!texto) { voltarAOuvir(); return; } // ruído que o VAD deixou passar
+        aoTranscricao(texto, false);
+        gerarResposta(texto, gen);
+      }).catch(function (e) {
+        if (gen !== geracao || !ligada) return;
+        if (e && e.name === 'AbortError') return; // barge-in já cuidou
+        mostrarStatus('erro de rede na transcrição: ' + e, true);
+        voltarAOuvir();
+      });
+    }
+
+    // ---- resposta: LLM em streaming -> frases -> Piper -> fila ----
+    function gerarResposta(texto, gen) {
+      setEstado('pensando', 'pensando…');
+      llmTerminou = false;
+      const p = parametros();
+      const ctrl = novoAbort();
+      let acumulado = '', resto = '', consumido = 0;
+      fetchApi('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+                   'X-Luna-Sessao': sessao, 'X-Luna-Turno': String(turno) },
+        body: JSON.stringify({ prompt: texto, temp: p.temp, max_tokens: p.max_tokens }),
+        signal: ctrl.signal
+      }).then(function (resp) {
+        if (!resp.ok || !resp.body) {
+          return resp.json().catch(function () { return {}; }).then(function (d) {
+            throw new Error(d.error || ('HTTP ' + resp.status));
+          });
+        }
+        const leitor = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        function passo() {
+          return leitor.read().then(function (res) {
+            if (gen !== geracao) { try { leitor.cancel(); } catch (e) {} return; }
+            if (res.done) { fimDoLlm(); return; }
+            buf += dec.decode(res.value, { stream: true });
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+              const linha = buf.slice(0, nl); buf = buf.slice(nl + 1);
+              if (!linha.trim()) continue;
+              let ev; try { ev = JSON.parse(linha); } catch (e) { continue; }
+              if (ev.type === 'token') {
+                acumulado += ev.text;
+                aoResposta(acumulado, false);
+                resto += ev.text;
+                const ex = extrairFrases(resto, false);
+                resto = ex.resto;
+                ex.frases.forEach(function (f) { pedirFala(f, gen); });
+              } else if (ev.type === 'done') {
+                if (ev.text && ev.text.length > acumulado.length) {
+                  resto += ev.text.slice(acumulado.length);
+                  acumulado = ev.text;
+                }
+                aoResposta(acumulado, true);
+              } else if (ev.error) {
+                mostrarStatus('geração: ' + ev.error, true);
+              }
+            }
+            return passo();
+          });
+        }
+        function fimDoLlm() {
+          const ex = extrairFrases(resto, true);
+          ex.frases.forEach(function (f) { pedirFala(f, gen); });
+          llmTerminou = true;
+          talvezVoltarAOuvir(gen);
+        }
+        return passo();
+      }).catch(function (e) {
+        if (gen !== geracao || !ligada) return;
+        llmTerminou = true;
+        if (!(e && e.name === 'AbortError')) {
+          mostrarStatus('erro na resposta: ' + (e.message || e), true);
+        }
+        talvezVoltarAOuvir(gen);
+      });
+    }
+
+    function pedirFala(fraseTexto, gen) {
+      const limpo = limparParaFala(fraseTexto);
+      if (!limpo) return;
+      ttsPendentes++;
+      // Serializa os pedidos: o Piper do servidor já é serializado por
+      // mutex, mas a ORDEM de aquisição não é garantida — a fila de
+      // promessas garante frase 1 antes da 2, e a reprodução da 1
+      // acontece enquanto a 2 sintetiza.
+      cadeiaTts = cadeiaTts.then(function () {
+        if (gen !== geracao || !ligada) return;
+        const ctrl = novoAbort();
+        return fetchApi('/api/voz/falar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json',
+                     'X-Luna-Sessao': sessao, 'X-Luna-Turno': String(turno) },
+          body: JSON.stringify({ texto: limpo.slice(0, 600) }),
+          signal: ctrl.signal
+        }).then(function (r) {
+          if (!r.ok) {
+            return r.json().catch(function () { return {}; }).then(function (d) {
+              mostrarStatus('voz: ' + (d.error || r.status), true);
+            });
+          }
+          const rota = r.headers.get('X-Luna-Rota') || '';
+          if (rota.indexOf('formante') >= 0 && !pedirFala._avisouFormante) {
+            pedirFala._avisouFormante = true;
+            mostrarStatus('voz formante (robô): Piper não achado/compilado neste build');
+          }
+          return r.arrayBuffer();
+        }).then(function (bytes) {
+          if (!bytes || gen !== geracao || !ligada || !ctx) return;
+          return ctx.decodeAudioData(bytes).then(function (buffer) {
+            if (gen !== geracao || !ligada) return;
+            fila.enfileirar({
+              duracaoSeg: buffer.duration,
+              tocar: function (quando, aoTerminar) {
+                const fonteAudio = ctx.createBufferSource();
+                fonteAudio.buffer = buffer;
+                fonteAudio.connect(ctx.destination);
+                fonteAudio.onended = aoTerminar;
+                fonteAudio.start(quando);
+                return { parar: function () {
+                  fonteAudio.onended = null;
+                  try { fonteAudio.stop(); } catch (e) {}
+                } };
+              }
+            }, fila.geracao);
+          });
+        }).catch(function (e) {
+          if (gen === geracao && !(e && e.name === 'AbortError')) {
+            mostrarStatus('erro de rede na voz: ' + e, true);
+          }
+        });
+      }).then(function () {
+        if (gen === geracao) ttsPendentes--; // turno velho não mexe no novo
+        talvezVoltarAOuvir(gen);
+      });
+    }
+
+    function talvezVoltarAOuvir(gen) {
+      if (gen !== geracao || !ligada) return;
+      if (llmTerminou && ttsPendentes <= 0 && fila && fila.vazia()) voltarAOuvir();
+    }
+    function voltarAOuvir() {
+      if (!ligada) return;
+      vad.ganhoLimiar = 1;
+      vad.onsetMs = 60;
+      setEstado('ouvindo', 'ouvindo… pode falar');
+    }
+
+    function interromper(motivo) {
+      geracao++;                 // invalida LLM/TTS/parcial atrasados
+      abortarTurno();
+      if (fila) fila.pararTudo();
+      llmTerminou = true;
+      ttsPendentes = 0;
+      cadeiaTts = Promise.resolve();
+      // Avisa o servidor (rota proposta; 404 é ignorado em silêncio).
+      // Sem ela, abortar o fetch é tudo que o cliente pode fazer.
+      try {
+        fetchApi('/api/ligacao/cancelar', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessao: sessao, turno: turno, motivo: motivo })
+        }).catch(function () {});
+      } catch (e) {}
+      vad.ganhoLimiar = 1;
+      vad.onsetMs = 60;
+    }
+
+    // ---- ligar / desligar ----
+    function ligar() {
+      if (ligada) return Promise.resolve(true);
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        mostrarStatus('microfone não liberado neste endereço: abra http://127.0.0.1:' +
+          location.port + ' no próprio aparelho (IP da rede em http não libera)', true);
+        return Promise.resolve(false);
+      }
+      // Eco/ruído/ganho do próprio navegador: é o que permite ouvir
+      // enquanto a Luna fala (barge-in) sem ela se interromper sozinha.
+      // Nem todo aparelho honra — por isso o VAD também sobe o limiar
+      // durante a reprodução.
+      return navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1
+        }
+      }).then(function (s) {
+        stream = s;
+        // Um contexto só pra mic e reprodução: o cancelador de eco do
+        // navegador precisa conhecer o que está saindo no alto-falante.
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        if (ctx.resume) ctx.resume().catch(function () {});
+        fila = new FilaFala({
+          agora: function () { return ctx.currentTime; },
+          aoComecar: function () {
+            vad.ganhoLimiar = 1.7;   // eco residual não interrompe
+            vad.onsetMs = 140;       // barge-in pede voz um pouco mais firme
+            setEstado('falando', 'falando… (fale por cima pra interromper)');
+          },
+          aoEsvaziar: function () {
+            vad.ganhoLimiar = 1; vad.onsetMs = 60; // silêncio: limiar normal
+            if (estado === 'falando' && !(llmTerminou && ttsPendentes <= 0)) {
+              setEstado('pensando', 'pensando…');
+            }
+            talvezVoltarAOuvir(geracao);
+          }
+        });
+        fonte = ctx.createMediaStreamSource(stream);
+        const track = stream.getAudioTracks()[0];
+        const ajustes = track && track.getSettings ? track.getSettings() : {};
+        if (ajustes.echoCancellation === false) {
+          mostrarStatus('aviso: este aparelho não ligou o cancelamento de eco; ' +
+                        'use fone ou a Luna pode se ouvir');
+        }
+        ligada = true;
+        vad.reiniciar();
+        preRoll = []; preRollMs = 0; frase = null;
+        setEstado('ouvindo', 'ouvindo… pode falar');
+        if (navigator.wakeLock && navigator.wakeLock.request) {
+          navigator.wakeLock.request('screen').then(function (w) { wakeLock = w; })
+            .catch(function () {});
+        }
+        return montarCaptura().then(function () { return true; });
+      }).catch(function (e) {
+        mostrarStatus('sem permissão de microfone: ' + e, true);
+        desligar();
+        return false;
+      });
+    }
+
+    function montarCaptura() {
+      // AudioWorklet (thread de áudio, sem travar com a página) com
+      // queda pro ScriptProcessor onde não houver (Safari antigo etc.).
+      function viaScriptProcessor() {
+        noMic = ctx.createScriptProcessor(2048, 1, 1);
+        noMic.onaudioprocess = function (e) {
+          aoQuadro(new Float32Array(e.inputBuffer.getChannelData(0)));
+        };
+        ganhoZero = ctx.createGain();
+        ganhoZero.gain.value = 0; // não devolve o mic pro alto-falante
+        fonte.connect(noMic);
+        noMic.connect(ganhoZero);
+        ganhoZero.connect(ctx.destination);
+      }
+      if (!ctx.audioWorklet || !window.AudioWorkletNode) {
+        viaScriptProcessor();
+        return Promise.resolve();
+      }
+      const url = URL.createObjectURL(new Blob([WORKLET_CODIGO],
+                                                 { type: 'application/javascript' }));
+      return ctx.audioWorklet.addModule(url).then(function () {
+        URL.revokeObjectURL(url);
+        noMic = new AudioWorkletNode(ctx, 'luna-mic', {
+          numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1
+        });
+        noMic.port.onmessage = function (e) { aoQuadro(e.data); };
+        fonte.connect(noMic);
+      }).catch(function () {
+        URL.revokeObjectURL(url);
+        viaScriptProcessor();
+      });
+    }
+
+    function desligar() {
+      const estava = ligada;
+      if (estava) {
+        // Desligar no meio do turno tambem cancela no servidor.
+        try {
+          fetchApi('/api/ligacao/cancelar', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessao: sessao, turno: turno, motivo: 'desligar' })
+          }).catch(function () {});
+        } catch (e) {}
+      }
+      ligada = false;
+      geracao++;
+      abortarTurno();
+      if (fila) fila.pararTudo();
+      if (noMic) { try { noMic.disconnect(); } catch (e) {} noMic = null; }
+      if (fonte) { try { fonte.disconnect(); } catch (e) {} fonte = null; }
+      if (ganhoZero) { try { ganhoZero.disconnect(); } catch (e) {} ganhoZero = null; }
+      if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+      if (ctx) { const c = ctx; ctx = null; c.close().catch(function () {}); }
+      if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+      frase = null; preRoll = []; preRollMs = 0;
+      if (estava) setEstado('desligado', '');
+    }
+
+    return {
+      ligar: ligar,
+      desligar: desligar,
+      alternar: function () { return ligada ? (desligar(), Promise.resolve(false)) : ligar(); },
+      estaLigada: function () { return ligada; },
+      estado: function () { return estado; },
+      setParcial: function (on) { parcialLigada = !!on; },
+      setEndpointMs: function (ms) {
+        vad.endpointMs = Math.min(1200, Math.max(400, ms | 0));
+      }
+    };
+  }
+
+  global.LunaLigacao = { criar: criarLigacao };
+})(typeof window !== 'undefined' ? window : globalThis);
+
+// ---- cola da ligação com a página: reusa fetchApi/addMsg/showStatus ----
+let ligacaoBolha = null;
+const ligacao = LunaLigacao.criar({
+  fetchApi: fetchApi,
+  mostrarStatus: showStatus,
+  // Ligacao: curto por construcao (temp 0.5, 48 tokens = 1-2 frases
+  // faladas). Os campos temp/max da pagina valem pro chat de texto.
+  parametros: () => ({ temp: 0.5, max_tokens: 48 }),
+  parcial: false, // Whisper parcial tem RTF>1: opt-in no checkbox
+  aoMudarEstado: (estado, detalhe) => {
+    const orbe = document.getElementById('ligacaoOrbe');
+    orbe.className = estado === 'desligado' ? '' : estado;
+    document.getElementById('ligacaoEstado').textContent =
+      estado === 'desligado' ? 'ligação desligada' : (detalhe || estado);
+    document.getElementById('ligacaoBtn').innerHTML =
+      estado === 'desligado' ? '&#x1F4DE; Ligar' : '&#x1F4F4; Desligar';
+    // Durante a ligação, texto/mic avulso brigariam pelo mesmo turno.
+    const emLigacao = estado !== 'desligado';
+    document.getElementById('send').disabled = emLigacao;
+    document.getElementById('micBtn').disabled = emLigacao;
+    document.getElementById('modelSelect').disabled = emLigacao;
+    if (!emLigacao) document.getElementById('ligacaoParcial').textContent = '';
+  },
+  aoTranscricao: (texto, parcial) => {
+    if (parcial) {
+      document.getElementById('ligacaoParcial').textContent = '“' + texto + '…”';
+    } else {
+      document.getElementById('ligacaoParcial').textContent = '';
+      ligacaoBolha = null;
+      addMsg('user', texto);
+    }
+  },
+  aoResposta: (texto, fim) => {
+    if (!ligacaoBolha) ligacaoBolha = addMsg('ai', '');
+    ligacaoBolha.dataset.raw = texto;
+    const corpo = ligacaoBolha.querySelector('.body');
+    if (fim) { corpo.innerHTML = renderMarkdown(texto); lastReply = texto; }
+    else corpo.textContent = texto;
+    scrollLog();
+  }
+});
+function alternarLigacao() { ligacao.alternar(); }
+
 const promptBox = document.getElementById('prompt');
 promptBox.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
@@ -702,6 +1583,7 @@ static bool json_get_bool(const std::string& body, const std::string& key, bool&
 struct HttpRequest {
     std::string method, path, body;
     std::string authorization, content_type, host, origin;
+    std::string luna_sessao, luna_turno;  // X-Luna-* (cliente ligacao)
 };
 
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
@@ -764,6 +1646,8 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         else if (lower.rfind("content-type:", 0) == 0) req.content_type = valor_header(13);
         else if (lower.rfind("host:", 0) == 0) req.host = valor_header(5);
         else if (lower.rfind("origin:", 0) == 0) req.origin = valor_header(7);
+        else if (lower.rfind("x-luna-sessao:", 0) == 0) req.luna_sessao = valor_header(14);
+        else if (lower.rfind("x-luna-turno:", 0) == 0) req.luna_turno = valor_header(13);
         else if (lower.rfind("content-length:", 0) == 0) {
             long long v = std::atoll(line.c_str() + 15);
             if (v < 0) return false;
@@ -806,7 +1690,15 @@ static bool send_raw(sock_t fd, const std::string& data) {
         int n = send(fd, data.data() + sent, (int)(data.size() - sent), 0);
         if (n <= 0) return false;
 #else
+        // MSG_NOSIGNAL: cliente que fecha no meio do stream (abort do
+        // barge-in) nao pode matar o serve com SIGPIPE (P0 medido:
+        // exit -13). send falho vira conn_alive=false e cancela.
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, data.data() + sent, data.size() - sent,
+                         MSG_NOSIGNAL);
+#else
         ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
+#endif
         if (n <= 0) return false;
 #endif
         sent += (size_t)n;
@@ -877,12 +1769,57 @@ static std::atomic<int> g_conexoes{0};
 // Voz do navegador: Whisper e Piper carregam 1 vez (preguicoso, na
 // 1a chamada) e ficam em cache; mutex proprio serializa as duas
 // rotas sem travar o chat de texto.
-static std::mutex g_voz_mutex;
+static std::mutex g_whisper_mutex;
+static std::mutex g_tts_mutex;
 static std::unique_ptr<stt::ITranscriptionBackend> g_whisper;
 static std::string g_whisper_erro;
 static std::unique_ptr<tts::ISintetizadorFala> g_tts;
 static std::string g_tts_rota;
 static constexpr int kMaxConexoes = 8;
+// Geracao do /api/generate em voo (cliente de ligacao): a rota
+// /api/ligacao/cancelar liga esta flag e o motor para no proximo
+// token (barge-in de verdade, nao so parar de enviar). Um generate
+// por vez (g_mutex), entao um registro basta.
+static std::mutex g_geracao_mutex;
+static std::shared_ptr<std::atomic<bool>> g_geracao_flag;
+static std::string g_geracao_sessao;
+static long long g_geracao_turno = -1;
+// forcar=false (antes do g_mutex): so registra se ninguem esta
+// gerando — um generate enfileirado nao pode roubar o registro do
+// que esta em voo. Depois de pegar o g_mutex, forcar=true.
+static void registrar_geracao(
+        const std::shared_ptr<std::atomic<bool>>& flag,
+        const std::string& sessao, long long turno, bool forcar) {
+    std::lock_guard<std::mutex> lk(g_geracao_mutex);
+    if (!forcar && g_geracao_flag) return;
+    g_geracao_flag = flag;
+    g_geracao_sessao = sessao;
+    g_geracao_turno = turno;
+}
+static void limpar_geracao(
+        const std::shared_ptr<std::atomic<bool>>& flag) {
+    std::lock_guard<std::mutex> lk(g_geracao_mutex);
+    if (g_geracao_flag == flag) {
+        g_geracao_flag.reset();
+        g_geracao_sessao.clear();
+        g_geracao_turno = -1;
+    }
+}
+// true = havia geracao compativel e ela foi cancelada. Cancel atrasado
+// de turno velho (turno menor que o em voo) ou de outra sessao nao
+// mata o turno novo.
+static bool cancelar_geracao_atual(const std::string& sessao,
+                                   long long turno) {
+    std::lock_guard<std::mutex> lk(g_geracao_mutex);
+    if (!g_geracao_flag) return false;
+    if (!sessao.empty() && !g_geracao_sessao.empty() &&
+        sessao != g_geracao_sessao)
+        return false;
+    if (turno >= 0 && g_geracao_turno >= 0 && turno < g_geracao_turno)
+        return false;
+    g_geracao_flag->store(true);
+    return true;
+}
 
 static long long agora_unix() { return (long long)std::time(nullptr); }
 static std::string novo_id(const char* prefixo) {
@@ -1006,13 +1943,28 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     // para o sampler/motor. Trava em limites seguros.
     if (!(max_tokens >= 1)) max_tokens = 200;
     if (max_tokens > 4096) max_tokens = 4096;
+    // Ligacao (X-Luna-Sessao presente): resposta falada curta por
+    // construcao — teto 96 mesmo se o cliente pedir mais (o cliente
+    // pede 48; 200+ tokens falados e monologo de ~1 min).
+    if (!req.luna_sessao.empty() && max_tokens > 96) max_tokens = 96;
     if (!(temp >= 0.f) || temp > 2.f) temp = 0.7;
 
     std::string save_as;
     bool has_save = json::get_string(req.body, "save_as", save_as);
 
+    // Registra ANTES do g_mutex: cancelar durante a espera na fila
+    // tambem vale (a flag ja nasce ligada e o motor para no 1o token;
+    // o prefill, esse nao e interrompivel).
+    auto cancelar_geracao = std::make_shared<std::atomic<bool>>(false);
+    long long turno_ligacao = req.luna_turno.empty()
+        ? -1 : std::atoll(req.luna_turno.c_str());
+    registrar_geracao(cancelar_geracao, req.luna_sessao, turno_ligacao,
+                      /*forcar=*/false);
     std::lock_guard<std::mutex> lock(g_mutex);
+    registrar_geracao(cancelar_geracao, req.luna_sessao, turno_ligacao,
+                      /*forcar=*/true);
     if (!g_state.backend) {
+        limpar_geracao(cancelar_geracao);
         send_response(fd, 503, "Service Unavailable", "application/json", "{\"error\":\"nenhum modelo carregado\"}");
         return;
     }
@@ -1037,7 +1989,9 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
                                 "\"dt_ms\":" + std::to_string(dt_ms) + ","
                                 "\"tok_per_s\":" + std::to_string(avg > 0 ? n_so_far/avg : 0.0) + "}\n";
             conn_alive = send_chunk(fd, line);
-        });
+            if (!conn_alive) cancelar_geracao->store(true);
+        }, cancelar_geracao.get());
+    limpar_geracao(cancelar_geracao);
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::string saved_field;
@@ -1059,7 +2013,9 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     std::string branch_field = ",\"branch\":" + std::to_string(g_state.branch);
     if (!g_state.branch_note.empty())
         branch_field += ",\"branch_note\":\"" + json_escape(g_state.branch_note) + "\"";
-    std::string done_line = "{\"type\":\"done\",\"text\":\"" + json_escape(text) + "\","
+    std::string done_line = "{\"type\":\"done\",\"cancelado\":" +
+                            std::string(cancelar_geracao->load() ? "true" : "false") +
+                            ",\"text\":\"" + json_escape(text) + "\","
                              "\"tokens\":" + std::to_string(approx_tokens) + ","
                              "\"elapsed_s\":" + std::to_string(el) + ","
                              "\"tok_per_s\":" + std::to_string(el > 0 ? approx_tokens/el : 0.0) +
@@ -1426,16 +2382,57 @@ static std::string procurar_voz_padrao(std::initializer_list<const char*> nomes)
     return "";
 }
 
-static void handle_voz_transcrever(const HttpRequest& req, sock_t fd) {
+// Transcreve amostras 16 kHz (ou na taxa dada) com o Whisper em cache.
+// esperar=false: se outro uso do Whisper esta em voo, volta na hora com
+// erro "ocupado" (parcial nunca empilha nem atrasa o final).
+static bool transcrever_amostras(const std::vector<float>& amostras, int taxa,
+                                 stt::TranscribeResult& r, std::string& erro,
+                                 bool esperar) {
+    if (g_opts.modelo_whisper.empty()) {
+        erro = "sem modelo Whisper: suba com --whisper ~/Modelos/ggml-base-q5_1.bin";
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(g_whisper_mutex, std::defer_lock);
+    if (esperar) lock.lock();
+    else if (!lock.try_lock()) { erro = "ocupado"; return false; }
+    if (!g_whisper && g_whisper_erro.empty()) {
+        stt::ModelProbe probe;
+        if (!stt::sondar_modelo(g_opts.modelo_whisper, probe, erro))
+            g_whisper_erro = erro;
+        else if (!stt::stt_support_message(probe.arch).empty())
+            g_whisper_erro = stt::stt_support_message(probe.arch);
+        else {
+            g_whisper = stt::create_stt_backend(probe.arch);
+            if (!g_whisper || !g_whisper->load(probe, erro)) {
+                g_whisper_erro = erro.empty() ? "backend nao carregou" : erro;
+                g_whisper.reset();
+            }
+        }
+    }
+    if (!g_whisper) {
+        erro = "Whisper nao carregou: " + g_whisper_erro;
+        return false;
+    }
+    stt::AudioBuffer audio;
+    audio.sample_rate = taxa;
+    audio.samples = amostras;
+    stt::TranscribeOptions opts;
+    opts.language = "pt";
+    if (!g_whisper->transcribe(audio, opts, r, erro)) {
+        erro = "transcricao falhou: " + erro;
+        return false;
+    }
+    return true;
+}
+
+// parcial=true (rota /api/ligacao/transcrever-parcial): Whisper
+// ocupado = 429 na hora, sem fila — parcial e best-effort e nao pode
+// atrasar a transcricao final nem empilhar encode caro (RTF > 1).
+static void handle_voz_transcrever(const HttpRequest& req, sock_t fd,
+                                   bool parcial = false) {
     if (req.content_type.rfind("audio/", 0) != 0) {
         send_response(fd, 415, "Unsupported Media Type", "application/json",
                       "{\"error\":\"Content-Type deve ser audio/wav\"}");
-        return;
-    }
-    if (g_opts.modelo_whisper.empty()) {
-        send_response(fd, 503, "Service Unavailable", "application/json",
-                      "{\"error\":\"sem modelo Whisper: suba com "
-                      "--whisper ~/Modelos/ggml-base-q5_1.bin\"}");
         return;
     }
     AudioWav wav;
@@ -1446,41 +2443,27 @@ static void handle_voz_transcrever(const HttpRequest& req, sock_t fd) {
                       "{\"error\":\"audio invalido: " + json_escape(err) + "\"}");
         return;
     }
-    std::lock_guard<std::mutex> lock(g_voz_mutex);
-    if (!g_whisper && g_whisper_erro.empty()) {
-        stt::ModelProbe probe;
-        if (!stt::sondar_modelo(g_opts.modelo_whisper, probe, err))
-            g_whisper_erro = err;
-        else if (!stt::stt_support_message(probe.arch).empty())
-            g_whisper_erro = stt::stt_support_message(probe.arch);
-        else {
-            g_whisper = stt::create_stt_backend(probe.arch);
-            if (!g_whisper || !g_whisper->load(probe, err)) {
-                g_whisper_erro = err.empty() ? "backend nao carregou" : err;
-                g_whisper.reset();
-            }
-        }
-    }
-    if (!g_whisper) {
-        send_response(fd, 503, "Service Unavailable", "application/json",
-                      "{\"error\":\"Whisper nao carregou: " +
-                      json_escape(g_whisper_erro) + "\"}");
-        return;
-    }
-    stt::AudioBuffer audio;
-    audio.sample_rate = wav.sample_rate;
-    audio.samples = wav.mono;
-    stt::TranscribeOptions opts;
-    opts.language = "pt";
     stt::TranscribeResult r;
-    if (!g_whisper->transcribe(audio, opts, r, err)) {
-        send_response(fd, 500, "Internal Server Error", "application/json",
-                      "{\"error\":\"transcricao falhou: " +
-                      json_escape(err) + "\"}");
+    if (!transcrever_amostras(wav.mono, wav.sample_rate, r, err,
+                              /*esperar=*/!parcial)) {
+        if (parcial && err == "ocupado") {
+            send_response(fd, 429, "Too Many Requests",
+                          "application/json; charset=utf-8",
+                          "{\"ok\":false,\"parcial\":true,"
+                          "\"error\":\"ocupado\"}");
+            return;
+        }
+        int status = g_opts.modelo_whisper.empty() ? 503 : 500;
+        send_response(fd, status, status == 503 ? "Service Unavailable"
+                                                : "Internal Server Error",
+                      "application/json",
+                      "{\"error\":\"" + json_escape(err) + "\"}");
         return;
     }
     send_response(fd, 200, "OK", "application/json; charset=utf-8",
-                  "{\"ok\":true,\"texto\":\"" + json_escape(r.text) +
+                  "{\"ok\":true,\"parcial\":" +
+                  std::string(parcial ? "true" : "false") +
+                  ",\"texto\":\"" + json_escape(r.text) +
                   "\",\"idioma\":\"" + json_escape(r.language) + "\"}");
 }
 
@@ -1503,6 +2486,25 @@ static std::string wav_bytes(const tts::AudioFala& audio) {
     return out;
 }
 
+// Sintetiza com o Piper em cache (ou formante rotulado). Serializado:
+// o motor de TTS nao e thread-safe p/ chamadas concorrentes.
+static bool sintetizar_texto(const std::string& texto, tts::AudioFala& audio,
+                             std::string& rota, std::string& erro) {
+    std::lock_guard<std::mutex> lock(g_tts_mutex);
+    if (!g_tts) {
+        auto criado = tts::criar_sintetizador(
+            tts::MotorTTS::Auto, g_opts.modelo_tts,
+            /*permitir_fallback_formante=*/true);
+        if (!criado.motor) { erro = criado.erro; return false; }
+        g_tts = std::move(criado.motor);
+        g_tts_rota = criado.rota;
+    }
+    rota = g_tts_rota;
+    audio = g_tts->sintetizar(texto, tts::OpcoesFala{});
+    if (audio.amostras.empty()) { erro = "TTS nao gerou audio"; return false; }
+    return true;
+}
+
 static void handle_voz_falar(const HttpRequest& req, sock_t fd) {
     std::string texto;
     if (!json::get_string(req.body, "texto", texto) || texto.empty()) {
@@ -1511,28 +2513,450 @@ static void handle_voz_falar(const HttpRequest& req, sock_t fd) {
         return;
     }
     if (texto.size() > 1200) texto.resize(1200);
-    std::lock_guard<std::mutex> lock(g_voz_mutex);
-    if (!g_tts) {
-        auto criado = tts::criar_sintetizador(
-            tts::MotorTTS::Auto, g_opts.modelo_tts,
-            /*permitir_fallback_formante=*/true);
-        if (!criado.motor) {
-            send_response(fd, 503, "Service Unavailable", "application/json",
-                          "{\"error\":\"" + json_escape(criado.erro) + "\"}");
-            return;
-        }
-        g_tts = std::move(criado.motor);
-        g_tts_rota = criado.rota;
-    }
-    tts::AudioFala audio = g_tts->sintetizar(texto, tts::OpcoesFala{});
-    if (audio.amostras.empty()) {
-        send_response(fd, 500, "Internal Server Error", "application/json",
-                      "{\"error\":\"TTS nao gerou audio\"}");
+    tts::AudioFala audio;
+    std::string rota, erro;
+    if (!sintetizar_texto(texto, audio, rota, erro)) {
+        send_response(fd, 503, "Service Unavailable", "application/json",
+                      "{\"error\":\"" + json_escape(erro) + "\"}");
         return;
     }
     send_response(fd, 200, "OK", "audio/wav", wav_bytes(audio),
                   /*cors=*/false,
-                  "X-Luna-Rota: " + g_tts_rota + "\r\n");
+                  "X-Luna-Rota: " + rota + "\r\n");
+}
+
+// Barge-in do cliente de ligacao (rotas alias): cancela a geracao do
+// /api/generate em voo. Idempotente: sem geracao compativel, ok com
+// cancelado=false. Whisper/Piper em voo nao sao interrompiveis no
+// meio — terminam por dentro e o cliente descarta o resultado.
+static void handle_ligacao_cancelar(const HttpRequest& req, sock_t fd) {
+    std::string sessao;
+    json::get_string(req.body, "sessao", sessao);
+    double turno_d = -1;
+    json::get_number(req.body, "turno", turno_d);
+    bool cancelado = cancelar_geracao_atual(sessao, (long long)turno_d);
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"cancelado\":" +
+                  std::string(cancelado ? "true" : "false") + "}");
+}
+
+// ---------- ligacao de voz em tempo real (/api/voz/sessao/*) ----------
+// Sem WebSocket (pesado p/ este serve de sockets puros e nao ganha nada
+// aqui: o gargalo e Whisper/LLM/Piper no A32, nao o transporte).
+//   POST /api/voz/sessao                 -> cria sessao {sessao, limites}
+//   GET  /api/voz/sessao/eventos?sessao= -> SSE chunked (fetch+stream;
+//        EventSource nao manda Authorization, entao com chave e fetch)
+//        eventos: parcial | final | token | frase | audio | done |
+//                 cancelado | erro | encerrada   (JSON por evento)
+//   POST /api/voz/sessao/audio?sessao=   -> chunk PCM16 16 kHz cru
+//        (audio/L16 ou application/octet-stream) ou WAV parcial
+//        crescente (audio/wav, reenviado inteiro); ack com segundos e
+//        endpoint_sugerido (VAD de silencio no servidor)
+//   POST /api/voz/sessao/finalizar?sessao= {max_tokens?,temp?,texto?}
+//        -> 202; o turno roda em trabalhador: Whisper final -> LLM
+//        streaming cortado em frases -> Piper por frase em fila ->
+//        eventos audio (WAV base64) na ordem. texto= turno digitado.
+//   POST /api/voz/sessao/cancelar?sessao= -> barge-in: flag atomica +
+//        geracao nova; LLM para no proximo token, frase em sintese e
+//        parcial em voo sao descartados ao terminar (nao da p/
+//        interromper Whisper/Piper no meio — o cliente para de tocar
+//        na hora, que e o que o ouvido percebe).
+//   POST /api/voz/sessao/encerrar?sessao= -> fecha e libera a sessao.
+// Mesma trava das outras rotas /api/voz/*: legado_ok (origem/chave).
+using namespace ligacao;
+
+static std::mutex g_sessoes_mutex;
+static std::map<std::string, std::shared_ptr<SessaoVoz>> g_sessoes;
+
+static std::string fmt_num(double v) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.3f", v);
+    return buf;
+}
+static double ms_desde(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+static std::string param_sessao(const HttpRequest& req) {
+    size_t p = req.path.find("sessao=");
+    if (p == std::string::npos) return "";
+    std::string id = req.path.substr(p + 7);
+    size_t fim = id.find_first_of("&# ");
+    if (fim != std::string::npos) id = id.substr(0, fim);
+    for (char c : id)
+        if (!std::isalnum((unsigned char)c) && c != '-' && c != '_')
+            return "";
+    return id;
+}
+static std::shared_ptr<SessaoVoz> achar_sessao(const HttpRequest& req) {
+    std::string id = param_sessao(req);
+    if (id.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(g_sessoes_mutex);
+    auto it = g_sessoes.find(id);
+    return it == g_sessoes.end() ? nullptr : it->second;
+}
+static void erro_json(sock_t fd, int status, const char* texto,
+                      const std::string& msg) {
+    send_response(fd, status, texto, "application/json; charset=utf-8",
+                  "{\"error\":\"" + json_escape(msg) + "\"}");
+}
+// Publica evento; fila cheia = cliente nao esta lendo: cancela a sessao
+// em vez de acumular audio em memoria (limite duro, ver ligacao.h).
+static void publicar(const std::shared_ptr<SessaoVoz>& s, uint64_t geracao,
+                     const std::string& tipo, const std::string& campos) {
+    std::string json = "{\"tipo\":\"" + tipo + "\",\"sessao\":\"" + s->id() +
+                       "\",\"geracao\":" + std::to_string(geracao) +
+                       (campos.empty() ? "" : "," + campos) + "}";
+    if (!s->publicar_evento(json) && !s->encerrada()) {
+        std::fprintf(stderr, "[ligacao] fila de eventos cheia; sessao %s "
+                             "cancelada (cliente nao esta lendo)\n",
+                     s->id().c_str());
+        s->cancelar();
+    }
+}
+static std::string campo_texto(const char* nome, const std::string& valor) {
+    return std::string("\"") + nome + "\":\"" + json_escape(valor) + "\"";
+}
+
+// Whisper parcial em trabalhador proprio: nunca segura o POST do chunk
+// nem empilha (reservar_parcial + try_lock no mutex do Whisper).
+static void talvez_parcial(const std::shared_ptr<SessaoVoz>& s) {
+    if (g_opts.modelo_whisper.empty() || !s->parcial_ligado()) return;
+    if (!s->reservar_parcial()) return;
+    uint64_t geracao = s->geracao();
+    double inicio_s = 0.0;
+    std::vector<float> janela = s->janela_parcial(inicio_s);
+    std::thread([s, geracao, janela = std::move(janela), inicio_s] {
+        auto t0 = std::chrono::steady_clock::now();
+        stt::TranscribeResult r;
+        std::string erro;
+        if (!transcrever_amostras(janela, Limites::kTaxaHz, r, erro,
+                                  /*esperar=*/false)) {
+            s->parcial_cancelado(geracao);  // ocupado: proximo chunk tenta
+            return;
+        }
+        double ms = ms_desde(t0);
+        s->parcial_concluido(geracao, ms / 1000.0);
+        if (s->cancelado(geracao) ||
+            s->estado() != EstadoSessao::Ouvindo)
+            return;  // barge-in/final chegou antes: parcial velho fora
+        publicar(s, geracao, "parcial",
+                 campo_texto("texto", r.text) +
+                     ",\"janela_inicio_s\":" + fmt_num(inicio_s) +
+                     ",\"audio_s\":" +
+                     fmt_num((double)janela.size() / Limites::kTaxaHz) +
+                     ",\"ms\":" + fmt_num(ms));
+    }).detach();
+}
+
+// Trabalhador do turno: Whisper final -> LLM streaming -> frases -> TTS.
+// Roda fora da thread do POST finalizar (que responde 202 na hora).
+static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
+                              std::vector<float> audio,
+                              std::string texto_direto, int max_tokens,
+                              double temp) {
+    auto t_turno = std::chrono::steady_clock::now();
+    auto fim_erro = [&](const std::string& msg) {
+        if (!s->cancelado(geracao)) {
+            publicar(s, geracao, "erro", campo_texto("mensagem", msg));
+            publicar(s, geracao, "done",
+                     "\"cancelado\":false,\"erro\":true,\"total_ms\":" +
+                         fmt_num(ms_desde(t_turno)));
+        }
+        s->turno_concluido(geracao);
+    };
+
+    std::string pergunta = texto_direto;
+    double whisper_ms = 0.0;
+    if (texto_direto.empty()) {
+        auto t0 = std::chrono::steady_clock::now();
+        stt::TranscribeResult r;
+        std::string erro;
+        bool ok = transcrever_amostras(audio, Limites::kTaxaHz, r, erro,
+                                       /*esperar=*/true);
+        whisper_ms = ms_desde(t0);
+        audio.clear();
+        audio.shrink_to_fit();
+        if (s->cancelado(geracao)) return;  // barge-in: descarta em silencio
+        if (!ok) { fim_erro(erro); return; }
+        pergunta = r.text;
+        publicar(s, geracao, "final",
+                 campo_texto("texto", pergunta) +
+                     ",\"rota\":\"whisper\",\"whisper_ms\":" +
+                     fmt_num(whisper_ms));
+    } else {
+        publicar(s, geracao, "final",
+                 campo_texto("texto", pergunta) +
+                     ",\"rota\":\"texto_direto\",\"whisper_ms\":0");
+    }
+    // Aparar: Whisper devolve espacos nas pontas; vazio = nao ouviu fala.
+    size_t a = pergunta.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) {
+        publicar(s, geracao, "done",
+                 "\"cancelado\":false,\"sem_fala\":true,\"whisper_ms\":" +
+                     fmt_num(whisper_ms) + ",\"total_ms\":" +
+                     fmt_num(ms_desde(t_turno)));
+        s->turno_concluido(geracao);
+        return;
+    }
+    pergunta = pergunta.substr(a);
+
+    // LLM: um por vez (KV unico). Espera conferindo o cancelamento —
+    // barge-in enquanto outro turno gera nao fica preso atras dele.
+    std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
+    while (!lock.try_lock()) {
+        if (s->cancelado(geracao)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (s->cancelado(geracao)) return;
+    if (!g_state.backend) { fim_erro("nenhum modelo carregado"); return; }
+    g_state.sampling.temperature = (float)temp;
+    g_state.sampling.repeat_penalty = 1.25f;
+    g_state.max_tokens = max_tokens;
+    chat_init(g_state, false);
+
+    auto fila = s->fila_frases();
+    auto flag = s->flag_cancelar();
+    std::atomic<long long> primeiro_audio_ms{-1};
+    std::atomic<int> frases_faladas{0};
+    // Piper por frase, em paralelo ao LLM: a 1a frase toca enquanto o
+    // resto ainda gera. Entre frases confere a geracao (barge-in).
+    std::thread tts([&] {
+        FilaFrases::Item item;
+        while (true) {
+            if (!fila->tirar(item, std::chrono::milliseconds(500))) {
+                if (s->cancelado(geracao) || fila->fechada_e_vazia())
+                    return;
+                continue;
+            }
+            if (item.geracao != geracao || s->cancelado(geracao)) return;
+            auto t0 = std::chrono::steady_clock::now();
+            tts::AudioFala audio_fala;
+            std::string rota, erro;
+            if (!sintetizar_texto(item.texto, audio_fala, rota, erro)) {
+                if (!s->cancelado(geracao))
+                    publicar(s, geracao, "erro",
+                             campo_texto("mensagem", "TTS: " + erro));
+                continue;
+            }
+            if (s->cancelado(geracao)) return;  // sintetizou, mas ja era
+            long long esperado = -1;
+            primeiro_audio_ms.compare_exchange_strong(
+                esperado, (long long)ms_desde(t_turno));
+            ++frases_faladas;
+            publicar(s, geracao, "audio",
+                     "\"seq\":" + std::to_string(item.seq) + "," +
+                         campo_texto("texto", item.texto) + "," +
+                         campo_texto("rota", rota) +
+                         ",\"taxa\":" +
+                         std::to_string(audio_fala.taxa_amostragem) +
+                         ",\"duracao_s\":" +
+                         fmt_num(audio_fala.duracao_segundos()) +
+                         ",\"tts_ms\":" + fmt_num(ms_desde(t0)) +
+                         ",\"wav_b64\":\"" +
+                         base64(wav_bytes(audio_fala)) + "\"");
+        }
+    });
+
+    CortadorFrases cortador;
+    int seq = 0;
+    auto enfileirar = [&](const std::string& frase) {
+        ++seq;
+        publicar(s, geracao, "frase",
+                 "\"seq\":" + std::to_string(seq) + "," +
+                     campo_texto("texto", frase));
+        // Contrapressao limitada: fila cheia espera o Piper drenar,
+        // conferindo o barge-in; nunca cresce alem do teto.
+        while (!fila->empurrar({frase, geracao, seq})) {
+            if (s->cancelado(geracao)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+    };
+    auto t_llm = std::chrono::steady_clock::now();
+    std::string resposta = chat_reply(
+        g_state, pergunta, /*stream_stdout=*/false, /*live_stats=*/false,
+        [&](const std::string& pedaco, int n, double) {
+            if (s->cancelado(geracao)) return;
+            publicar(s, geracao, "token",
+                     campo_texto("texto", pedaco) +
+                         ",\"n\":" + std::to_string(n));
+            for (const auto& frase : cortador.alimentar(pedaco))
+                enfileirar(frase);
+        },
+        flag.get());
+    double llm_ms = ms_desde(t_llm);
+    bool cancelado = s->cancelado(geracao) || flag->load();
+    if (!cancelado)
+        for (const auto& frase : cortador.finalizar()) enfileirar(frase);
+    fila->fechar();
+    tts.join();  // sai ao drenar a fila fechada ou ao ver o cancelamento
+    lock.unlock();
+
+    if (!s->cancelado(geracao)) {
+        long long pa = primeiro_audio_ms.load();
+        publicar(s, geracao, "done",
+                 campo_texto("texto", resposta) +
+                     ",\"cancelado\":" + (cancelado ? "true" : "false") +
+                     ",\"frases\":" + std::to_string(frases_faladas.load()) +
+                     ",\"whisper_ms\":" + fmt_num(whisper_ms) +
+                     ",\"llm_ms\":" + fmt_num(llm_ms) +
+                     ",\"primeiro_audio_ms\":" +
+                     (pa < 0 ? std::string("null") : std::to_string(pa)) +
+                     ",\"total_ms\":" + fmt_num(ms_desde(t_turno)));
+    }
+    s->turno_concluido(geracao);
+}
+
+static void handle_sessao_criar(const HttpRequest& req, sock_t fd) {
+    std::lock_guard<std::mutex> lk(g_sessoes_mutex);
+    // Expira ociosas antes de contar (sessao esquecida nao trava a vaga).
+    for (auto it = g_sessoes.begin(); it != g_sessoes.end();) {
+        if (it->second->ociosa_s() > Limites::kTtlOciosaS &&
+            it->second->estado() == EstadoSessao::Ouvindo) {
+            it->second->encerrar();
+            it = g_sessoes.erase(it);
+        } else ++it;
+    }
+    if (g_sessoes.size() >= Limites::kMaxSessoes) {
+        erro_json(fd, 429, "Too Many Requests",
+                  "maximo de sessoes de voz simultaneas (encerre uma)");
+        return;
+    }
+    auto s = std::make_shared<SessaoVoz>(novo_id("voz-"));
+    bool parcial = true;
+    if (json_get_bool(req.body, "parcial", parcial))
+        s->definir_parcial(parcial);
+    g_sessoes[s->id()] = s;
+    send_response(fd, 201, "Created", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"sessao\":\"" + s->id() +
+                      "\",\"taxa_hz\":" + std::to_string(Limites::kTaxaHz) +
+                      ",\"max_segundos_turno\":" +
+                      fmt_num(Limites::kMaxSegundosTurno) +
+                      ",\"max_chunk_bytes\":" +
+                      std::to_string(Limites::kMaxChunkBytes) +
+                      ",\"whisper\":" +
+                      (g_opts.modelo_whisper.empty() ? "false" : "true") +
+                      "}");
+}
+
+static void handle_sessao_eventos(const HttpRequest& req, sock_t fd) {
+    auto s = achar_sessao(req);
+    if (!s) { erro_json(fd, 404, "Not Found", "sessao nao encontrada"); return; }
+    s->tocar();
+    std::string head =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Connection: close\r\n\r\n";
+    if (!send_raw(fd, head)) return;
+    publicar(s, s->geracao(), "pronta", "");
+    while (true) {
+        std::string json;
+        if (s->esperar_evento(json, std::chrono::milliseconds(5000))) {
+            s->tocar();
+            if (!send_chunk(fd, "data: " + json + "\n\n")) break;
+        } else if (s->encerrada()) {
+            break;  // drenou tudo, inclusive o evento encerrada
+        } else {
+            // Heartbeat: mantem o socket vivo alem do timeout de 10 s e
+            // descobre cliente que sumiu (send falha -> cancela o turno).
+            if (!send_chunk(fd, ": ping\n\n")) break;
+            if (s->ociosa_s() > Limites::kTtlOciosaS &&
+                s->estado() == EstadoSessao::Ouvindo)
+                break;
+        }
+    }
+    send_chunked_end(fd);
+    // Cliente sumiu no meio: nao deixa LLM/TTS trabalhando p/ ninguem.
+    if (!s->encerrada() && s->estado() == EstadoSessao::Processando)
+        s->cancelar();
+}
+
+static void handle_sessao_audio(const HttpRequest& req, sock_t fd) {
+    auto s = achar_sessao(req);
+    if (!s) { erro_json(fd, 404, "Not Found", "sessao nao encontrada"); return; }
+    AckAudio ack;
+    if (req.content_type.rfind("audio/wav", 0) == 0 ||
+        req.content_type.rfind("audio/x-wav", 0) == 0) {
+        ack = s->substituir_wav(req.body);
+    } else if (req.content_type.rfind("audio/L16", 0) == 0 ||
+               req.content_type.rfind("audio/pcm", 0) == 0 ||
+               req.content_type.rfind("application/octet-stream", 0) == 0) {
+        // Taxa declarada diferente de 16 kHz e recusa, nao chute.
+        size_t rp = req.content_type.find("rate=");
+        if (rp != std::string::npos &&
+            std::atoi(req.content_type.c_str() + rp + 5) != Limites::kTaxaHz) {
+            erro_json(fd, 415, "Unsupported Media Type",
+                      "PCM cru precisa ser 16 kHz mono (ou mande WAV)");
+            return;
+        }
+        ack = s->adicionar_pcm16(req.body);
+    } else {
+        erro_json(fd, 415, "Unsupported Media Type",
+                  "Content-Type deve ser audio/L16, audio/pcm, "
+                  "application/octet-stream (PCM16 16 kHz) ou audio/wav");
+        return;
+    }
+    if (!ack.ok) { erro_json(fd, 400, "Bad Request", ack.erro); return; }
+    talvez_parcial(s);
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"segundos\":" + fmt_num(ack.segundos) +
+                      ",\"endpoint_sugerido\":" +
+                      (ack.endpoint_sugerido ? "true" : "false") +
+                      ",\"teto_atingido\":" +
+                      (ack.teto_atingido ? "true" : "false") + "}");
+}
+
+static void handle_sessao_finalizar(const HttpRequest& req, sock_t fd) {
+    auto s = achar_sessao(req);
+    if (!s) { erro_json(fd, 404, "Not Found", "sessao nao encontrada"); return; }
+    double max_tokens = Limites::kMaxTokensVoz, temp = 0.5;
+    json::get_number(req.body, "max_tokens", max_tokens);
+    json::get_number(req.body, "temp", temp);
+    if (!(max_tokens >= 1)) max_tokens = Limites::kMaxTokensVoz;
+    if (max_tokens > 160) max_tokens = 160;  // falado: curto por teto
+    if (!(temp >= 0.0) || temp > 2.0) temp = 0.5;
+    std::string texto;
+    json::get_string(req.body, "texto", texto);
+    if (texto.size() > 2000) texto.resize(2000);
+
+    std::vector<float> audio;
+    std::string erro;
+    uint64_t geracao = texto.empty() ? s->fechar_turno(audio, erro)
+                                     : s->fechar_turno_texto(erro);
+    if (geracao == 0) { erro_json(fd, 409, "Conflict", erro); return; }
+    std::thread(trabalhador_turno, s, geracao, std::move(audio), texto,
+                (int)max_tokens, temp)
+        .detach();
+    send_response(fd, 202, "Accepted", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"geracao\":" + std::to_string(geracao) +
+                      "}");
+}
+
+static void handle_sessao_cancelar(const HttpRequest& req, sock_t fd) {
+    auto s = achar_sessao(req);
+    if (!s) { erro_json(fd, 404, "Not Found", "sessao nao encontrada"); return; }
+    uint64_t antes = s->geracao();
+    s->cancelar();
+    publicar(s, s->geracao(), "cancelado",
+             "\"geracao_cancelada\":" + std::to_string(antes));
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true,\"geracao\":" +
+                      std::to_string(s->geracao()) + "}");
+}
+
+static void handle_sessao_encerrar(const HttpRequest& req, sock_t fd) {
+    auto s = achar_sessao(req);
+    if (!s) { erro_json(fd, 404, "Not Found", "sessao nao encontrada"); return; }
+    publicar(s, s->geracao(), "encerrada", "");
+    s->encerrar();
+    std::lock_guard<std::mutex> lk(g_sessoes_mutex);
+    g_sessoes.erase(s->id());
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true}");
 }
 
 static void handle_connection(sock_t fd) {
@@ -1569,6 +2993,25 @@ static void handle_connection(sock_t fd) {
                 handle_voz_transcrever(req, fd);
         } else if (req.method == "POST" && path == "/api/voz/falar") {
             if (legado_ok(req, fd, true)) handle_voz_falar(req, fd);
+        } else if (req.method == "POST" &&
+                   path == "/api/ligacao/transcrever-parcial") {
+            if (legado_ok(req, fd, true, /*exigir_json=*/false))
+                handle_voz_transcrever(req, fd, /*parcial=*/true);
+        } else if (req.method == "POST" && path == "/api/ligacao/cancelar") {
+            if (legado_ok(req, fd, true)) handle_ligacao_cancelar(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/sessao") {
+            if (legado_ok(req, fd, true)) handle_sessao_criar(req, fd);
+        } else if (req.method == "GET" && path == "/api/voz/sessao/eventos") {
+            if (legado_ok(req, fd, false)) handle_sessao_eventos(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/sessao/audio") {
+            if (legado_ok(req, fd, true, /*exigir_json=*/false))
+                handle_sessao_audio(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/sessao/finalizar") {
+            if (legado_ok(req, fd, true)) handle_sessao_finalizar(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/sessao/cancelar") {
+            if (legado_ok(req, fd, true)) handle_sessao_cancelar(req, fd);
+        } else if (req.method == "POST" && path == "/api/voz/sessao/encerrar") {
+            if (legado_ok(req, fd, true)) handle_sessao_encerrar(req, fd);
         } else if (req.method == "POST" && path == "/api/agente") {
             handle_agente(req, fd);
         } else if (req.method == "OPTIONS") {
@@ -1581,6 +3024,11 @@ static void handle_connection(sock_t fd) {
 }
 
 int run_http_server(const ServeOptions& opts) {
+#if !defined(_WIN32)
+    // Cinto e suspensorio do MSG_NOSIGNAL: nenhum send em socket
+    // fechado derruba o processo (barge-in/abort e o caminho normal).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     g_opts = opts;
     // Voz do navegador sem flag nova: procura Whisper/Piper nos
     // lugares padrao (~/Modelos/...), pra o comando de sempre ja

@@ -222,6 +222,8 @@ if(LUNA_BUILD_TESTS)
   target_link_libraries(luna_testes_tts_backend PRIVATE luna_core)
   add_executable(luna_testes_pipeline tests/teste_pipeline.cpp)
   target_link_libraries(luna_testes_pipeline PRIVATE luna_core)
+  add_executable(luna_testes_ligacao tests/teste_ligacao.cpp)
+  target_link_libraries(luna_testes_ligacao PRIVATE luna_core)
   # Encadeamento do pipeline de ponta a ponta (subprocessos):
   #   python3 tests/testar_pipeline.py build/luna
 endif()

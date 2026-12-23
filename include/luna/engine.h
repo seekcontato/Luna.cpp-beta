@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <atomic>
 #include <functional>
 
 namespace luna {
@@ -100,9 +101,14 @@ using TokenCallback = std::function<void(const std::string& piece, int n_so_far,
 // (só em memória; nada é gravado em disco). Se a janela encheu, abre uma
 // nova ramificação (resumo + últimos turnos herdados) em vez de descartar
 // os turnos antigos. Depois: grava o turno no histórico.
+// `cancelar` (ligacao de voz/barge-in): flag atomica conferida antes da
+// geracao e apos cada on_token; ligada, para no proximo token, guarda o
+// parcial falado no historico e marca a janela p/ recompor (o turno nao
+// fechou com <|im_end|>, entao o KV nao serve p/ continuar direto).
 std::string chat_reply(ChatState& S, const std::string& user_msg,
                         bool stream_stdout, bool live_stats,
-                        const TokenCallback& on_token = nullptr);
+                        const TokenCallback& on_token = nullptr,
+                        const std::atomic<bool>* cancelar = nullptr);
 
 // Troca de ramificação (1.8.4): recompõe a janela e, se há turnos da
 // ramificação atual fora dela, resume-os e abre uma nova ramificação.

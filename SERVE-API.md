@@ -120,3 +120,71 @@ curl -s localhost:8080/v1/models -H "Authorization: Bearer troque-esta-chave-lon
 ```
 curl -s localhost:8080/api/agente -H "Authorization: Bearer troque-esta-chave-longa" -H "Content-Type: application/json" -d '{"tarefa":"quais arquivos tem aqui?"}'
 ```
+
+## Ligação de voz em tempo real — cliente da página (rotas alias)
+
+O botão **Ligar** da página usa o cliente embutido
+(`ferramentas/ligacao/ligacao.js`: VAD no navegador, barge-in, TTS por
+frase) falando com as rotas que já existiam + duas alias:
+
+```
+POST /api/voz/transcrever                WAV final -> {texto}
+POST /api/ligacao/transcrever-parcial    WAV crescente -> {texto,parcial:true}
+                                         Whisper ocupado -> 429 (sem fila)
+POST /api/generate                       NDJSON token/done (done traz
+                                         "cancelado":true|false)
+POST /api/voz/falar                      {texto} -> WAV por frase
+POST /api/ligacao/cancelar               {sessao,turno,motivo} ->
+                                         {ok,cancelado} (barge-in: para
+                                         o generate em voo no próximo
+                                         token; idempotente)
+```
+
+Cabeçalhos do cliente: `X-Luna-Sessao`/`X-Luna-Turno` correlacionam o
+cancelamento (cancel atrasado de turno velho não mata o turno novo).
+Config da ligação: `temp 0.5`, `max_tokens 48` (servidor impõe teto
+96 quando `X-Luna-Sessao` vem presente). Parcial **desligada por
+padrão** na página (checkbox liga): cada parcial é um Whisper inteiro
+(RTF > 1 medido na VM), não acelera o final e compete por CPU.
+Abortar o fetch também cancela: `send` usa `MSG_NOSIGNAL` e o serve
+ignora `SIGPIPE` — fechar a aba/barge-in não derruba o processo.
+
+## Ligação de voz em tempo real — sessão SSE (`/api/voz/sessao/*`)
+
+Alternativa orquestrada no servidor (mesma trava `legado_ok`), mantida
+e testada; o cliente da página hoje usa as rotas alias acima.
+
+Sem WebSocket: POST de chunks + SSE. Mesma trava de origem/chave das
+outras rotas `/api/voz/*` (`legado_ok`).
+
+```
+POST /api/voz/sessao                      {"parcial":true} -> 201 {sessao,...}
+GET  /api/voz/sessao/eventos?sessao=ID    SSE (fetch+stream; EventSource
+                                          não manda Authorization)
+POST /api/voz/sessao/audio?sessao=ID      chunk PCM16 16 kHz cru
+                                          (audio/L16) ou WAV parcial
+                                          crescente (audio/wav)
+POST /api/voz/sessao/finalizar?sessao=ID  {max_tokens?,temp?,texto?} -> 202
+POST /api/voz/sessao/cancelar?sessao=ID   barge-in
+POST /api/voz/sessao/encerrar?sessao=ID   fecha a sessão
+```
+
+Eventos SSE (JSON): `pronta`, `parcial` (Whisper periódico em janela
+deslizante de 12 s, um por vez, recuo adaptativo — parcial lento não
+repete já; desligável com `{"parcial":false}`), `final` (texto + rota
+`whisper`/`texto_direto`), `token`, `frase`, `audio` (WAV base64 por
+frase, Piper em fila em paralelo ao LLM, rota rotulada), `done` (com
+`whisper_ms`, `llm_ms`, `primeiro_audio_ms`, `total_ms`), `cancelado`,
+`erro`, `encerrada`.
+
+Limites: 2 sessões, turno de fala até 60 s, chunk até 256 KB, fila de
+frases 8, fila de eventos 64/6 MB (cliente que não lê cancela a
+sessão), sessão ociosa expira em 120 s, resposta de voz até 160 tokens
+(padrão 48, temp padrão 0.5). O ack do chunk traz `endpoint_sugerido` (VAD de silêncio
+no servidor: 0,7 s após fala) — quem finaliza é o cliente.
+
+Barge-in: `cancelar` liga a flag atômica que o engine confere token a
+token e sobe a geração da sessão; frase em síntese e Whisper em voo
+terminam por dentro mas o resultado é descartado (não dá pra
+interromper Whisper/Piper no meio) — o cliente para de tocar na hora.
+Detalhes, decisão de protocolo e latências: `RELATORIO-LIGACAO.md`.
