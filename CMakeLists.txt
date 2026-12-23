@@ -127,19 +127,75 @@ target_link_libraries(luna_core PUBLIC Threads::Threads)
 # -----------------------------------------------------------------------------
 option(LUNA_TTS_ONNXRUNTIME "TTS neural Piper via onnxruntime (opcional)" OFF)
 if(LUNA_TTS_ONNXRUNTIME)
+  # Prefixos candidatos: ONNXRUNTIME_ROOT, $PREFIX do Termux (nem sempre a
+  # variavel PREFIX chega ao CMake, entao o caminho padrao do Termux entra
+  # explicito) e os prefixos de sistema.
+  set(_ort_prefixos ${ONNXRUNTIME_ROOT} $ENV{ONNXRUNTIME_ROOT} $ENV{PREFIX}
+      /data/data/com.termux/files/usr /usr /usr/local)
+  list(REMOVE_DUPLICATES _ort_prefixos)
+  # No Termux o pacote pode ser o Python: a lib fica em
+  # $PREFIX/lib/python3.x/site-packages/onnxruntime/capi/ (as vezes so com
+  # nome versionado, libonnxruntime.so.1.x) e os headers podem nao vir.
+  set(_ort_globs_inc "" )
+  set(_ort_globs_lib "")
+  foreach(_p IN LISTS _ort_prefixos)
+    if(_p)
+      file(GLOB _g "${_p}/lib/python*/site-packages/onnxruntime/include"
+                   "${_p}/lib/python*/site-packages/onnxruntime/capi")
+      list(APPEND _ort_globs_inc ${_g})
+      file(GLOB _g "${_p}/lib/python*/site-packages/onnxruntime/capi")
+      list(APPEND _ort_globs_lib ${_g})
+    endif()
+  endforeach()
   find_path(ONNXRUNTIME_INCLUDE_DIR NAMES onnxruntime_cxx_api.h
-    HINTS ${ONNXRUNTIME_ROOT}/include $ENV{ONNXRUNTIME_ROOT}/include
-          $ENV{PREFIX}/include /usr/include /usr/local/include)
+    HINTS ${_ort_globs_inc}
+    PATHS ${_ort_prefixos}
+    PATH_SUFFIXES include include/onnxruntime)
   find_library(ONNXRUNTIME_LIB NAMES onnxruntime
-    HINTS ${ONNXRUNTIME_ROOT}/lib $ENV{ONNXRUNTIME_ROOT}/lib
-          $ENV{PREFIX}/lib /usr/lib /usr/local/lib)
+    HINTS ${_ort_globs_lib}
+    PATHS ${_ort_prefixos}
+    PATH_SUFFIXES lib lib64)
+  if(NOT ONNXRUNTIME_LIB)
+    # So existe a lib versionada (libonnxruntime.so.1.32.0, sem symlink .so):
+    # find_library nao casa esse nome, entao procura na mao nos mesmos lugares.
+    foreach(_d IN LISTS _ort_globs_lib)
+      file(GLOB _cands "${_d}/libonnxruntime.so.*")
+      if(_cands)
+        list(SORT _cands)
+        list(GET _cands -1 ONNXRUNTIME_LIB)
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(NOT ONNXRUNTIME_INCLUDE_DIR)
+    # Reserva: headers oficiais MIT embutidos (third_party/onnxruntime).
+    # A biblioteca continua sendo a do sistema; so o header vem daqui.
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/include/onnxruntime_cxx_api.h)
+      set(ONNXRUNTIME_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/include)
+      message(STATUS "TTS neural: headers do onnxruntime nao achados no sistema, usando os embutidos (third_party/onnxruntime, MIT)")
+    endif()
+  endif()
   if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIB)
-    message(FATAL_ERROR "LUNA_TTS_ONNXRUNTIME=ON precisa de onnxruntime (headers+lib). Termux: pkg install onnxruntime. PC: baixe o tarball oficial e passe -DONNXRUNTIME_ROOT=<pasta extraida>")
+    message(FATAL_ERROR "LUNA_TTS_ONNXRUNTIME=ON nao achou a biblioteca do onnxruntime. Termux: pkg install onnxruntime e confira com: find $PREFIX -name 'libonnxruntime*' 2>/dev/null. PC: baixe o tarball oficial e passe -DONNXRUNTIME_ROOT=<pasta extraida>")
   endif()
   target_include_directories(luna_core PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
   target_compile_definitions(luna_core PUBLIC LUNA_TTS_ONNXRUNTIME)
   target_link_libraries(luna_core PUBLIC ${ONNXRUNTIME_LIB})
-  message(STATUS "TTS neural: onnxruntime em ${ONNXRUNTIME_LIB}")
+  # A lib pode morar fora do caminho padrao do carregador (site-packages):
+  # grava o diretorio dela no RPATH pra o binario achar em tempo de execucao.
+  get_filename_component(_ort_lib_dir ${ONNXRUNTIME_LIB} DIRECTORY)
+  # O SONAME da lib e libonnxruntime.so.1; se no disco ela so existe com
+  # nome versionado (libonnxruntime.so.1.32.0), o carregador nao acha pelo
+  # SONAME. Cria o link com o nome do SONAME dentro da pasta de build e
+  # poe os dois diretorios no RPATH.
+  set(_ort_rpath "${_ort_lib_dir}")
+  if(NOT EXISTS "${_ort_lib_dir}/libonnxruntime.so.1")
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/ort-lib)
+    file(CREATE_LINK ${ONNXRUNTIME_LIB} ${CMAKE_BINARY_DIR}/ort-lib/libonnxruntime.so.1 SYMBOLIC)
+    list(APPEND _ort_rpath ${CMAKE_BINARY_DIR}/ort-lib)
+  endif()
+  set(CMAKE_BUILD_RPATH "${_ort_rpath}" CACHE STRING "" FORCE)
+  message(STATUS "TTS neural: onnxruntime em ${ONNXRUNTIME_LIB} (headers em ${ONNXRUNTIME_INCLUDE_DIR})")
 endif()
 
 add_executable(luna src/main.cpp)
