@@ -34,7 +34,7 @@ static bool caminho_sensivel(const fs::path& base,const fs::path& alvo){
   std::error_code ec;
   fs::path rel=fs::relative(resolver(alvo),resolver(base),ec);
   if(ec) rel=alvo;
-  for(auto&parte:rel){ std::string s=parte.string();
+  for(const auto& parte:rel){ std::string s=parte.string(); // iterador de path devolve temporario: auto& nao compila no Clang/Termux
     if(s!="." && s!=".." && componente_sensivel(s)) return true; }
   return false;
 }
