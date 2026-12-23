@@ -21,6 +21,7 @@
 #include "luna/embed.h"
 #include "luna/engine.h"
 #include "luna/httpserver.h"
+#include "luna/agente.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -2435,6 +2436,20 @@ static void teste_httpserver() {
 #endif
 }
 
+static void teste_agente() {
+    auto c = parse_ferramenta("ok <ferramenta>ler:nota.txt</ferramenta> fim");
+    CHECA(c.achou && c.nome=="ler" && c.argumento=="nota.txt");
+    CHECA(!parse_ferramenta("sem ferramenta").achou);
+    CHECA(!parse_ferramenta("<ferramenta>ler:x").achou);
+    std::error_code ec; fs::create_directories("/tmp/luna-agente-teste", ec);
+    { std::ofstream o("/tmp/luna-agente-teste/nota.txt"); o << "o gato Breg dorme no telhado\n"; }
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler","nota.txt").find("Breg")!=std::string::npos);
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler","../segredo").find("erro")==0);
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","buscar","telhado").find("nota.txt")!=std::string::npos);
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","listar","").find("nota.txt")!=std::string::npos);
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","apagar","nota.txt").find("erro")==0);
+    CHECA(fs::exists("/tmp/luna-agente-teste/nota.txt"));
+}
 int main() {
     teste_gpu();
     teste_row_bytes();
@@ -2456,6 +2471,7 @@ int main() {
     teste_sys_prompt();
     teste_ramificacoes();
     teste_httpserver();
+    teste_agente();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;

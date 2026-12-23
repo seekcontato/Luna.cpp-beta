@@ -10,6 +10,7 @@
 #include "luna/httpserver.h"
 #include "luna/embed.h"
 #include "luna/pool.h"
+#include "luna/agente.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,8 @@ static void usage(const char* p) {
         "             sem modelo: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s auto    [-m <modelo>] [--max N] [--temp F]  (escolhe o modelo e pergunta o que voce quer)\n"
         "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N]\n"
+        "  %s agente  -m <modelo> [--pasta <dir>] \"tarefa\"  (agente local: listar/ler/buscar/hora, so leitura)\n"
+        "  %s ferramenta listar|ler|buscar|hora [arg] [--pasta <dir>]  (testa a ferramenta sem modelo)\n"
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
@@ -477,6 +480,7 @@ struct Opts {
     float temp = 0.7f;
     int   max_tokens = 200;
     int   port = 8080;
+    std::string pasta = ".";
 };
 
 static void parse_opts(int argc, char** argv, int start, Opts& o) {
@@ -494,6 +498,7 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--out")      o.out = next();
         else if (a == "--port")     { const char* v = next(); if (*v) { o.port = std::atoi(v); if (o.port < 1) o.port = 8080; if (o.port > 65535) o.port = 65535; } }
         else if (a == "--dir")      o.models_dir = next();
+        else if (a == "--pasta")    o.pasta = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
         else if (a == "--help" || a == "-h") { /* tratado no main */ }
@@ -1481,6 +1486,39 @@ static int cmd_serve(int argc, char** argv) {
     return run_http_server(o.port, path, o.models_dir, o.ctx);
 }
 
+// ---------- agente (beta): modelo + ferramentas seguras, só leitura ----------
+static int cmd_ferramenta(int argc, char** argv) {
+    if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora [arg] [--pasta <dir>]\n"); return 1; }
+    Opts o; parse_opts(argc, argv, 3, o);
+    std::string arg = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "";
+    std::printf("%s\n", executar_ferramenta(o.pasta, argv[2], arg).c_str());
+    return 0;
+}
+static int cmd_agente(int argc, char** argv) {
+    Opts o; o.temp = 0.0f; o.max_tokens = 160; if (!o.ctx) o.ctx = 1024;
+    parse_opts(argc, argv, 2, o);
+    std::string tarefa;
+    for (int i = 2; i < argc; ++i) { std::string a = argv[i];
+        if (a.rfind("-",0)==0) { if (a=="-m"||a=="--pasta"||a=="--temp"||a=="--max"||a=="--ctx") i++; continue; }
+        if (!tarefa.empty()) tarefa += " "; tarefa += a; }
+    if (o.model.empty() || tarefa.empty()) { std::fprintf(stderr, "uso: luna agente -m <modelo> [--pasta <dir>] \"tarefa\"\n"); return 1; }
+    std::string path; if (!resolve_or_report(o.model, path)) return 1;
+    ChatState S; apply_opts(S, o);
+    if (!load_model_smart(S, path, false)) return 1;
+    chat_init(S, false);
+    std::string msg = instrucoes_agente() + "\n\nTarefa: " + tarefa;
+    for (int passo = 0; passo < 4; ++passo) {
+        std::string resp = chat_reply(S, msg, false, false);
+        auto c = parse_ferramenta(resp);
+        if (!c.achou) { std::printf("%s\n", resp.c_str()); return 0; }
+        std::fprintf(stderr, "[ferramenta] %s:%s\n", c.nome.c_str(), c.argumento.c_str());
+        std::string resultado = executar_ferramenta(o.pasta, c.nome, c.argumento);
+        msg = "Resultado da ferramenta " + c.nome + ":\n" + resultado + "\n\nTarefa original: " + tarefa + "\nResponda agora em portugues, curto e direto, usando o resultado. Nao repita a tarefa.";
+    }
+    std::fprintf(stderr, "[agente] limite de 4 passos atingido\n");
+    return 1;
+}
+
 int main(int argc, char** argv) {
     force_link_backends();
 
@@ -1499,6 +1537,8 @@ int main(int argc, char** argv) {
     if (cmd == "validate" && argc >= 3) return cmd_validate(argv[2]);
     if (cmd == "run")                   return cmd_run(argc, argv);
     if (cmd == "chat")                  return cmd_chat(argc, argv);
+    if (cmd == "agente")                return cmd_agente(argc, argv);
+    if (cmd == "ferramenta")            return cmd_ferramenta(argc, argv);
     if (cmd == "serve")                 return cmd_serve(argc, argv);
     if (cmd == "about")                 return cmd_about(argc, argv);
     if (cmd == "bench")                 return cmd_bench(argc, argv);
