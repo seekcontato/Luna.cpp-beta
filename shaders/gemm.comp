@@ -1,0 +1,152 @@
+// luna-lite 1.6.1 — GEMM/GEMV em Vulkan compute (reescrito com tiling).
+// y[b, i] = sum_j W[i, j] * x[b, j]
+//   modo 0: pesos F32 (linha i = n_in floats).
+//   modo 1: pesos Q4_K (bloco de 144 bytes / 256 valores, dequant no shader:
+//           valor = d*escala*q - dmin*min, q = nibble 0..15 — a mesma
+//           fórmula do dequant_q4_K em src/quant.cpp e do gsm_k4).
+//
+// Por que tiling (e não uma thread por saída, como na 1.6.0)?
+// Na 1.6.0 cada thread lia a linha inteira do peso sozinha: no prefill
+// em lote o mesmo peso era lido uma vez POR token do lote (14x no bench
+// do Qwen2.5-0.5B) e cada byte Q4_K custava uma leitura de palavra
+// inteira — e o bench no Mali-G52 ficou 4-6x mais lento que a CPU.
+// Aqui cada workgroup calcula um bloco 32 (linhas) x 8 (lote) e percorre
+// K em fatias de 32: o peso da fatia é carregado UMA vez na memória
+// compartilhada e reutilizado pelos 8 tokens do lote, e a entrada é
+// carregada uma vez e reutilizada pelas 32 linhas. A fatia de 32 casa
+// exatamente com o sub-bloco de 32 valores do Q4_K (mesma escala/min).
+// Uma invocação por elemento de saída continua valendo, mas o trabalho
+// de carregar o peso é dividido entre as 256 threads do workgroup.
+//
+// Acumulação na mesma ordem da CPU (fatia por fatia, k crescente), em
+// float — o resultado bate com a referência a menos de arredondamento.
+// Casos de borda (n_out, lote e n_in fora do múltiplo de 32/8) são
+// preenchidos com zero na carga; a referência em CPU
+// (gpu_reference_gemm_tiled, src/gpu.cpp) espelha este shader e é
+// testada contra a referência direta em tests/teste_unidade.cpp.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Pesos { uint w[]; };
+layout(std430, binding = 1) readonly buffer Entrada { float x[]; };
+layout(std430, binding = 2) buffer Saida { float y[]; };
+
+layout(push_constant) uniform Constantes {
+    uint modo;       // 0 = F32, 1 = Q4_K
+    uint n_in;
+    uint n_out;
+    uint lote;       // nº de vetores de entrada (1 = GEMV, >1 = GEMM)
+    uint row_bytes;  // bytes por linha de peso (Q4_K: 144*ceil(n_in/256))
+} pc;
+
+// Bloco do tiling: 32 linhas de saída x 8 do lote, fatia K de 32.
+// (+1 de padding nas linhas para evitar conflito de banco na shared.)
+const uint TI = 32u;
+const uint TB = 8u;
+const uint KC = 32u;
+
+shared float wsh[TI][KC + 1u];
+shared float xsh[TB][KC + 1u];
+
+// Byte k (k em bytes) a partir do byte base_byte do buffer de pesos.
+uint byte_no(uint base_byte, uint k) {
+    uint a = base_byte + k;
+    return (w[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu;
+}
+
+// Escala/min do par p (0..7) do gsm do Q4_K, como em gsm_k4 (quant.cpp).
+// sc[] são os 12 bytes de escala do bloco (lidos com byte_no).
+void gsm_q4k(uint p, uint bb, out uint S, out uint M) {
+    if (p < 4u) {
+        S = byte_no(bb + 4u, p) & 63u;
+        M = byte_no(bb + 4u, p + 4u) & 63u;
+    } else {
+        S = (byte_no(bb + 4u, p + 4u) & 0xFu) | ((byte_no(bb + 4u, p - 4u) >> 6u) << 4u);
+        M = (byte_no(bb + 4u, p + 4u) >> 4u) | ((byte_no(bb + 4u, p) >> 6u) << 4u);
+    }
+}
+
+// Layout Q4_K usado na carga em main(): uma fatia K de 32 valores é
+// exatamente um sub-bloco de 32 do Q4_K — mesmo grupo g de 64 valores,
+// mesma metade (nibble baixo ou alto) e mesma escala/min. Por isso a
+// escala é calculada uma vez por (linha, fatia) e os 32 bytes de qs
+// da fatia são 32 bytes seguidos (um nibble por byte), carregados
+// 4 de cada vez numa palavra só.
+
+void main() {
+    uint ntiles_i = (pc.n_out + TI - 1u) / TI;
+    uint itile = gl_WorkGroupID.x % ntiles_i;
+    uint btile = gl_WorkGroupID.x / ntiles_i;
+    uint i0 = itile * TI;
+    uint b0 = btile * TB;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint bi = tid / TI;   // 0..7  (linha do lote dentro do bloco)
+    uint ii = tid % TI;   // 0..31 (linha de saída dentro do bloco)
+
+    float acc = 0.0;
+    uint nchunks = (pc.n_in + KC - 1u) / KC;
+    for (uint c = 0u; c < nchunks; ++c) {
+        uint k0 = c * KC;
+        // --- carga cooperativa do bloco na shared ---
+        // Peso: 32x32 = 1024 valores, 4 por thread — cada thread cuida
+        // de 4 valores CONSECUTIVOS da mesma linha (row = tid/8,
+        // kb4 = (tid%8)*4). Assim a escala/min do Q4_K (uma por linha
+        // e fatia) e a palavra de 4 bytes de qs são calculadas e
+        // carregadas UMA vez por thread, e não uma vez por valor.
+        {
+            uint row = tid / 8u;
+            uint kb4 = (tid % 8u) * 4u;
+            uint gr = i0 + row;
+            float ds = 0.0, dm = 0.0;
+            uint qw = 0u;
+            uint g = 0u, hi = 0u;
+            uint bb = 0u;
+            if (pc.modo == 1u && gr < pc.n_out && k0 < pc.n_in) {
+                uint kb = k0 >> 8u;
+                uint o = k0 & 255u;
+                g = o >> 6u;
+                hi = (o >> 5u) & 1u;
+                bb = gr * pc.row_bytes + kb * 144u;
+                vec2 dd = unpackHalf2x16(w[bb >> 2]); // dd.x = d, dd.y = dmin
+                uint S, M;
+                gsm_q4k((g << 1u) + hi, bb, S, M);
+                ds = dd.x * float(S);
+                dm = dd.y * float(M);
+                qw = w[(bb + 16u + g * 32u + kb4) >> 2];
+            }
+            for (uint v = 0u; v < 4u; ++v) {
+                uint k = kb4 + v;
+                uint gk = k0 + k;
+                float val = 0.0;
+                if (gr < pc.n_out && gk < pc.n_in) {
+                    if (pc.modo == 0u) {
+                        val = uintBitsToFloat(w[gr * pc.n_in + gk]);
+                    } else {
+                        uint qb = (qw >> (v * 8u)) & 0xFFu;
+                        uint q = (hi == 1u) ? (qb >> 4u) : (qb & 0xFu);
+                        val = ds * float(q) - dm;
+                    }
+                }
+                wsh[row][k] = val;
+            }
+        }
+        // Entrada: 8x32 = 256 valores, 1 por thread.
+        {
+            uint gb = b0 + bi;
+            uint gk = k0 + ii;
+            float val = 0.0;
+            if (gb < pc.lote && gk < pc.n_in) val = x[gb * pc.n_in + gk];
+            xsh[bi][ii] = val;
+        }
+        barrier();
+        // --- computação: cada thread soma a sua linha x coluna ---
+        for (uint k = 0u; k < KC; ++k) acc += wsh[ii][k] * xsh[bi][k];
+        barrier();
+    }
+
+    uint gb = b0 + bi;
+    uint gi = i0 + ii;
+    if (gb < pc.lote && gi < pc.n_out) y[gb * pc.n_out + gi] = acc;
+}

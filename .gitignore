@@ -1,0 +1,8 @@
+build/
+build-vulkan/
+build-asan/
+*.gguf
+models/*
+!models/.gitkeep
+outputs/
+tools/__pycache__/

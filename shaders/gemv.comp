@@ -1,0 +1,148 @@
+// luna-lite 1.6.2 — GEMM/GEMV em Vulkan compute (reescrito, sem tiling).
+// y[b, i] = sum_j W[i, j] * x[b, j]
+//   modo 0: pesos F32 (linha i = n_in floats).
+//   modo 1: pesos Q4_K REEMPACOTADOS (ver gpu_repack_q4k em src/gpu.cpp):
+//           por linha, [escalas: ngroups FP16][mins: ngroups FP16]
+//           [nibbles: ngroups*16 B], um grupo = 32 pesos consecutivos,
+//           byte k do grupo = (peso[2k+1] << 4) | peso[2k]. Escala/min
+//           do grupo = d*sc / dmin*mn já aplicados no reempacotamento
+//           (FP16), então o loop quente só faz: uvec4 + unpackHalf +
+//           dot(vec2) — sem bit-twiddling de escalas de 6 bits, sem
+//           stride de 144 B não alinhado.
+//
+// Por que este desenho (e não o tiling 32x8 da 1.6.1)?
+// Pesquisa (Arm Mali Best Practices + Chips and Cheese, ver MELHORIAS.md
+// §19): a Mali NÃO tem memória compartilhada dedicada — `shared` em
+// Vulkan é RAM do sistema; copiar global→shared só polui o cache, e
+// cada shader core só hospeda 1 workgroup com memória local. O tile
+// 32x8 com 256 threads e barreira por fatia destruía a ocupação (só
+// ~2 workgroups residentes no MC2 do Mali-G52) e, no decode (lote 1),
+// desperdiçava 31 das 32 linhas do tile. O bench no Mali-G52 da 1.6.1
+// ficou 4,73 tok/s (prefill em lote) contra 13,03 tok/s na CPU.
+//
+// Aqui, em vez disso:
+// - Uma thread por linha de saída (GEMV natural); o lote (até 8 por
+//   dispatch) vai em 8 acumuladores em registradores — o peso é lido
+//   UMA vez e reutilizado pelos tokens do lote, sem shared e sem
+//   barreira. O host divide lotes maiores em chunks de 8 dispatches
+//   dentro do MESMO command buffer / submit.
+// - Workgroup de 64 threads (múltiplo do subgroup do Mali, 8/16 —
+//   nunca 256, que é o teto da Arm para workgroup).
+// - Cargas vetorizadas de 128 bits (uvec4 nos nibbles, vec4 no F32).
+// - Ativações em FP16 (variante X_FP16: o buffer x guarda pares FP16
+//   empacotados em uint, lidos com unpackHalf2x16 — núcleo do GLSL,
+//   sem extensão), acumulação em FP32. O host converte x para FP16
+//   uma vez por matmul; se a criação do pipeline FP16 falhar, o
+//   runtime cai para a variante F32.
+// - A entrada x é preenchida com zeros pelo host até n_in (múltiplo
+//   de 32 no Q4_K, de 4 no F32), então o loop quente não precisa de
+//   teste de borda por elemento — só a linha de saída tem guarda.
+//
+// A referência em CPU (gpu_reference_gemm_repacked, src/gpu.cpp)
+// espelha este shader e é testada contra a referência direta em
+// tests/teste_unidade.cpp. A variante FP16 das ativações tem o mesmo
+// resultado a menos do arredondamento F32->FP16 de x.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Pesos { uint w[]; };
+#ifdef X_FP16
+layout(std430, binding = 1) readonly buffer Entrada { uint xh[]; };
+#else
+layout(std430, binding = 1) readonly buffer Entrada { float x[]; };
+#endif
+layout(std430, binding = 2) buffer Saida { float y[]; };
+
+layout(push_constant) uniform Constantes {
+    uint modo;       // 0 = F32, 1 = Q4_K reempacotado
+    uint n_in;       // dimensão de entrada PREENCHIDA (múltiplo de 32/4)
+    uint n_out;
+    uint lote;       // lote total (só para documentar; o chunk é b0/bcnt)
+    uint b0;         // offset do lote deste dispatch
+    uint bcnt;       // nº de tokens deste dispatch (<= 8)
+    uint row_bytes;  // bytes por linha de peso (Q4_K: stride reempacotado)
+} pc;
+
+// Máximo de tokens por dispatch (acumuladores em registradores).
+const int MAXB = 8;
+
+// vec2 de ativações do token b na posição k (k par, k+1 < n_in).
+vec2 xvec(uint b, uint k) {
+    uint idx = (pc.b0 + b) * pc.n_in + k;
+#ifdef X_FP16
+    return unpackHalf2x16(xh[idx >> 1]);
+#else
+    return vec2(x[idx], x[idx + 1u]);
+#endif
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n_out) return;
+
+    float acc[MAXB];
+    for (int b = 0; b < MAXB; ++b) acc[b] = 0.0;
+
+    if (pc.modo == 0u) {
+        // --- F32: 4 pesos por carga (vec4), 4 ativações por carga ---
+        uint base = row * pc.n_in;
+        for (uint k = 0u; k < pc.n_in; k += 4u) {
+            vec4 wv = vec4(uintBitsToFloat(w[base + k]),
+                           uintBitsToFloat(w[base + k + 1u]),
+                           uintBitsToFloat(w[base + k + 2u]),
+                           uintBitsToFloat(w[base + k + 3u]));
+            for (int b = 0; b < MAXB; ++b) {
+                if (b >= int(pc.bcnt)) break;
+                uint idx = (pc.b0 + uint(b)) * pc.n_in + k;
+#ifdef X_FP16
+                vec4 xv = vec4(unpackHalf2x16(xh[idx >> 1]),
+                               unpackHalf2x16(xh[(idx >> 1) + 1u]));
+#else
+                vec4 xv = vec4(x[idx], x[idx + 1u], x[idx + 2u], x[idx + 3u]);
+#endif
+                acc[b] += dot(wv, xv);
+            }
+        }
+    } else {
+        // --- Q4_K reempacotado: um grupo = 32 pesos ---
+        // Layout da linha (em uints, base = row * row_bytes/4):
+        //   [escalas: ngroups_pad/2 uints][mins: ngroups_pad/2 uints]
+        //   [nibbles: ngroups*4 uints]   (ngroups_pad = ngroups par)
+        uint ngroups = pc.n_in / 32u;
+        uint ngp = (ngroups + 1u) & ~1u;  // ngroups arredondado para par
+        uint base = row * (pc.row_bytes / 4u);
+        uint nib_base = base + ngp;  // escalas+mins ocupam ngp uints
+        for (uint g = 0u; g < ngroups; ++g) {
+            uint sp = w[base + (g >> 1)];
+            uint mp = w[base + (ngp >> 1) + (g >> 1)];
+            vec2 s2 = unpackHalf2x16(sp);
+            vec2 m2 = unpackHalf2x16(mp);
+            float sc = ((g & 1u) == 0u) ? s2.x : s2.y;
+            float mn = ((g & 1u) == 0u) ? m2.x : m2.y;
+            // 4 uints = 16 bytes = 32 pesos do grupo.
+            uvec4 nib = uvec4(w[nib_base + g * 4u],
+                              w[nib_base + g * 4u + 1u],
+                              w[nib_base + g * 4u + 2u],
+                              w[nib_base + g * 4u + 3u]);
+            uint k = g * 32u;
+            for (int u = 0; u < 4; ++u) {
+                uint word = nib[u];
+                uint kk = k + uint(u) * 8u;
+                for (int j = 0; j < 4; ++j) {
+                    uint byte_ = (word >> (uint(j) * 8u)) & 0xFFu;
+                    vec2 wv = vec2(float(byte_ & 0xFu), float(byte_ >> 4u)) * sc - mn;
+                    for (int b = 0; b < MAXB; ++b) {
+                        if (b >= int(pc.bcnt)) break;
+                        acc[b] += dot(wv, xvec(uint(b), kk + uint(j) * 2u));
+                    }
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < MAXB; ++b) {
+        if (b >= int(pc.bcnt)) break;
+        y[(pc.b0 + uint(b)) * pc.n_out + row] = acc[b];
+    }
+}

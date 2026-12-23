@@ -1,0 +1,134 @@
+cmake_minimum_required(VERSION 3.20)
+project(luna_lite VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# -----------------------------------------------------------------------------
+# De propósito, NENHUMA flag de -march é forçada aqui. A versão anterior
+# deste projeto ligava "-march=armv8.2-a+dotprod" pra qualquer build
+# aarch64, assumindo que todo chip ARM64 tem a extensão dotprod — o que não
+# é verdade (alguns SoCs de entrada/meio-termo não têm), e causava SIGILL
+# silencioso em hardware sem essa extensão.
+#
+# Aqui, o código de aceleração que precisa de dotprod (src/sdot.cpp) usa
+# atributos de "target" por função, então compila em QUALQUER build aarch64
+# sem precisar do -march global, e decide em TEMPO DE EXECUÇÃO (lendo a
+# capability real do chip) se usa ou não. Resultado: um binário só, sem
+# flags especiais, funciona em qualquer PC e qualquer Android.
+#
+# LUNA_NATIVE é opcional, pra quem quer espremer desempenho na MESMA
+# máquina onde vai compilar E rodar (não dá pra distribuir o binário pra
+# outro aparelho depois, pode usar instrução que o outro não tem).
+# -----------------------------------------------------------------------------
+option(LUNA_NATIVE "Compilar com -march=native (só pra uso na mesma máquina)" OFF)
+
+# -----------------------------------------------------------------------------
+# GPU via Vulkan compute (1.6.0). Padrão DESLIGADO: o build continua
+# funcionando em qualquer lugar, sem headers de Vulkan.
+#
+# Com -DLUNA_VULKAN=ON é preciso ter vulkan-headers + glslangValidator
+# (no Termux: pkg install vulkan-headers vulkan-loader-android shaderc;
+#  no Ubuntu/Debian: apt install libvulkan-dev glslang-tools).
+# O shader (shaders/gemv.comp) é compilado para SPIR-V no build e
+# embutido no binário, em DUAS variantes: com a entrada x em FP16
+# empacotado (kGemvF16Spv, usada quando o pipeline sobe) e com x em
+# F32 (kGemvSpv, fallback); em tempo de execução o libvulkan.so é
+# aberto com dlopen (nunca linkado), então o binário sobe normalmente
+# mesmo sem Vulkan instalado — só não usa a GPU. Sem GPU, tudo cai
+# para a CPU em silêncio (ver include/luna/gpu.h). CUDA e OpenCL não
+# são usados: CUDA só existe em NVIDIA (não há no celular) e o OpenCL
+# do fornecedor não é exposto de forma estável para apps Termux — o
+# caminho documentado para GPU no Android é o Vulkan (llama.cpp
+# GGML_VULKAN), que funciona no Mali via libvulkan.so, sem root.
+# -----------------------------------------------------------------------------
+option(LUNA_VULKAN "Compilar com backend de GPU Vulkan (compute shader)" OFF)
+
+if(LUNA_VULKAN)
+  find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h)
+  if(NOT VULKAN_INCLUDE_DIR)
+    message(FATAL_ERROR "LUNA_VULKAN=ON precisa de vulkan/vulkan.h (Termux: pkg install vulkan-headers; Ubuntu: apt install libvulkan-dev)")
+  endif()
+  find_program(GLSLANG_VALIDATOR NAMES glslangValidator)
+  if(NOT GLSLANG_VALIDATOR)
+    message(FATAL_ERROR "LUNA_VULKAN=ON precisa do glslangValidator (Termux: pkg install shaderc; Ubuntu: apt install glslang-tools)")
+  endif()
+  # shader -> SPIR-V -> header C embutido no binário (duas variantes)
+  set(GEMV_SPV ${CMAKE_BINARY_DIR}/gemv.spv)
+  set(GEMV_F16_SPV ${CMAKE_BINARY_DIR}/gemv_f16.spv)
+  set(GPU_SPIRV_H ${CMAKE_BINARY_DIR}/gpu_spirv.h)
+  set(GEMV_F16_SPIRV_H ${CMAKE_BINARY_DIR}/gemv_f16_spirv.h)
+  add_custom_command(
+    OUTPUT ${GEMV_SPV}
+    COMMAND ${GLSLANG_VALIDATOR} -V ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp -o ${GEMV_SPV}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp
+    COMMENT "Compilando shader Vulkan (shaders/gemv.comp -> SPIR-V, x F32)")
+  add_custom_command(
+    OUTPUT ${GEMV_F16_SPV}
+    COMMAND ${GLSLANG_VALIDATOR} -V -DX_FP16 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp -o ${GEMV_F16_SPV}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp
+    COMMENT "Compilando shader Vulkan (shaders/gemv.comp -> SPIR-V, x FP16)")
+  add_custom_command(
+    OUTPUT ${GPU_SPIRV_H}
+    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMV_SPV} -DOUT=${GPU_SPIRV_H} -DVAR=kGemvSpv
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${GEMV_SPV}
+    COMMENT "Embutindo SPIR-V no binario (gpu_spirv.h)")
+  add_custom_command(
+    OUTPUT ${GEMV_F16_SPIRV_H}
+    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMV_F16_SPV} -DOUT=${GEMV_F16_SPIRV_H} -DVAR=kGemvF16Spv
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${GEMV_F16_SPV}
+    COMMENT "Embutindo SPIR-V no binario (gemv_f16_spirv.h)")
+  add_custom_target(luna_spirv DEPENDS ${GPU_SPIRV_H} ${GEMV_F16_SPIRV_H})
+endif()
+
+if(MSVC)
+  set(CMAKE_CXX_FLAGS_RELEASE "/O2")
+else()
+  set(CMAKE_CXX_FLAGS_RELEASE "-O3 -funroll-loops")
+  if(LUNA_NATIVE)
+    add_compile_options(-march=native)
+  endif()
+endif()
+
+file(GLOB_RECURSE LUNA_CORE_SRC
+  src/*.cpp
+  src/backends/*/*.cpp
+)
+list(REMOVE_ITEM LUNA_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
+
+add_library(luna_core STATIC ${LUNA_CORE_SRC})
+target_include_directories(luna_core PUBLIC include)
+if(LUNA_VULKAN)
+  target_include_directories(luna_core PRIVATE ${CMAKE_BINARY_DIR} ${VULKAN_INCLUDE_DIR})
+  target_compile_definitions(luna_core PUBLIC LUNA_VULKAN)
+  add_dependencies(luna_core luna_spirv)
+  # dlopen (Linux/Android): o libvulkan.so é aberto em tempo de execução.
+  target_link_libraries(luna_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+find_package(Threads REQUIRED)
+target_link_libraries(luna_core PUBLIC Threads::Threads)
+
+add_executable(luna src/main.cpp)
+target_link_libraries(luna PRIVATE luna_core)
+
+if(WIN32)
+  target_link_libraries(luna_core PUBLIC ws2_32)
+endif()
+
+install(TARGETS luna RUNTIME DESTINATION bin)
+
+# Testes unitários (sem modelo, sem rede):
+#   cmake -B build -DLUNA_BUILD_TESTS=ON && cmake --build build -j && ./build/luna_testes
+option(LUNA_BUILD_TESTS "Compilar os testes unitarios (tests/teste_unidade.cpp)" OFF)
+if(LUNA_BUILD_TESTS)
+  add_executable(luna_testes tests/teste_unidade.cpp)
+  target_link_libraries(luna_testes PRIVATE luna_core)
+endif()
