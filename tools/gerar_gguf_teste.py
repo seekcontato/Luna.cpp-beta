@@ -26,9 +26,8 @@ Uso:
   sem treino (a geração sai sem sentido, como no F32). Serve para
   exercitar o caminho completo do luna — parser, validate, backend,
   run — com cada tipo novo. Tipos reconhecidos mas sem suporte no
-  luna (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M,
-  Q4_0_4_4, Q4_0_4_8, Q4_0_8_8) geram um arquivo válido que o `luna
-  validate` deve RECUSAR com o motivo em pt-BR.
+  luna (Q4_0_4_4, Q4_0_4_8, Q4_0_8_8) geram um arquivo válido que o
+  `luna validate` deve RECUSAR com o motivo em pt-BR.
 """
 import argparse
 import math
@@ -42,7 +41,8 @@ import sys
 # bloco usa fp16, ou como float32 1.0 / E8M0 / UE4M3 conforme o tipo.
 # (off, kind): off = byte inicial da escala; kind = "f16", "f32",
 # "e8m0" (MXFP4: e=128 -> d=1.0), "ue4m3" (NVFP4: 0x40 -> 1.0),
-# None = sem escala (valores diretos, zero é válido).
+# None = sem escala (valores diretos, zero é válido). "iq1m" = o d
+# fp16 espalhado nos nibbles altos das palavras de escala do IQ1_M.
 TIPOS = {
     "F32":      (0, 1, 4, None),
     "F16":      (1, 1, 2, None),
@@ -71,7 +71,7 @@ TIPOS = {
     "I32":      (26, 1, 4, None),
     "I64":      (27, 1, 8, None),
     "F64":      (28, 1, 8, None),
-    "IQ1_M":    (29, 256, 56, None),
+    "IQ1_M":    (29, 256, 56, (48, "iq1m")),
     "BF16":     (30, 1, 2, None),
     "Q4_0_4_4": (31, 32, 18, (0, "f16")),
     "Q4_0_4_8": (32, 32, 18, (0, "f16")),
@@ -105,6 +105,10 @@ def _bloco_um(tipo):
     elif kind == "ue4m3":
         for i in range(4):
             bloco[off + i] = 0x40  # UE4M3 2.0, que o ggml devolve * 0.5 = 1.0
+    elif kind == "iq1m":
+        # d=1,0 (fp16 0x3C00): nibbles altos das palavras em off..off+7
+        bloco[off + 5] = 0xC0
+        bloco[off + 7] = 0x30
     return bytes(bloco)
 
 

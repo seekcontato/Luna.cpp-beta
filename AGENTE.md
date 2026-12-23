@@ -38,10 +38,10 @@ cmake --build build -j4
 ./build/luna_testes
 ```
 ```
-./build/luna ferramenta listar --pasta ~
+./build/luna ferramenta listar --pasta ~/luna-agente
 ```
 ```
-./build/luna agente -m qwen2.5 --pasta ~ "quais arquivos tem aqui?"
+./build/luna agente -m qwen2.5 --pasta ~/luna-agente "quais arquivos tem aqui?"
 ```
 ```
 ./build/luna bench qwen2.5
@@ -73,11 +73,29 @@ Repetir o bench com `LUNA_THREADS=2`, `3`, `4`, `6` pra achar o melhor no A32.
   `notas` lê, `esquecer` só apaga com `sim`.
 - Testar sem modelo (um comando por bloco):
 ```
-./build/luna ferramenta lembrar "meu gato se chama Breg" --pasta ~
+./build/luna ferramenta lembrar "meu gato se chama Breg" --pasta ~/luna-agente
 ```
 ```
-./build/luna ferramenta notas --pasta ~
+./build/luna ferramenta notas --pasta ~/luna-agente
 ```
 ```
-./build/luna ferramenta esquecer Breg --pasta ~
+./build/luna ferramenta esquecer Breg --pasta ~/luna-agente
 ```
+
+## Endurecimento (auditoria de seguranca, rodada seguinte)
+- Use pasta dedicada (`~/luna-agente`), nao a casa inteira. Mesmo com
+  pasta ampla: oculto/sensivel (`.ssh`, `.env`, `*token*`, `*secret*`,
+  senha/chave) nao lista, nao le e nao entra no `buscar`; pasta-base `/`
+  e recusada; base inexistente e erro claro.
+- `ler` so arquivo comum e so os primeiros 64 KB (resultado cortado em
+  3000 bytes): `.gguf` gigante nao estoura a memoria e FIFO/dispositivo
+  e recusado sem travar. Notas tambem tem leitura limitada ao teto de
+  256 KB e hardlink pra fora e recusado.
+- `buscar` tem teto de varredura (2000 arquivos, profundidade 8).
+- Proposta do `esquecer` mostra quantas e quais notas casam antes do
+  `[s/N]`, com caminho absoluto. Temporario do `esquecer` e unico
+  (cria so se nao existir): nao destroi arquivo preexistente.
+- `hora` em 12 horas com manha/tarde/noite/madrugada.
+- Sampler: correcao da frente sampler aplicada (semantica top-p
+  renormalizado dentro do top-k assumida em comentario/teste, NaN de
+  parametro, empate deterministico, `top_p=1` desliga o nucleo).

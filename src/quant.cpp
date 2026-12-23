@@ -3,11 +3,18 @@
 // Fontes (llama.cpp master, consultado em 2026-12-05):
 //   - ggml/src/ggml-quants.c: dequantize_row_q1_0, q2_0, q4_0, q4_1, q5_0,
 //     q5_1, q8_0, mxfp4, nvfp4, f8_e4m3, q2_K, q3_K, q4_K, q8_K, iq4_nl,
-//     iq4_xs, tq1_0, tq2_0 (e os quantizadores de referência, usados para
+//     iq4_xs, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m,
+//     tq1_0, tq2_0
+//     (e os quantizadores de referência, usados para
 //     conferir Q8_1, MXFP4 e NVFP4, que não têm dequantize_row próprio
 //     no ggml — ver os comentários em cada função).
 //   - ggml/src/ggml-common.h: layouts dos blocos, kvalues_iq4nl e
 //     kvalues_fp4 (valores E2M1 dobrados, usados por MXFP4 e NVFP4).
+//   - Grades IQ1/IQ2/IQ3 (iq1s_grid, iq2xxs_grid, iq2xs_grid, iq2s_grid,
+//     iq3xxs_grid, iq3s_grid): src/iq_codebooks.h, com a proveniência e
+//     a licença MIT do ggml; forma compactada da especificação ONNX
+//     DequantizePacked (origem fixada no GGML da8e2a54...), conferida
+//     contra as fórmulas de dequantize_row_iq* do ggml-quants.c.
 //   - Formatos FP8 E4M3 / UE4M3 / E8M0: especificação OCP de
 //     microscaling (MX v1.0); o ggml devolve UE4M3 * 0.5 para combinar
 //     com kvalues_fp4 (ver ue4m3_to_fp32 abaixo).
@@ -16,11 +23,12 @@
 //   - n pode não ser múltiplo do bloco: a cauda é dequantizada sem
 //     escrever além de n (o ggml assume k % bloco == 0; o luna não).
 //   - Nenhuma função lê além do bloco que está dequantizando.
-//   - Tipos reconhecidos mas sem dequantização (IQ com grade, variantes
-//     de GPU, tipos removidos) NÃO entram aqui: ficam na tabela com
+//   - Tipos reconhecidos mas sem dequantização (variantes de GPU,
+//     tipos removidos) NÃO entram aqui: ficam na tabela com
 //     deq == nullptr e um motivo em pt-BR, e o carregador recusa o
 //     modelo com esse motivo em vez de ler os bytes como outro tipo.
 #include "luna/quant.h"
+#include "iq_codebooks.h"
 #include <cstring>
 #include <cmath>
 #include <limits>
@@ -48,6 +56,13 @@ struct block_q6_K  { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_
 struct block_q8_K  { float d; int8_t qs[256]; int16_t bsums[16]; };
 struct block_iq4_nl{ uint16_t d; uint8_t qs[16]; };
 struct block_iq4_xs{ uint16_t d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
+struct block_iq2_xxs{ uint16_t d; uint16_t qs[32]; };
+struct block_iq2_xs { uint16_t d; uint16_t qs[32]; uint8_t scales[8]; };
+struct block_iq2_s  { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t scales[8]; };
+struct block_iq3_xxs{ uint16_t d; uint8_t qs[96]; };
+struct block_iq3_s  { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; };
+struct block_iq1_s  { uint16_t d; uint8_t qs[32]; uint16_t qh[8]; };
+struct block_iq1_m  { uint8_t qs[32]; uint8_t qh[16]; uint16_t scales[4]; };
 struct block_tq1_0 { uint8_t qs[48]; uint8_t qh[4]; uint16_t d; };
 struct block_tq2_0 { uint8_t qs[64]; uint16_t d; };
 struct block_mxfp4 { uint8_t e; uint8_t qs[16]; };
@@ -464,6 +479,220 @@ void dequant_iq4_xs(const void* src, float* y, int64_t n) {
 }
 
 // ---------------------------------------------------------------------------
+// IQ2/IQ3 com grade (codebook): super-bloco de 256 valores = 8 grupos de
+// 32, cada grupo com 4 "lanes" de 8 valores. Cada lane lê uma linha da
+// grade (8 valores no IQ2; duas linhas de 4 no IQ3), aplica 8 sinais e
+// uma escala local. Fórmulas: dequantize_row_iq2_xxs/iq2_xs/iq2_s/
+// iq3_xxs/iq3_s do ggml-quants.c; grades em iq_codebooks.h.
+// ---------------------------------------------------------------------------
+static_assert(sizeof(block_iq2_xxs) == 66,  "block_iq2_xxs");
+static_assert(sizeof(block_iq2_xs)  == 74,  "block_iq2_xs");
+static_assert(sizeof(block_iq2_s)   == 82,  "block_iq2_s");
+static_assert(sizeof(block_iq3_xxs) == 98,  "block_iq3_xxs");
+static_assert(sizeof(block_iq3_s)   == 110, "block_iq3_s");
+
+static inline uint16_t ler_u16(const uint8_t* p) {
+    uint16_t v; std::memcpy(&v, p, 2); return v;
+}
+static inline uint32_t ler_u32(const uint8_t* p) {
+    uint32_t v; std::memcpy(&v, p, 4); return v;
+}
+// 7 bits de sinal guardados + 8º bit = paridade dos 7 (ksigns_iq2xs do
+// ggml): bit ligado = valor negativo.
+static inline uint8_t sinais_paridade(uint32_t v7) {
+    v7 &= 0x7F;
+    uint32_t par = v7;
+    par ^= par >> 4; par ^= par >> 2; par ^= par >> 1;
+    return (uint8_t)(v7 | ((par & 1) << 7));
+}
+// Escreve uma lane de 8 valores sem passar de n (cauda do bloco).
+static inline void escreve_lane(float* y, int64_t base, int64_t n,
+                                float escala, const int* valores, uint8_t sinais) {
+    for (int j = 0; j < 8; ++j) {
+        if (base + j >= n) return;
+        float v = escala * (float)valores[j];
+        y[base + j] = (sinais & (1u << j)) ? -v : v;
+    }
+}
+
+void dequant_iq2_xxs(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 66) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            uint32_t aux = ler_u32(b + 6 + 8 * g);
+            float escala = d * (0.5f + (float)(aux >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                int valores[8];
+                for (int j = 0; j < 8; ++j)
+                    valores[j] = iqcb::grid_value(iqcb::kIq2Xxs, 2, iqcb::kValoresIq2,
+                                                  b[2 + 8 * g + l], 8, j);
+                escreve_lane(y, i + 32 * g + 8 * l, n, escala, valores,
+                             sinais_paridade(aux >> (7 * l)));
+            }
+        }
+    }
+}
+
+void dequant_iq2_xs(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 74) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                uint16_t palavra = ler_u16(b + 2 + 2 * lane);
+                int local = (b[66 + g] >> (4 * (l / 2))) & 0xF;
+                float escala = d * (0.5f + (float)local) * 0.25f;
+                int valores[8];
+                for (int j = 0; j < 8; ++j)
+                    valores[j] = iqcb::grid_value(iqcb::kIq2Xs, 2, iqcb::kValoresIq2,
+                                                  palavra & 511, 8, j);
+                escreve_lane(y, i + 8 * lane, n, escala, valores,
+                             sinais_paridade(palavra >> 9));
+            }
+        }
+    }
+}
+
+void dequant_iq2_s(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 82) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                int indice = b[2 + lane] | (((b[66 + g] >> (2 * l)) & 3) << 8);
+                int local = (b[74 + g] >> (4 * (l / 2))) & 0xF;
+                float escala = d * (0.5f + (float)local) * 0.25f;
+                int valores[8];
+                for (int j = 0; j < 8; ++j)
+                    valores[j] = iqcb::grid_value(iqcb::kIq2S, 2, iqcb::kValoresIq2,
+                                                  indice, 8, j);
+                escreve_lane(y, i + 8 * lane, n, escala, valores, b[34 + lane]);
+            }
+        }
+    }
+}
+
+void dequant_iq3_xxs(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 98) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            uint32_t aux = ler_u32(b + 66 + 4 * g);
+            float escala = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                int valores[8];
+                for (int j = 0; j < 4; ++j) {
+                    valores[j]     = iqcb::grid_value(iqcb::kIq3Xxs, 4, iqcb::kValoresIq3Xxs,
+                                                      b[2 + 2 * lane], 4, j);
+                    valores[j + 4] = iqcb::grid_value(iqcb::kIq3Xxs, 4, iqcb::kValoresIq3Xxs,
+                                                      b[3 + 2 * lane], 4, j);
+                }
+                escreve_lane(y, i + 8 * lane, n, escala, valores,
+                             sinais_paridade(aux >> (7 * l)));
+            }
+        }
+    }
+}
+
+void dequant_iq3_s(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 110) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            int local = (b[106 + g / 2] >> (4 * (g % 2))) & 0xF;
+            float escala = d * (float)(1 + 2 * local);
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                int valores[8];
+                for (int t = 0; t < 2; ++t) {
+                    int indice = b[2 + 2 * lane + t]
+                               | (((b[66 + g] >> (2 * l + t)) & 1) << 8);
+                    for (int j = 0; j < 4; ++j)
+                        valores[4 * t + j] =
+                            iqcb::grid_value(iqcb::kIq3S, 4, iqcb::kValoresIq3S,
+                                             indice, 4, j);
+                }
+                escreve_lane(y, i + 8 * lane, n, escala, valores, b[74 + lane]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IQ1_S/IQ1_M: mesma grade ternária iq1s_grid (2048 linhas x 8 valores
+// 0/+1/-1), sem sinais separados: cada valor sai como
+// escala * (grade + delta), com delta = ±0,125. A escala local é ímpar:
+// d * (2t + 1), t de 0 a 7. Fórmulas: dequantize_row_iq1_s/iq1_m do
+// ggml-quants.c (especificação ONNX DequantizePacked, seção IQ1).
+//   - IQ1_S (50 B): d fp16 + qs[32] (byte baixo do índice de cada lane)
+//     + qh[8] u16, um por grupo de 32: bits 3l..3l+2 = bits altos do
+//     índice da lane l, bits 12..14 = t do grupo, bit 15 = sinal do
+//     delta do grupo.
+//   - IQ1_M (56 B): qs[32] + qh[16] (um nibble por lane: 3 bits altos
+//     do índice + bit do delta, por lane) + scales[4] u16: os nibbles
+//     altos das 4 palavras remontam os bits do d fp16 do bloco, e os
+//     12 bits baixos de cada palavra guardam quatro t de 3 bits (um
+//     por par de lanes = 16 valores).
+// ---------------------------------------------------------------------------
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s");
+static_assert(sizeof(block_iq1_m) == 56, "block_iq1_m");
+
+static inline void escreve_lane_iq1(float* y, int64_t base, int64_t n,
+                                    float escala, float delta, int indice) {
+    for (int j = 0; j < 8; ++j) {
+        if (base + j >= n) return;
+        int v = iqcb::grid_value(iqcb::kIq1S, 2, iqcb::kValoresIq1,
+                                 indice, 8, j);
+        y[base + j] = escala * ((float)v + delta);
+    }
+}
+
+void dequant_iq1_s(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 50) {
+        float d = fp16_to_fp32(ler_u16(b));
+        for (int g = 0; g < 8; ++g) {
+            uint16_t qh = ler_u16(b + 34 + 2 * g);
+            float escala = d * (float)(2 * ((qh >> 12) & 7) + 1);
+            float delta = (qh & 0x8000) ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                int indice = b[2 + lane] | (((qh >> (3 * l)) & 7) << 8);
+                escreve_lane_iq1(y, i + 8 * lane, n, escala, delta, indice);
+            }
+        }
+    }
+}
+
+void dequant_iq1_m(const void* src, float* y, int64_t n) {
+    const uint8_t* b = (const uint8_t*)src;
+    for (int64_t i = 0; i < n; i += 256, b += 56) {
+        uint16_t palavras[4];
+        uint16_t d_bits = 0;
+        for (int k = 0; k < 4; ++k) {
+            palavras[k] = ler_u16(b + 48 + 2 * k);
+            d_bits |= (uint16_t)((palavras[k] >> 12) << (4 * k));
+        }
+        float d = fp16_to_fp32(d_bits);
+        for (int g = 0; g < 8; ++g) {
+            for (int l = 0; l < 4; ++l) {
+                int lane = 4 * g + l;
+                int a = (b[32 + lane / 2] >> (4 * (lane % 2))) & 0xF;
+                int indice = b[lane] | ((a & 7) << 8);
+                int t = (palavras[g / 2] >> (6 * (g % 2) + 3 * (l / 2))) & 7;
+                float escala = d * (float)(2 * t + 1);
+                float delta = (a & 8) ? -0.125f : 0.125f;
+                escreve_lane_iq1(y, i + 8 * lane, n, escala, delta, indice);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TQ (ternário: valores -1, 0, +1 — e -1..+2 no TQ2_0)
 // ---------------------------------------------------------------------------
 void dequant_tq1_0(const void* src, float* y, int64_t n) {
@@ -562,11 +791,6 @@ struct TypeInfo {
     const char* motivo;
 };
 
-static const char* kMotivoIqGrade =
-    "precisa das tabelas de grade (codebooks) do ggml — milhares de "
-    "constantes que ainda nao foram importadas para o luna; sem elas a "
-    "dequantizacao daria valores errados, entao o modelo e recusado em "
-    "vez de rodar errado";
 static const char* kMotivoGpu44 =
     "reordenacao de blocos especifica de GPU; o ggml removeu o suporte "
     "a esse tipo em arquivos GGUF";
@@ -591,20 +815,20 @@ static const std::unordered_map<GgmlType, TypeInfo>& table() {
         { GgmlType::Q5_K,     { 176, 256, dequant_q5_K, "Q5_K",   nullptr } },
         { GgmlType::Q6_K,     { 210, 256, dequant_q6_K, "Q6_K",   nullptr } },
         { GgmlType::Q8_K,     { 292, 256, dequant_q8_K, "Q8_K",   nullptr } },
-        { GgmlType::IQ2_XXS,  { 66,  256, nullptr,      "IQ2_XXS", kMotivoIqGrade } },
-        { GgmlType::IQ2_XS,   { 74,  256, nullptr,      "IQ2_XS", kMotivoIqGrade } },
-        { GgmlType::IQ3_XXS,  { 98,  256, nullptr,      "IQ3_XXS", kMotivoIqGrade } },
-        { GgmlType::IQ1_S,    { 50,  256, nullptr,      "IQ1_S",  kMotivoIqGrade } },
+        { GgmlType::IQ2_XXS,  { 66,  256, dequant_iq2_xxs, "IQ2_XXS", nullptr } },
+        { GgmlType::IQ2_XS,   { 74,  256, dequant_iq2_xs,  "IQ2_XS",  nullptr } },
+        { GgmlType::IQ3_XXS,  { 98,  256, dequant_iq3_xxs, "IQ3_XXS", nullptr } },
+        { GgmlType::IQ1_S,    { 50,  256, dequant_iq1_s, "IQ1_S",  nullptr } },
         { GgmlType::IQ4_NL,   { 18,  32, dequant_iq4_nl, "IQ4_NL", nullptr } },
-        { GgmlType::IQ3_S,    { 110, 256, nullptr,      "IQ3_S",  kMotivoIqGrade } },
-        { GgmlType::IQ2_S,    { 82,  256, nullptr,      "IQ2_S",  kMotivoIqGrade } },
+        { GgmlType::IQ3_S,    { 110, 256, dequant_iq3_s,   "IQ3_S",   nullptr } },
+        { GgmlType::IQ2_S,    { 82,  256, dequant_iq2_s,   "IQ2_S",   nullptr } },
         { GgmlType::IQ4_XS,   { 136, 256, dequant_iq4_xs, "IQ4_XS", nullptr } },
         { GgmlType::I8,       { 1,   1, dequant_i8,    "I8",      nullptr } },
         { GgmlType::I16,      { 2,   1, dequant_i16,   "I16",     nullptr } },
         { GgmlType::I32,      { 4,   1, dequant_i32,   "I32",     nullptr } },
         { GgmlType::I64,      { 8,   1, dequant_i64,   "I64",     nullptr } },
         { GgmlType::F64,      { 8,   1, dequant_f64,   "F64",     nullptr } },
-        { GgmlType::IQ1_M,    { 56,  256, nullptr,      "IQ1_M",  kMotivoIqGrade } },
+        { GgmlType::IQ1_M,    { 56,  256, dequant_iq1_m, "IQ1_M",  nullptr } },
         { GgmlType::BF16,     { 2,   1, dequant_bf16,  "BF16",    nullptr } },
         { GgmlType::Q4_0_4_4, { 18,  32, nullptr,       "Q4_0_4_4", kMotivoGpu44 } },
         { GgmlType::Q4_0_4_8, { 18,  32, nullptr,       "Q4_0_4_8", kMotivoGpu44 } },

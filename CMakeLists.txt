@@ -131,4 +131,13 @@ option(LUNA_BUILD_TESTS "Compilar os testes unitarios (tests/teste_unidade.cpp)"
 if(LUNA_BUILD_TESTS)
   add_executable(luna_testes tests/teste_unidade.cpp)
   target_link_libraries(luna_testes PRIVATE luna_core)
+  # Frentes de audio (harness proprio em cada arquivo; rodar UM de cada vez):
+  add_executable(luna_testes_transcricao tests/teste_transcricao.cpp)
+  target_link_libraries(luna_testes_transcricao PRIVATE luna_core)
+  add_executable(luna_testes_tts tests/teste_tts.cpp)
+  target_link_libraries(luna_testes_tts PRIVATE luna_core)
+  add_executable(luna_testes_pipeline tests/teste_pipeline.cpp)
+  target_link_libraries(luna_testes_pipeline PRIVATE luna_core)
+  # Encadeamento do pipeline de ponta a ponta (subprocessos):
+  #   python3 tests/testar_pipeline.py build/luna
 endif()

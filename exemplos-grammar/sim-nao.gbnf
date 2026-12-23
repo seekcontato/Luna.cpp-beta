@@ -1,0 +1,3 @@
+# Resposta forçada a ser só "sim" ou "não".
+# Uso: luna run <modelo> "voce gosta de gatos?" --grammar exemplos-grammar/sim-nao.gbnf
+root ::= "sim" | "não"

@@ -1,5 +1,6 @@
 #pragma once
 #include "luna/backend.h"
+#include "luna/kv_cache.h"
 #include <vector>
 
 namespace luna {
@@ -68,11 +69,10 @@ private:
     // derrubava o modelo pro swap.
     // Agora: nada é alocado até existir posição para guardar, e o reset()
     // só mexe num contador.
-    static constexpr int KV_CHUNK = 128;     // posições por bloco
-    std::vector<std::vector<uint16_t>> kv_chunks_;   // f16 (padrão)
-    std::vector<std::vector<float>>    kv_chunks32_; // f32 (LUNA_KV_F16=0)
-    bool   kv_f16_ = true;
-    int    kv_cap_ = 0;                   // posições já alocadas
+    static constexpr int KV_CHUNK = KvCache::CHUNK;  // posições por bloco
+    // Frente KV fase 1: o cache virou o componente compartilhado
+    // (include/luna/kv_cache.h), mesmo layout/conversão de antes.
+    KvCache kv_;
 
     void kv_ensure(int pos);
     void kv_store(int layer, int pos, int which, const float* src, int KV);

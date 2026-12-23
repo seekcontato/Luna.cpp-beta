@@ -51,6 +51,7 @@ específica.
 | Qwen3 | `qwen3` |
 | LFM2 | `lfm2` |
 | LFM3 | `lfm3` ⚠️ nomes de tensor ainda não confirmados contra GGUF real — rode `dump` e confira |
+| Llama (denso) | `llama` | Llama 3/3.1/3.2, SmolLM2 (BPE) e Llama 2/Mistral/TinyLlama (SentencePiece: merges por score, `▁`, byte fallback, template `[INST]`); RoPE intercalado (NORM). MoE e YaRN são recusados no load com o motivo |
 | GPT-2 | `gpt2` | aceita também modelos GPT-2 pequenos/customizados (ex: MiniGPT, 6 camadas, hidden 384, ctx 128, tokenizer por caractere) — ver "GPT-2 pequeno / MiniGPT" abaixo |
 
 Cada família aceita todas as sub-versões da mesma linha: `lfm2.1`,
@@ -59,13 +60,19 @@ Cada família aceita todas as sub-versões da mesma linha: `lfm2.1`,
 `.gguf` local e resolve a família — não precisa do nome exato do
 arquivo. Rode `./build/luna families` para ver a lista completa,
 incluindo as famílias que o luna **reconhece mas não roda** (ex:
-`lfm1`, `qwen` 1.x, `llama`, `gemma`): elas aparecem no `validate`,
+`lfm1`, `qwen` 1.x, `llama4`, `gemma`): elas aparecem no `validate`,
 no `inspect` e no `models` com o motivo em português, em vez de
 caírem num backend errado. Detalhes em [MELHORIAS.md](MELHORIAS.md) §7.
 
-(Gemma e Llama ficaram de fora dessa versão enxuta — o Llama tinha um bug
-conhecido de degradação no projeto original e o Gemma nunca foi testado a
-fundo. Dá pra portar de volta se precisar.)
+(O Gemma continua de fora. O Llama voltou: o bug de degradação do
+projeto original era provavelmente o RoPE — no GGUF os pesos Q/K do
+llama são permutados para o RoPE intercalado (NORM) do llama.cpp, e
+usar o split-half (NEOX) do Qwen2 degrada a atenção sem gerar lixo
+óbvio. O backend `llama` herda o forward do qwen2 com o RoPE certo,
+validação estrita, template de headers do Llama 3, `[INST]` do
+Llama 2/Mistral e tokenizer SentencePiece; ver
+`include/luna/llama.h` e `tools/gerar_gguf_llama_teste.py`
+(`--spm` gera o sintético SentencePiece).)
 
 ## Quantizações suportadas
 
@@ -88,7 +95,8 @@ como `Q4_K_M` são variantes do mesmo tipo `Q4_K` — não são tipos novos.
 | IQ4_NL, IQ4_XS | 4,5 / 4,25 | 32 / 256 | sim |
 | TQ1_0, TQ2_0 | 1,6875 / 2,0625 | 256 | sim |
 | MXFP4, NVFP4 | 4,25 / 4,5 | 32 / 64 | sim |
-| IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M | 2,0625–3,4375 | 256 | **não** — precisam das tabelas de grade (codebooks) do ggml, milhares de constantes ainda não importadas; o modelo é recusado com o motivo em vez de rodar errado |
+| IQ1_S, IQ1_M | 1,5625 / 1,75 | 256 | sim (grade ternária `iq1s_grid` de 2048 linhas, delta ±0,125) |
+| IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | 2,0625–3,4375 | 256 | sim (grades do ggml em forma compactada, `src/iq_codebooks.h`) |
 | Q4_0_4_4, Q4_0_4_8, Q4_0_8_8 | 4,5 | 32 | **não** — reordenação de blocos específica de GPU; o ggml removeu o suporte em arquivos GGUF |
 | Q4_2, Q4_3 | — | — | **não** — tipos removidos do ggml |
 
@@ -309,6 +317,42 @@ maiores — no celular, prefira o LFM2.5-VL-450M (218 MB + mmproj
 98 MB). A qualidade da descrição com o modelo real só se testa
 no celular, com o mmproj real — aqui ela foi validada com modelos
 sintéticos (ver §13 e §14).
+
+## Áudio (beta, sem publicar — ver RELATORIO-AUDIO-INTEGRACAO.md)
+
+Quatro comandos, com o estado honesto de cada um:
+
+```bash
+# Entrada: WAV PCM16 (mono/estéreo) + log-mel estilo Whisper.
+# Ainda SEM modelo de áudio: só mede e despeja as features.
+./build/luna audio info gravacao.wav
+./build/luna audio mel gravacao.wav --out mel.bin
+
+# Transcrição: interface plugável + frontend (WAV -> mono 16 kHz -> log-mel)
+# + sonda GGUF prontos, mas ainda SEM backend STT: um modelo whisper é
+# reconhecido e recusado com o motivo (saída 3), sem inventar texto.
+# -m aceita caminho ou nome parcial de um GGUF de STT nas pastas de modelo.
+./build/luna transcrever -m whisper-base gravacao.wav
+./build/luna transcrever --sintetico gravacao.wav   # só testa a interface
+
+# Fala: TTS formante pt-BR próprio, sem modelo/download. Voz ROBÓTICA
+# (família eSpeak/Klatt), WAV PCM16 mono 22050 Hz.
+./build/luna falar "Olá, eu sou a Luna." ola.wav
+./build/luna falar "Você tem 25 anos?" pergunta.wav --voz feminina
+
+# Pipeline: imagem -> descrição -> resposta -> áudio WAV, cada etapa
+# rotulada pela rota (terminal + manifesto.json). Áudio padrão: o TTS
+# formante interno; com --stub, descrição/resposta/áudio são stubs
+# rotulados (tons por palavra, não é voz) e nada é inventado.
+./build/luna pipeline --imagem foto.jpg "o que tem na foto?" \
+  --modelo-vl LFM2.5-VL-450M --mmproj mmproj-LFM2.5-VL-450m.gguf
+./build/luna pipeline --texto-direto "bom dia" --saida bom-dia.wav
+```
+
+No `scan`, um GGUF de transcrição (whisper etc.) aparece como
+`transcricao (STT ...)` e, como o mmproj, nunca é escolhido como
+modelo de linguagem em `run`/`chat`/`auto`. `luna families` lista as
+famílias de STT reconhecidas (todas ainda sem backend).
 
 O `run` mostra, em `stderr`, **uma linha por token conforme ele é gerado**
 (não um resumo médio no final, e não redesenhando a mesma linha por cima

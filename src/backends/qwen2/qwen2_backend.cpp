@@ -9,48 +9,136 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <type_traits>
+#include <utility>
 
 namespace luna {
 
-bool Qwen2Backend::load(GgufFile& g) {
+bool Qwen2Backend::load(GgufFile& g) { return load_impl(g); }
+
+// Load compartilhado Qwen2/Llama (opcoes por familia em qwen2.h).
+// Com as opcoes padrao, o comportamento do Qwen2 e o historico; o
+// modo strict_ (llama) valida tudo e recusa com motivo em pt-BR o
+// que rodaria errado em silencio (MoE, YaRN, tensor faltando,
+// SentencePiece sem scores).
+bool Qwen2Backend::load_impl(GgufFile& g) {
     g_ = &g;
     const std::string arch = g.arch();
-    if (arch_family(arch) != "qwen2") {
-        std::fprintf(stderr, "[qwen2] familia esperada 'qwen2' (ex: qwen2, qwen2.5...), veio '%s'\n",
-                     arch.c_str());
+    if (arch_family(arch) != family_) {
+        std::fprintf(stderr, "[%s] familia esperada '%s', veio '%s'\n",
+                     tag_.c_str(), family_.c_str(), arch.c_str());
         return false;
     }
+    auto recusar = [&](const std::string& motivo) {
+        std::fprintf(stderr, "[%s] recusado: %s\n", tag_.c_str(), motivo.c_str());
+        return false;
+    };
+
+    // Prefixo das chaves "<prefixo>.block_count" etc. No GGUF real o
+    // prefixo e a propria arch ("llama.*", "qwen2.*"); se a arch vier
+    // com sub-versao ("llama3.2", "qwen2.5") as chaves continuam no
+    // prefixo da familia — procura nos dois, nessa ordem.
+    std::string prefix = arch;
+    if (!g.metadata().count(prefix + ".block_count") &&
+        g.metadata().count(family_ + ".block_count"))
+        prefix = family_;
 
     auto gi = [&](const char* k, int d) {
-        return (int)g.get_int(arch + "." + k, d);
+        return (int)g.get_int(prefix + "." + k, d);
     };
     auto gf = [&](const char* k, float d) {
-        return g.get_float(arch + "." + k, d);
+        return g.get_float(prefix + "." + k, d);
     };
 
     emb_ = g.tensor("token_embd.weight");
-    if (!emb_) { std::fprintf(stderr, "[qwen2] sem token_embd.weight\n"); return false; }
+    if (!emb_) { std::fprintf(stderr, "[%s] sem token_embd.weight\n", tag_.c_str()); return false; }
+    if (emb_->n_dims < 2) return recusar("token_embd.weight sem 2 dimensoes");
 
-    cfg_.n_layers          = gi("block_count", 24);
-    cfg_.n_heads           = gi("attention.head_count", 14);
-    cfg_.n_kv_heads        = gi("attention.head_count_kv", 2);
+    cfg_.n_layers          = gi("block_count", def_layers_);
+    cfg_.n_heads           = gi("attention.head_count", def_heads_);
+    cfg_.n_kv_heads        = gi("attention.head_count_kv", cfg_.n_heads);
     cfg_.hidden_size       = (int)emb_->dims[0];
     cfg_.vocab_size        = (int)emb_->dims[1];
-    cfg_.intermediate_size = gi("feed_forward_length", 4864);
-    cfg_.rms_norm_eps      = gf("attention.layer_norm_rms_epsilon", 1e-6f);
-    cfg_.rope_theta        = gf("rope.freq_base", 1000000.0f);
+    cfg_.intermediate_size = gi("feed_forward_length", def_ff_);
+    cfg_.rms_norm_eps      = gf("attention.layer_norm_rms_epsilon", def_rms_eps_);
+    cfg_.rope_theta        = gf("rope.freq_base", def_rope_theta_);
+    // Janela do KV cache: teto historico de 2048 (RAM do A32), sem
+    // passar do contexto treinado nem da janela deslizante (Mistral):
+    // dentro da janela, atencao causal cheia == deslizante.
     cfg_.max_seq_len       = 2048;
+    const int ctx_train = gi("context_length", 0);
+    if (ctx_train > 0) cfg_.max_seq_len = std::min(cfg_.max_seq_len, ctx_train);
+    const int sliding = gi("attention.sliding_window", 0);
+    if (sliding > 0) cfg_.max_seq_len = std::min(cfg_.max_seq_len, sliding);
 
-    // head_dim inferido
-    if (auto* qw = g.tensor("blk.0.attn_q.weight"))
-        cfg_.head_dim = (int)(qw->dims[1] / cfg_.n_heads);
-    else cfg_.head_dim = 64;
+    // head_dim: attention.key_length quando existe (Llama 3.2 1B tem
+    // head_dim 64 com hidden 2048/32 heads = 64, mas nem todo modelo
+    // da familia tem Q = hidden); senao infere do attn_q.
+    cfg_.head_dim = gi("attention.key_length", 0);
+    if (cfg_.head_dim <= 0) {
+        if (auto* qw = g.tensor("blk.0.attn_q.weight"))
+            cfg_.head_dim = cfg_.n_heads > 0 ? (int)(qw->dims[1] / cfg_.n_heads) : 0;
+        else cfg_.head_dim = def_head_dim_;
+    }
 
-    model_name_ = g.get_str("general.name", "Qwen2.5");
+    if (strict_) {
+        const int H = cfg_.hidden_size;
+        if (cfg_.n_layers < 1 || cfg_.n_layers > 256)
+            return recusar("block_count invalido (" + std::to_string(cfg_.n_layers) + ")");
+        if (cfg_.n_heads < 1 || cfg_.n_kv_heads < 1 ||
+            cfg_.n_heads % cfg_.n_kv_heads != 0)
+            return recusar("head_count/head_count_kv invalidos (" +
+                           std::to_string(cfg_.n_heads) + "/" +
+                           std::to_string(cfg_.n_kv_heads) + ")");
+        if (H < 1 || cfg_.intermediate_size < 1 || cfg_.vocab_size < 1)
+            return recusar("dimensoes invalidas (hidden/FF/vocab)");
+        if (cfg_.head_dim < 2 || cfg_.head_dim % 2 != 0)
+            return recusar("head_dim invalido (" + std::to_string(cfg_.head_dim) +
+                           "): RoPE precisa de dimensao par");
+        const int emb_len = gi("embedding_length", H);
+        if (emb_len != H)
+            return recusar("embedding_length (" + std::to_string(emb_len) +
+                           ") difere do token_embd (" + std::to_string(H) + ")");
+        if (!(cfg_.rope_theta > 0.f) || !(cfg_.rms_norm_eps > 0.f))
+            return recusar("rope.freq_base/epsilon invalidos");
+        if (cfg_.max_seq_len < 16)
+            return recusar("janela de contexto pequena demais (" +
+                           std::to_string(cfg_.max_seq_len) + ")");
+        // Mixtral e afins usam a MESMA arch "llama" com especialistas:
+        // sem os tensores densos, o forward geraria lixo em silencio.
+        if (gi("expert_count", 0) > 0)
+            return recusar("modelo MoE (expert_count > 0, ex. Mixtral): "
+                           "o backend llama e denso, sem especialistas");
+        // Tokenizer: BPE ("gpt2": Llama 3/SmolLM2) ou SentencePiece
+        // ("llama": Llama 2/Mistral/TinyLlama, merges por score +
+        // ▁ + byte fallback, ver Tokenizer::load_spm). Outro modelo
+        // (ex. "bert"/WordPiece, "t5") recusa com o motivo: cair no
+        // modo por caractere manglaria o texto em silencio.
+        const std::string tok_model = g.get_str("tokenizer.ggml.model", "");
+        if (!tok_model.empty() && tok_model != "gpt2" && tok_model != "llama")
+            return recusar("tokenizer.ggml.model='" + tok_model + "' sem suporte "
+                           "(so BPE 'gpt2' e SentencePiece 'llama')");
+        // RoPE scaling: linear e so dividir a frequencia (aplicado
+        // abaixo); o do Llama 3.1 vem no tensor rope_freqs.weight.
+        // YaRN muda frequencia E escala de atencao — sem implementar,
+        // recusar e melhor que degradar em silencio.
+        const std::string scaling = g.get_str(prefix + ".rope.scaling.type", "");
+        rope_freq_scale_ = 1.0f;
+        if (scaling == "linear") {
+            const float fator = gf("rope.scaling.factor", 1.0f);
+            if (!(fator > 0.f)) return recusar("rope.scaling.factor invalido");
+            rope_freq_scale_ = 1.0f / fator;
+        } else if (!scaling.empty() && scaling != "none" && scaling != "llama3") {
+            return recusar("rope.scaling.type='" + scaling +
+                           "' sem suporte (so linear e o rope_freqs do Llama 3.1)");
+        }
+    }
+
+    model_name_ = g.get_str("general.name", def_name_);
 
     std::fprintf(stderr,
-        "[qwen2] %s: %d camadas, %d dim, %d/%d heads, hd=%d, FF=%d, vocab=%d\n",
-        model_name_.c_str(),
+        "[%s] %s: %d camadas, %d dim, %d/%d heads, hd=%d, FF=%d, vocab=%d\n",
+        tag_.c_str(), model_name_.c_str(),
         cfg_.n_layers, cfg_.hidden_size, cfg_.n_heads, cfg_.n_kv_heads,
         cfg_.head_dim, cfg_.intermediate_size, cfg_.vocab_size);
 
@@ -77,7 +165,68 @@ bool Qwen2Backend::load(GgufFile& g) {
     out_norm_ = g.tensor("output_norm.weight");
     out_w_    = g.tensor("output.weight");  // opcional (tied embeddings)
 
+    // rope_freqs.weight (Llama 3.1+): um fator por par do RoPE.
+    rope_freq_factors_.clear();
+    if (const TensorInfo* rf = g.tensor("rope_freqs.weight")) {
+        const int half = cfg_.head_dim / 2;
+        if (strict_ && (int)rf->dims[0] != half)
+            return recusar("rope_freqs.weight com " +
+                           std::to_string((long long)rf->dims[0]) +
+                           " fatores, esperado " + std::to_string(half));
+        if ((int)rf->dims[0] == half && get_dequant(rf->type)) {
+            rope_freq_factors_.resize(half);
+            get_dequant(rf->type)(rf->data, rope_freq_factors_.data(), half);
+            for (float f : rope_freq_factors_)
+                if (strict_ && !(f > 0.f))
+                    return recusar("rope_freqs.weight com fator invalido");
+        } else if (strict_) {
+            return recusar("rope_freqs.weight em formato sem dequantizacao");
+        }
+    }
+
+    if (strict_) {
+        const int H = cfg_.hidden_size;
+        const int Q = cfg_.n_heads * cfg_.head_dim;
+        const int KV = cfg_.n_kv_heads * cfg_.head_dim;
+        const int FF = cfg_.intermediate_size;
+        auto confere = [&](const TensorInfo* t, const std::string& nome,
+                           int d0, int d1) -> bool {
+            if (!t) { recusar("sem o tensor " + nome); return false; }
+            if ((int)t->dims[0] != d0 || (d1 > 0 && (int)t->dims[1] != d1)) {
+                recusar("tensor " + nome + " com dimensoes [" +
+                        std::to_string((long long)t->dims[0]) + "," +
+                        std::to_string((long long)t->dims[1]) + "], esperado [" +
+                        std::to_string(d0) + "," + std::to_string(d1) + "]");
+                return false;
+            }
+            return true;
+        };
+        for (int l = 0; l < cfg_.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const auto& L = layers_[l];
+            if (!confere(L.attn_norm, p + "attn_norm.weight", H, -1)) return false;
+            if (!confere(L.wq, p + "attn_q.weight", H, Q)) return false;
+            if (!confere(L.wk, p + "attn_k.weight", H, KV)) return false;
+            if (!confere(L.wv, p + "attn_v.weight", H, KV)) return false;
+            if (!confere(L.wo, p + "attn_output.weight", Q, H)) return false;
+            if (!confere(L.ffn_norm, p + "ffn_norm.weight", H, -1)) return false;
+            if (!confere(L.w_gate, p + "ffn_gate.weight", H, FF)) return false;
+            if (!confere(L.w_up, p + "ffn_up.weight", H, FF)) return false;
+            if (!confere(L.w_down, p + "ffn_down.weight", FF, H)) return false;
+            // Bias nao existe no Llama, mas derivadas podem ter: se
+            // existir, a dimensao tem de bater (o forward soma).
+            if (L.bq && !confere(L.bq, p + "attn_q.bias", Q, -1)) return false;
+            if (L.bk && !confere(L.bk, p + "attn_k.bias", KV, -1)) return false;
+            if (L.bv && !confere(L.bv, p + "attn_v.bias", KV, -1)) return false;
+        }
+        if (!confere(out_norm_, "output_norm.weight", H, -1)) return false;
+        if (out_w_ && !confere(out_w_, "output.weight", H, cfg_.vocab_size))
+            return false;
+    }
+
     // ---- Tokenizer ----
+    const std::string tok_model = g.get_str("tokenizer.ggml.model", "");
+    const bool spm = tok_model == "llama";
     std::vector<std::string> tokens, merges;
     auto it = g.metadata().find("tokenizer.ggml.tokens");
     if (it != g.metadata().end())
@@ -89,12 +238,104 @@ bool Qwen2Backend::load(GgufFile& g) {
         if (auto* arr = std::get_if<std::shared_ptr<GgufArray>>(&it->second))
             for (auto& v : (*arr)->items)
                 if (auto* s = std::get_if<GgufString>(&v)) merges.push_back(s->value);
+    // SentencePiece: scores (float por token, ordem dos merges) e
+    // token_type (int por token). Aceita o tipo numerico que vier no
+    // array (conversores gravam F32/I32; um F64/U32 tambem le).
+    std::vector<float> spm_scores;
+    std::vector<int32_t> spm_types;
+    auto le_array_num = [&](const char* chave, auto& destino) {
+        auto itr = g.metadata().find(chave);
+        if (itr == g.metadata().end()) return;
+        auto* arr = std::get_if<std::shared_ptr<GgufArray>>(&itr->second);
+        if (!arr) return;
+        for (auto& v : (*arr)->items)
+            std::visit([&](auto&& x) {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                    destino.push_back((typename std::decay_t<decltype(destino)>::value_type)x);
+            }, v);
+    };
+    if (spm) {
+        le_array_num("tokenizer.ggml.scores", spm_scores);
+        le_array_num("tokenizer.ggml.token_type", spm_types);
+    }
+    // add_bos_token=false: o template nao pode enfiar <s> no prompt
+    // (quem decide e o GGUF; Llama 2/Mistral gravam true).
+    bool add_bos = true;
+    it = g.metadata().find("tokenizer.ggml.add_bos_token");
+    if (it != g.metadata().end())
+        if (auto* b = std::get_if<bool>(&it->second)) add_bos = *b;
 
-    int32_t bos = (int32_t)g.get_int("tokenizer.ggml.bos_token_id", 151643);
-    int32_t eos = (int32_t)g.get_int("tokenizer.ggml.eos_token_id", 151645);
-    if (!tok_.load(tokens, merges, bos, eos)) {
-        std::fprintf(stderr, "[qwen2] falha ao carregar tokenizer\n");
+    if (strict_) {
+        if (tokens.empty()) return recusar("sem tokenizer.ggml.tokens");
+        if ((int)tokens.size() > cfg_.vocab_size)
+            return recusar("tokenizer com mais tokens (" +
+                           std::to_string(tokens.size()) + ") que o vocab (" +
+                           std::to_string(cfg_.vocab_size) + ")");
+        if (spm) {
+            if (spm_scores.size() != tokens.size())
+                return recusar("tokenizer SentencePiece sem "
+                               "tokenizer.ggml.scores compativel (" +
+                               std::to_string(spm_scores.size()) + " scores para " +
+                               std::to_string(tokens.size()) +
+                               " tokens): sem score nao ha ordem de merge");
+            if (!spm_types.empty() && spm_types.size() != tokens.size())
+                return recusar("tokenizer.ggml.token_type com tamanho "
+                               "incompativel com o vocab");
+            bool tem_dummy = false;
+            for (auto& t : tokens)
+                if (t.compare(0, 3, "\xE2\x96\x81") == 0) tem_dummy = true;
+            if (!tem_dummy)
+                return recusar("tokenizer SentencePiece sem nenhuma peca "
+                               "comecando com o marcador de espaco: "
+                               "vocab nao parece SentencePiece");
+        } else if (merges.empty()) {
+            return recusar("tokenizer BPE sem merges: codificaria por "
+                           "caractere e manglaria o texto");
+        }
+    }
+
+    int32_t bos = (int32_t)g.get_int("tokenizer.ggml.bos_token_id", def_bos_);
+    int32_t eos = (int32_t)g.get_int("tokenizer.ggml.eos_token_id", def_eos_);
+    int32_t unk = (int32_t)g.get_int("tokenizer.ggml.unknown_token_id", -1);
+    if (strict_ && ((bos < 0 || bos >= cfg_.vocab_size) ||
+                    (eos < 0 || eos >= cfg_.vocab_size)))
+        return recusar("bos/eos fora do vocab");
+    const bool tok_ok = spm
+        ? tok_.load_spm(tokens, spm_scores, spm_types, bos, eos, unk)
+        : tok_.load(tokens, merges, bos, eos);
+    if (!tok_ok) {
+        std::fprintf(stderr, "[%s] falha ao carregar tokenizer\n", tag_.c_str());
         return false;
+    }
+
+    // Template de conversa da familia llama, pelo vocab real: headers
+    // do Llama 3 Instruct quando os marcadores existem; modelo base
+    // com <|begin_of_text|> vira texto puro com BOS; sem nenhum dos
+    // dois, texto puro (nunca ChatML: o modelo nao foi treinado nele
+    // e os marcadores virariam pedacos de BPE comendo o contexto).
+    if (family_ == "llama") {
+        if (tok_.id_of("<|start_header_id|>") >= 0 &&
+            tok_.id_of("<|end_header_id|>") >= 0 &&
+            tok_.id_of("<|eot_id|>") >= 0)
+            chat_template_ = "llama3";
+        else if (tok_.id_of("<|im_start|>") >= 0 &&
+                 tok_.id_of("<|im_end|>") >= 0)
+            chat_template_ = "chatml";  // derivadas ChatML (ex. SmolLM2/Zephyr)
+        else if (tok_.id_of("[INST]") >= 0 && tok_.id_of("[/INST]") >= 0 &&
+                 tok_.id_of("</s>") == eos)
+            // Llama 2-Chat / Mistral-Instruct (SentencePiece): o
+            // engine monta <s>[INST] sistema+usuario [/INST] resposta
+            // </s>... Sem BOS quando o GGUF diz add_bos_token=false
+            // ou o <s> nao e o bos declarado.
+            chat_template_ = (add_bos && tok_.id_of("<s>") == bos)
+                                 ? "inst" : "inst-nobos";
+        else if (tok_.id_of("<|begin_of_text|>") >= 0)
+            chat_template_ = "llama";
+        else if (spm && add_bos && tok_.id_of("<s>") == bos)
+            chat_template_ = "spm";  // base SPM: <s> + texto puro
+        else
+            chat_template_ = "plain";
     }
 
     // ---- Alocação dos buffers ----
@@ -121,10 +362,10 @@ bool Qwen2Backend::load(GgufFile& g) {
 
     kv_cache_.assign((size_t)cfg_.n_layers * cfg_.max_seq_len * KV * 2, 0.f);
 
-    std::fprintf(stderr, "[qwen2] kv cache: %.1f MB\n",
+    std::fprintf(stderr, "[%s] kv cache: %.1f MB\n", tag_.c_str(),
         kv_cache_.size() * sizeof(float) / (1024.0 * 1024.0));
-    std::fprintf(stderr, "[qwen2] threads: %d\n", global_pool().size());
-    std::fprintf(stderr, "[qwen2] sdot: %s\n", has_dotprod() ? "SIM" : "NAO");
+    std::fprintf(stderr, "[%s] threads: %d\n", tag_.c_str(), global_pool().size());
+    std::fprintf(stderr, "[%s] sdot: %s\n", tag_.c_str(), has_dotprod() ? "SIM" : "NAO");
 
     // Buffers SDOT
     int max_n = std::max(H, std::max(Q, FF));
@@ -233,8 +474,13 @@ void Qwen2Backend::rope(float* q, float* k, int pos) {
         rope_inv_freq_.resize(half);
         rope_cos_.resize(half);
         rope_sin_.resize(half);
-        for (int i = 0; i < half; ++i)
-            rope_inv_freq_[i] = 1.0f / std::pow(cfg_.rope_theta, (float)(2 * i) / hd);
+        for (int i = 0; i < half; ++i) {
+            float f = 1.0f / std::pow(cfg_.rope_theta, (float)(2 * i) / hd);
+            // Llama 3.1+: rope_freqs.weight divide a frequencia de
+            // cada par; scaling linear divide todas pelo fator.
+            if (i < (int)rope_freq_factors_.size()) f /= rope_freq_factors_[i];
+            rope_inv_freq_[i] = f * rope_freq_scale_;
+        }
         rope_pos_ = -1;
     }
     // cos/sin dependem so da posicao: calcula 1x por token, nao por camada
@@ -249,6 +495,25 @@ void Qwen2Backend::rope(float* q, float* k, int pos) {
     }
     const float* c = rope_cos_.data();
     const float* s = rope_sin_.data();
+    if (rope_interleaved_) {
+        // Llama no GGUF: RoPE "NORM" do llama.cpp — pares adjacentes
+        // (2i, 2i+1), porque o conversor permutou as linhas de
+        // attn_q/attn_k para esse layout. Usar o split-half aqui
+        // degrada a atencao sem gerar lixo obvio.
+        auto gira = [&](float* v, int n_heads) {
+            for (int h = 0; h < n_heads; ++h) {
+                float* vh = v + h * hd;
+                for (int i = 0; i < half; ++i) {
+                    const float v0 = vh[2 * i], v1 = vh[2 * i + 1];
+                    vh[2 * i]     = v0 * c[i] - v1 * s[i];
+                    vh[2 * i + 1] = v0 * s[i] + v1 * c[i];
+                }
+            }
+        };
+        gira(q, cfg_.n_heads);
+        gira(k, cfg_.n_kv_heads);
+        return;
+    }
     // Qwen usa RoPE estilo Neox (split-half)
     for (int h = 0; h < cfg_.n_heads; ++h) {
         float* qh = q + h * hd;
@@ -310,8 +575,16 @@ void Qwen2Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
         const int8_t* qx = qx_buf_.data();
         const float* d_act = d_act_buf_.data();
         const int* sum_qx = sum_qx_buf_.data();
+        // B>=8: unpack do peso uma vez por linha, reusado pelos B
+        // tokens (row_dot_q8_batch, bit a bit igual). Abaixo disso o
+        // unpack extra não se paga (medido no Q5_0, B=4).
         auto body = [&](int i) {
             const void* rp = base + (size_t)i * bpr;
+            if (B >= 8) {
+                row_dot_q8_batch(ty, rp, qx, d_act, sum_qx, n_in, B,
+                                 o + i, n_out);
+                return;
+            }
             for (int b = 0; b < B; ++b)
                 o[(size_t)b * n_out + i] = row_dot_q8(ty, rp,
                     qx + (size_t)b * n_in, d_act + (size_t)b * nb32,
@@ -490,7 +763,13 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
         // padrão — o grupo só anda com LUNA_GPU_GEMV=1).
         {
             GpuMatmulItem it[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
-            const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, 1, it, 3);
+            bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, 1, it, 3);
+            if (!feito && L.wq && L.wk && L.wv) {
+                // Decode fundido: 1 quantização + 1 parallel_for p/ QKV
+                // (antes 3+3); bit a bit igual (ver fastmm.h).
+                MatvecItem mv[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
+                feito = matvec_fused_q8(mv, 3, xb_.data(), H);
+            }
             if (!feito) {
                 if (L.wq) matmul(q_.data(), xb_.data(), *L.wq, H, Q);
                 if (L.wk) matmul(k_.data(), xb_.data(), *L.wk, H, KV);
@@ -551,7 +830,11 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
         // 9) SwiGLU (GPU 1.6.2: gate/up num único submit).
         if (L.w_gate && L.w_up && L.w_down) {
             GpuMatmulItem it[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
-            const bool feito = gpu_matmul_multi(xb_.data(), H, 1, it, 2);
+            bool feito = gpu_matmul_multi(xb_.data(), H, 1, it, 2);
+            if (!feito) {
+                MatvecItem mv[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
+                feito = matvec_fused_q8(mv, 2, xb_.data(), H);
+            }
             if (!feito) {
                 matmul(gate_.data(), xb_.data(), *L.w_gate, H, FF);
                 matmul(up_.data(),   xb_.data(), *L.w_up,   H, FF);

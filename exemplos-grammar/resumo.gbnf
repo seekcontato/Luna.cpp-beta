@@ -1,0 +1,5 @@
+# Resumo estruturado em português: título, itens e nota final.
+# Uso: luna run <modelo> "resuma: ..." --grammar exemplos-grammar/resumo.gbnf --max 300
+root   ::= "Titulo: " linha "\n" item+ "Nota: " [0-9] "/10"
+linha  ::= [^\n]+
+item   ::= "- " linha "\n"

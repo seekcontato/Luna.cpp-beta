@@ -404,7 +404,13 @@ void Lfm3Backend::forward_attn(Layer& L, int l, int pos, bool is_swa) {
     // GPU (1.6.2): Q/K/V num único submit; o GEMV segue na CPU por padrão.
     {
         GpuMatmulItem it[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
-        const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, 1, it, 3);
+        bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, 1, it, 3);
+        if (!feito && L.wq && L.wk && L.wv) {
+            // Decode fundido: 1 quantização + 1 parallel_for p/ QKV
+            // (antes 3+3); bit a bit igual (ver fastmm.h).
+            MatvecItem mv[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
+            feito = matvec_fused_q8(mv, 3, xb_.data(), H);
+        }
         if (!feito) {
             if (L.wq) matmul(q_.data(), xb_.data(), *L.wq, H, Q);
             if (L.wk) matmul(k_.data(), xb_.data(), *L.wk, H, KV);
@@ -593,7 +599,11 @@ void Lfm3Backend::forward_hidden(int pos, bool want_logits) {
             // GPU (1.6.2): gate/up num único submit.
             {
                 GpuMatmulItem it[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
-                const bool feito = gpu_matmul_multi(xb_.data(), H, 1, it, 2);
+                bool feito = gpu_matmul_multi(xb_.data(), H, 1, it, 2);
+                if (!feito) {
+                    MatvecItem mv[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
+                    feito = matvec_fused_q8(mv, 2, xb_.data(), H);
+                }
                 if (!feito) {
                     matmul(gate_.data(), xb_.data(), *L.w_gate, H, FF);
                     matmul(up_.data(),   xb_.data(), *L.w_up,   H, FF);

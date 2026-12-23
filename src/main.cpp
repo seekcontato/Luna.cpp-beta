@@ -11,6 +11,10 @@
 #include "luna/embed.h"
 #include "luna/pool.h"
 #include "luna/agente.h"
+#include "luna/transcricao.h"
+#include "luna/tts.h"
+#include "luna/pipeline.h"
+#include "luna/audio.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +26,8 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #ifndef _WIN32
 #include <unistd.h>
 #include <poll.h>
@@ -35,16 +41,18 @@ static void usage(const char* p) {
     std::fprintf(stderr,
         "luna-lite\n"
         "Uso:\n"
-        "  %s run     [modelo|nome-parcial] [\"pergunta\"] [--max N] [--temp F] [--out arquivo.txt]\n"
+        "  %s run     [modelo|nome-parcial] [\"pergunta\"] [--max N] [--temp F] [--out arquivo.txt] [--json|--grammar arq.gbnf]\n"
         "             sem modelo: lista os .gguf achados e deixa voce escolher pelo numero\n"
-        "  %s auto    [-m <modelo>] [--max N] [--temp F]  (escolhe o modelo e pergunta o que voce quer)\n"
-        "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N]\n"
+        "  %s auto    [-m <modelo>] [--max N] [--temp F] [--json|--grammar arq.gbnf]  (escolhe o modelo e pergunta o que voce quer)\n"
+        "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N] [--json|--grammar arq.gbnf]\n"
         "  %s agente  -m <modelo> [--pasta <dir>] \"tarefa\"  (agente local: listar/ler/buscar/hora/notas; lembrar/esquecer so com [s/N])\n"
         "  %s ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer [arg] [--pasta <dir>]  (testa a ferramenta sem modelo)\n"
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
-        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>]\n"
+        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP]\n"
+        "             [--agente --pasta <dir-dedicada>]  (API /v1 estilo OpenAI sempre;\n"
+        "             agente por rede SO LEITURA, exige LUNA_SERVE_API_KEY, padrao 127.0.0.1)\n"
         "  %s bench   <modelo>             (mede tok/s; use com LUNA_THREADS=N pra achar o melhor N)\n"
         "  %s verify  <modelo> [--text T]  (confere: caminho em lote == caminho antigo?)\n"
         "  %s about   <modelo>             (quem e o modelo: nome, parametros, quantizacao, contexto)\n"
@@ -63,6 +71,17 @@ static void usage(const char* p) {
         "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
         "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
+        "  %s audio info|mel <arquivo.wav> [--alvo 16000] [--mels 80] [--fft 400] [--hop 160]\n"
+        "             [--linhas N] [--out arq.bin]  (audio: WAV PCM16 mono/estereo + log-mel;\n"
+        "             ainda SEM modelo de audio — so mede e despeja as features)\n"
+        "  %s transcrever -m <modelo-stt|nome-parcial> <audio.wav> [--idioma pt] [--json]\n"
+        "             (transcricao: interface + frontend prontos, ainda SEM backend STT —\n"
+        "              modelo whisper e reconhecido e recusado com o motivo, sem inventar texto)\n"
+        "  %s falar \"texto\" [saida.wav] [--voz masculina|feminina] [--velocidade F] [--fonemas]\n"
+        "             (TTS formante pt-BR proprio, sem modelo: voz robotica, WAV 22050 Hz)\n"
+        "  %s pipeline --imagem <foto> \"pergunta\" [--modelo-vl <gguf> --mmproj <arq>] [--stub]\n"
+        "             (imagem -> descricao -> resposta -> audio WAV, cada etapa rotulada;\n"
+        "              audio padrao: TTS formante interno; --stub usa tons, nao e voz)\n"
         "  %s gpu [bench]                 (GPU Vulkan: dispositivo e disponibilidade;\n"
         "             'gpu bench' compara GPU vs CPU num matmul sintetico — ver MELHORIAS.md §17)\n"
         "\n"
@@ -77,11 +96,14 @@ static void usage(const char* p) {
         "Opcoes (run/chat/serve):\n"
         "  --ctx N        janela de contexto em tokens (padrao 2048, limitada pelo modelo)\n"
         "  --think        Qwen3: deixa o modelo pensar antes de responder (mais lento; padrao: desligado)\n"
+        "  --json         resposta forcada a ser JSON valido (gramatica restritiva no sampling)\n"
+        "  --grammar arq  resposta forcada a casar com a gramatica GBNF simples do arquivo\n"
         "\n"
         "<modelo> pode ser um caminho completo OU um pedaco do nome do arquivo\n"
         "(ex: \"qwen2.5-0.5b\") -- procura em ./models/ e na pasta atual.\n"
-        "Arquivos mmproj (projetores de visao) nunca sao escolhidos como modelo —\n"
-        "mesmo que o nome bata neles; valide com 'luna mmproj <arquivo>'.\n"
+        "Arquivos mmproj (projetores de visao) e de transcricao (whisper etc.)\n"
+        "nunca sao escolhidos como modelo de linguagem — mesmo que o nome bata\n"
+        "neles; valide com 'luna mmproj <arquivo>' / 'luna transcrever --inspecionar'.\n"
         "Dica: LUNA_THREADS=N ajusta quantos nucleos usar (padrao: 4 em ARM, ate 8 em PC).\n"
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
@@ -91,7 +113,11 @@ static void usage(const char* p) {
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
         "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        // 26 "%s" no texto acima (23 + transcrever/falar/pipeline da
+        // integracao de audio; audio da frente A tinha levado 22 -> 23).
+        // Contagem manual: linha nova com %s exige +1 argumento aqui,
+        // senao le lixo da pilha (ja aconteceu com families/gpu).
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -138,6 +164,9 @@ static std::string model_status(const ModelEntry& m) {
     if (!m.load_ok) return "invalido (nao e GGUF valido)";
     if (m.arch == "clip")
         return "mmproj (projetor de visao — use 'luna mmproj <arquivo>')";
+    if (is_stt_model(m))
+        return "transcricao (STT — use 'luna transcrever -m <nome> <audio.wav>'; "
+               "ainda sem backend, recusa com o motivo)";
     if (is_arch_supported(m.arch)) return "sim";
     if (arch_support(m.arch) == ArchSupport::RecognizedNoBackend)
         return "nao (fam. " + arch_family(m.arch) + ", sem backend)";
@@ -182,8 +211,8 @@ static bool pick_model_interactive(const std::vector<ModelEntry>& models, std::s
     for (auto& m : models) if (is_runnable_model(m)) runnable.push_back(m);
     if (runnable.empty()) {
         if (!models.empty()) {
-            std::fprintf(stderr, "so encontrei projetores de visao (mmproj) — nenhum modelo de linguagem para rodar.\n");
-            std::fprintf(stderr, "use 'luna mmproj <arquivo>' para validar um projetor, ou coloque um modelo .gguf numa pasta de modelo.\n");
+            std::fprintf(stderr, "so encontrei projetores de visao (mmproj) e/ou modelos de transcricao (STT) — nenhum modelo de linguagem para rodar.\n");
+            std::fprintf(stderr, "use 'luna mmproj <arquivo>' / 'luna transcrever -m <nome> <audio.wav>', ou coloque um modelo .gguf numa pasta de modelo.\n");
         } else print_where_to_put();
         return false;
     }
@@ -448,6 +477,7 @@ static int cmd_families() {
         if (f == "lfm2")   std::printf("           ex: lfm2, lfm2.1, lfm2.5\n");
         if (f == "lfm3")   std::printf("           ex: lfm3, lfm3.1\n");
         if (f == "gpt2")   std::printf("           ex: gpt2, gpt2.0 (inclui o MiniGPT, por caractere)\n");
+        if (f == "llama")  std::printf("           ex: llama (Llama 3/SmolLM2 BPE; Llama 2/Mistral SentencePiece; MoE/YaRN recusados no load)\n");
     }
     std::printf("\nFamilias reconhecidas, SEM backend (o luna identifica, mas nao roda):\n");
     size_t n = 0;
@@ -465,6 +495,12 @@ static int cmd_families() {
     std::printf("\nNao casam de proposito: sufixo com letras (qwen2moe, qwen2vl) e digitos\n"
                 "colados (qwen35 = Qwen3.5, outra arquitetura). Rode 'luna validate <modelo>'\n"
                 "para ver o diagnostico de um .gguf local antes de tentar rodar.\n");
+    std::printf("\nTranscricao de audio (STT, 'luna transcrever'): familias reconhecidas,\n"
+                "TODAS ainda SEM backend neste build (recusa honesta com o motivo):\n");
+    for (auto& f : stt::stt_recognized_families())
+        std::printf("  %-12s sem backend\n", f.c_str());
+    std::printf("Audio sem modelo: 'luna audio info|mel' (WAV + log-mel) e\n"
+                "'luna falar' (TTS formante pt-BR, voz robotica).\n");
     return 0;
 }
 
@@ -481,6 +517,11 @@ struct Opts {
     int   max_tokens = 200;
     int   port = 8080;
     std::string pasta = ".";
+    bool  json = false;
+    std::string grammar_file;
+    bool  pasta_explicita = false;
+    bool  agente = false;
+    std::string host;
 };
 
 static void parse_opts(int argc, char** argv, int start, Opts& o) {
@@ -498,19 +539,59 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--out")      o.out = next();
         else if (a == "--port")     { const char* v = next(); if (*v) { o.port = std::atoi(v); if (o.port < 1) o.port = 8080; if (o.port > 65535) o.port = 65535; } }
         else if (a == "--dir")      o.models_dir = next();
-        else if (a == "--pasta")    o.pasta = next();
+        else if (a == "--pasta")    { o.pasta = next(); o.pasta_explicita = true; }
+        else if (a == "--agente")   o.agente = true;
+        else if (a == "--host")     o.host = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
+        else if (a == "--json")     o.json = true;
+        else if (a == "--grammar")  o.grammar_file = next();
         else if (a == "--help" || a == "-h") { /* tratado no main */ }
     }
 }
 
-static void apply_opts(ChatState& S, const Opts& o) {
+// Devolve false (com o motivo no stderr) se --json/--grammar estiverem
+// errados — valida ANTES de carregar o modelo, pra não gastar o load.
+static bool apply_opts(ChatState& S, const Opts& o) {
     S.ctx_budget = o.ctx;
     S.think = o.think;
     S.sampling.temperature = o.temp;
     S.sampling.repeat_penalty = 1.25f;
     S.max_tokens = o.max_tokens;
+    if (o.json && !o.grammar_file.empty()) {
+        std::fprintf(stderr, "use --json OU --grammar, nao os dois\n");
+        return false;
+    }
+    if (o.json) {
+        S.json_mode = true;
+        if (o.think)
+            std::fprintf(stderr,
+                "[aviso] --json com --think: os tokens de pensamento sao "
+                "proibidos pela gramatica; a resposta sai direto em JSON\n");
+    }
+    if (!o.grammar_file.empty()) {
+        std::ifstream f(o.grammar_file, std::ios::binary);
+        if (!f) {
+            std::fprintf(stderr, "nao consegui ler a gramatica '%s'\n",
+                         o.grammar_file.c_str());
+            return false;
+        }
+        std::stringstream ss;
+        ss << f.rdbuf();
+        Grammar g;
+        std::string erro;
+        if (!Grammar::compilar(ss.str(), g, erro)) {
+            std::fprintf(stderr, "gramatica '%s' invalida: %s\n",
+                         o.grammar_file.c_str(), erro.c_str());
+            return false;
+        }
+        S.grammar_text = ss.str();
+        if (o.think)
+            std::fprintf(stderr,
+                "[aviso] --grammar com --think: os tokens de pensamento "
+                "sao proibidos pela gramatica\n");
+    }
+    return true;
 }
 
 static std::string one_line(std::string t, size_t n) {
@@ -525,13 +606,15 @@ static int chat_loop(ChatState& S);
 // Carrega o modelo e responde uma pergunta só (usado por `run` e `auto`).
 static int run_with_model(const std::string& path, Opts& o, const std::string& prompt) {
     ChatState S;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return 1;
     bool to_stdout = o.out.empty();
     if (!load_model_smart(S, path, /*verbose=*/!to_stdout)) return 1;
     chat_init(S, false);
 
     std::string text = chat_reply(S, prompt, to_stdout, /*live_stats=*/true);
     if (to_stdout) std::printf("\n");
+    if (!S.grammar_note.empty())
+        std::fprintf(stderr, "[gramatica] %s\n", S.grammar_note.c_str());
 
     if (!o.out.empty()) {
         if (save_text_to_file(o.out, text))
@@ -600,7 +683,7 @@ static int cmd_auto(int argc, char** argv) {
 
     // Enter vazio: chat com o modelo escolhido.
     ChatState S;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, true)) return 1;
     chat_init(S, true);
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
@@ -683,6 +766,8 @@ static int chat_loop(ChatState& S) {
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
         if (!S.branch_note.empty()) std::printf("[%s]\n", S.branch_note.c_str());
+        if (!S.grammar_note.empty())
+            std::printf("[gramatica] %s\n", S.grammar_note.c_str());
         std::printf("\n\n");
     }
 
@@ -704,7 +789,7 @@ static int cmd_chat(int argc, char** argv) {
     } else if (!resolve_or_report(o.model, path)) return 1;
 
     ChatState S;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, true)) return 1;
     chat_init(S, true);
 
@@ -1079,7 +1164,7 @@ static int cmd_describe(int argc, char** argv) {
     if (!resolve_any(modelo, mpath)) return 1;
     ChatState S;
     Opts o;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, mpath, false)) return 1;
     if (!S.backend->supports_forward_embd()) {
         std::fprintf(stderr, "visao: o backend '%s' nao tem injecao de embeddings (forward_embd) — "
@@ -1319,8 +1404,17 @@ static int cmd_validate(const char* model_arg) {
     tok.reset_dropped();
     auto ids = tok.encode(texto);
     std::string volta = tok.decode(ids, false);
+    // SentencePiece: o prefixo dummy vira um espaco no comeco do
+    // decode (o decode e por peca, para o streaming nao perder os
+    // espacos entre palavras). Round-trip certo = original com esse
+    // espaco a mais; tira ele so para comparar.
+    if (tok.spm_mode() && !volta.empty() && volta[0] == ' ' &&
+        (texto.empty() || texto[0] != ' '))
+        volta.erase(0, 1);
     std::printf("tokenizer: modo %s, vocab=%d, texto de teste -> %zu tokens, %d descartado(s)\n",
-                tok.char_mode() ? "por caractere" : "BPE", tok.vocab_size(), ids.size(), tok.dropped_tokens());
+                tok.spm_mode() ? "SentencePiece" :
+                tok.char_mode() ? "por caractere" : "BPE",
+                tok.vocab_size(), ids.size(), tok.dropped_tokens());
     std::printf("tokenizer: decode == original? %s\n", volta == texto ? "SIM" : "NAO");
     if (volta != texto) {
         problema("round-trip do tokenizer perdeu caracteres");
@@ -1345,7 +1439,7 @@ static int cmd_about(int argc, char** argv) {
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
     ChatState S;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, false)) return 1;
     std::printf("%s", identity_report(S).c_str());
     return 0;
@@ -1356,7 +1450,7 @@ static int cmd_about(int argc, char** argv) {
 // fica vivo no chamador (o backend aponta para o GGUF dele).
 static bool load_for_embed(const std::string& path, ChatState& S) {
     Opts o;
-    apply_opts(S, o);
+    if (!apply_opts(S, o)) return false;
     if (!load_model_smart(S, path, false)) return false;
     if (!S.backend || S.backend->hidden_size() <= 0) {
         std::fprintf(stderr, "este modelo nao expoe hidden state (sem suporte a embeddings)\n");
@@ -1476,6 +1570,10 @@ static int cmd_similaridade(int argc, char** argv) {
 static int cmd_serve(int argc, char** argv) {
     Opts o;
     parse_opts(argc, argv, 2, o);
+    if (o.json || !o.grammar_file.empty())
+        std::fprintf(stderr,
+            "[aviso] --json/--grammar ainda nao valem no serve (so "
+            "run/chat/auto nesta fatia); ignorando\n");
 
     std::string path;
     if (!o.model.empty()) {
@@ -1490,7 +1588,17 @@ static int cmd_serve(int argc, char** argv) {
             return 1;
         }
     }
-    return run_http_server(o.port, path, o.models_dir, o.ctx);
+    ServeOptions so;
+    so.port = o.port;
+    so.initial_model = path;
+    so.models_dir = o.models_dir;
+    so.ctx = o.ctx;
+    so.host = o.host;
+    so.agente = o.agente;
+    // Sem --pasta explicita, pasta do agente fica vazia e o serve recusa
+    // subir com --agente (nao assume "." nem "~").
+    so.pasta_agente = o.pasta_explicita ? o.pasta : "";
+    return run_http_server(so);
 }
 
 // ---------- agente (beta): modelo + ferramentas seguras (sandbox) ----------
@@ -1527,13 +1635,21 @@ static int cmd_ferramenta(int argc, char** argv) {
 static int cmd_agente(int argc, char** argv) {
     Opts o; o.temp = 0.0f; o.max_tokens = 160; if (!o.ctx) o.ctx = 1024;
     parse_opts(argc, argv, 2, o);
+    if (o.json || !o.grammar_file.empty()) {
+        // O agente tem formato proprio de chamada de ferramenta;
+        // forcar JSON/gramatica aqui quebraria o parse dele.
+        std::fprintf(stderr,
+            "[aviso] --json/--grammar nao valem no agente; ignorando\n");
+        o.json = false;
+        o.grammar_file.clear();
+    }
     std::string tarefa;
     for (int i = 2; i < argc; ++i) { std::string a = argv[i];
-        if (a.rfind("-",0)==0) { if (a=="-m"||a=="--pasta"||a=="--temp"||a=="--max"||a=="--ctx") i++; continue; }
+        if (a.rfind("-",0)==0) { if (a=="-m"||a=="--pasta"||a=="--temp"||a=="--max"||a=="--ctx"||a=="--grammar") i++; continue; }
         if (!tarefa.empty()) tarefa += " "; tarefa += a; }
     if (o.model.empty() || tarefa.empty()) { std::fprintf(stderr, "uso: luna agente -m <modelo> [--pasta <dir>] \"tarefa\"\n"); return 1; }
     std::string path; if (!resolve_or_report(o.model, path)) return 1;
-    ChatState S; apply_opts(S, o);
+    ChatState S; if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, false)) return 1;
     chat_init(S, false);
     std::string msg = instrucoes_agente();
@@ -1552,6 +1668,151 @@ static int cmd_agente(int argc, char** argv) {
     }
     std::fprintf(stderr, "[agente] limite de 4 passos atingido\n");
     return 1;
+}
+
+// ---------- audio (frente A: WAV PCM16 + log-mel, sem modelo ainda) ----------
+static bool audio_parse_int(const char* texto, int& valor) {
+    if (!texto || !*texto) return false;
+    char* fim = nullptr;
+    const long v = std::strtol(texto, &fim, 10);
+    if (!fim || *fim != '\0') return false;
+    valor = (int)v;
+    return true;
+}
+
+static int cmd_audio(int argc, char** argv) {
+    if (argc < 4 || (std::string(argv[2]) != "info" &&
+                     std::string(argv[2]) != "mel")) {
+        std::fprintf(stderr,
+            "uso: luna audio info|mel <arquivo.wav> [--alvo 16000] "
+            "[--mels 80] [--fft 400] [--hop 160] [--linhas N] [--out arq.bin]\n"
+            "  info: taxa, canais, duracao, pico/RMS e o que o resample faz\n"
+            "  mel:  features log-mel (padrao Whisper: 16 kHz, fft 400, "
+            "hop 160, 80 mels)\n"
+            "        --linhas N imprime os N primeiros quadros (padrao 1)\n"
+            "        --out grava binario LUNAMEL1: magic 8B + u32le "
+            "quadros,mels,taxa,fft,hop + f32le [quadro][mel]\n"
+            "  Ainda nao ha modelo de audio: isto so mede/despeja features.\n");
+        return 1;
+    }
+    const std::string modo = argv[2];
+    const std::string caminho = argv[3];
+    int alvo = 16000, mels = 80, fft = 400, hop = 160, linhas = 1;
+    std::string out_path;
+    for (int i = 4; i < argc; ++i) {
+        std::string a = argv[i];
+        auto pega_int = [&](int& destino) {
+            return i + 1 < argc && audio_parse_int(argv[++i], destino);
+        };
+        if (a == "--alvo")       { if (!pega_int(alvo))   { std::fprintf(stderr, "--alvo precisa de um inteiro\n"); return 1; } }
+        else if (a == "--mels")  { if (!pega_int(mels))   { std::fprintf(stderr, "--mels precisa de um inteiro\n"); return 1; } }
+        else if (a == "--fft")   { if (!pega_int(fft))    { std::fprintf(stderr, "--fft precisa de um inteiro\n"); return 1; } }
+        else if (a == "--hop")   { if (!pega_int(hop))    { std::fprintf(stderr, "--hop precisa de um inteiro\n"); return 1; } }
+        else if (a == "--linhas"){ if (!pega_int(linhas)) { std::fprintf(stderr, "--linhas precisa de um inteiro\n"); return 1; } }
+        else if (a == "--out")   { if (i + 1 >= argc) { std::fprintf(stderr, "--out precisa de um caminho\n"); return 1; } out_path = argv[++i]; }
+        else { std::fprintf(stderr, "opcao desconhecida no audio: %s\n", a.c_str()); return 1; }
+    }
+    if (alvo <= 0 || linhas < 0) {
+        std::fprintf(stderr, "--alvo deve ser > 0 e --linhas >= 0\n");
+        return 1;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    AudioWav wav;
+    std::string err;
+    if (!load_wav_pcm16(caminho, wav, err)) {
+        std::fprintf(stderr, "audio: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> amostras;
+    if (!resample_linear(wav.mono, wav.sample_rate, alvo, amostras, err)) {
+        std::fprintf(stderr, "audio: %s\n", err.c_str());
+        return 1;
+    }
+    const AudioStats st = audio_stats(wav.mono);
+
+    if (modo == "info") {
+        std::printf("arquivo: %s\n", caminho.c_str());
+        std::printf("formato: WAV PCM16, %d canal(is), %d Hz\n",
+                    wav.channels, wav.sample_rate);
+        std::printf("quadros: %zu (%.3f s)\n", wav.mono.size(), wav.duracao_s());
+        std::printf("mono: pico %.4f  rms %.4f  dc %+.5f\n",
+                    st.pico, st.rms, st.dc);
+        if (alvo != wav.sample_rate)
+            std::printf("resample linear %d -> %d Hz: %zu amostras "
+                        "(sem filtro anti-alias)\n",
+                        wav.sample_rate, alvo, amostras.size());
+        else
+            std::printf("resample: nao precisa (ja esta a %d Hz)\n", alvo);
+        return 0;
+    }
+
+    MelConfig cfg;
+    cfg.sample_rate = alvo;
+    cfg.n_fft = fft;
+    cfg.hop = hop;
+    cfg.n_mels = mels;
+    LogMel mel;
+    if (!compute_log_mel(amostras, cfg, mel, err)) {
+        std::fprintf(stderr, "audio: %s\n", err.c_str());
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+
+    float vmin = mel.data[0], vmax = mel.data[0];
+    double soma = 0.0;
+    for (float v : mel.data) {
+        vmin = std::min(vmin, v);
+        vmax = std::max(vmax, v);
+        soma += v;
+    }
+    std::printf("log-mel: %d quadros x %d mels (taxa %d Hz, fft %d, hop %d) "
+                "de %.3f s de audio\n",
+                mel.n_frames, mel.n_mels, alvo, fft, hop, wav.duracao_s());
+    std::printf("valores log10: min %.3f  max %.3f  media %.3f\n",
+                vmin, vmax, soma / (double)mel.data.size());
+    std::printf("tempo (ler+resample+mel): %.1f ms\n", ms);
+
+    const int mostra = std::min(linhas, mel.n_frames);
+    for (int q = 0; q < mostra; ++q) {
+        std::printf("quadro %d:", q);
+        for (int m = 0; m < mel.n_mels; ++m)
+            std::printf(" %.3f", mel.at(q, m));
+        std::printf("\n");
+    }
+
+    if (!out_path.empty()) {
+        std::ofstream f(out_path, std::ios::binary);
+        if (!f) {
+            std::fprintf(stderr, "audio: nao consegui gravar '%s'\n",
+                         out_path.c_str());
+            return 1;
+        }
+        auto grava_u32le = [&f](uint32_t v) {
+            const char b[4] = {(char)(v & 0xFF), (char)((v >> 8) & 0xFF),
+                               (char)((v >> 16) & 0xFF), (char)((v >> 24) & 0xFF)};
+            f.write(b, 4);
+        };
+        f.write("LUNAMEL1", 8);
+        grava_u32le((uint32_t)mel.n_frames);
+        grava_u32le((uint32_t)mel.n_mels);
+        grava_u32le((uint32_t)alvo);
+        grava_u32le((uint32_t)fft);
+        grava_u32le((uint32_t)hop);
+        for (float v : mel.data) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            grava_u32le(bits);
+        }
+        if (!f) {
+            std::fprintf(stderr, "audio: falha gravando '%s'\n", out_path.c_str());
+            return 1;
+        }
+        std::printf("gravado: %s (%zu bytes, LUNAMEL1)\n", out_path.c_str(),
+                    8 + 20 + mel.data.size() * 4);
+    }
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -1575,6 +1836,10 @@ int main(int argc, char** argv) {
     if (cmd == "agente")                return cmd_agente(argc, argv);
     if (cmd == "ferramenta")            return cmd_ferramenta(argc, argv);
     if (cmd == "serve")                 return cmd_serve(argc, argv);
+    if (cmd == "audio")                 return cmd_audio(argc, argv);
+    if (cmd == "transcrever")           return stt::cmd_transcrever(argc, argv);
+    if (cmd == "falar")                 return tts::cmd_falar(argc, argv);
+    if (cmd == "pipeline")              return luna_pipeline::cmd_pipeline(argc, argv);
     if (cmd == "about")                 return cmd_about(argc, argv);
     if (cmd == "bench")                 return cmd_bench(argc, argv);
     if (cmd == "verify")                return cmd_verify(argc, argv);

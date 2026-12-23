@@ -1,6 +1,10 @@
 #include "luna/fastmm.h"
 #include "luna/sdot.h"
+#include "luna/pool.h"
+#include "luna/quant.h"
 #include <cstdint>
+#include <cstdlib>
+#include <vector>
 
 // -----------------------------------------------------------------------------
 // Kernels int8 portáteis. São C++ puro (acumuladores int32), escritos pra o
@@ -147,6 +151,101 @@ LUNA_MV float dot_q6_K_i8(const void* src, const int8_t* qx, const float* d_act,
     return acc;
 }
 
+// ---- Lote (prefill): unpack do peso 1x, reusado pelos B tokens ----
+// acc[] tem teto de 32 tokens por passada; B maior é fatiado (o peso é
+// re-desempacotado por fatia, ainda 32x menos que o loop antigo).
+// A ordem das somas em float por token copia a dos kernels de 1 token
+// acima: resultado bit a bit igual (teste_fastmm_batch confere com ==).
+
+inline int dot32_i8(const int8_t* w, const int8_t* x) {
+    int s = 0;
+    for (int i = 0; i < 32; ++i) s += (int)w[i] * (int)x[i];
+    return s;
+}
+
+LUNA_MV void dot_q8_0_i8_batch(const void* src, const int8_t* qx,
+                               const float* d_act, const int*, int n,
+                               int B, float* out, int out_stride) {
+    const bq8_0* b = (const bq8_0*)src;
+    const int nb = n / 32;
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int k = 0; k < nb; ++k) {
+            const float d = h2f(b[k].d);
+            for (int t = 0; t < bt; ++t) {
+                const int s = dot32_i8(b[k].qs, qx + (size_t)(t0 + t) * n + k * 32);
+                acc[t] += d * d_act[(size_t)(t0 + t) * nb + k] * (float)s;
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+LUNA_MV void dot_q5_0_i8_batch(const void* src, const int8_t* qx,
+                               const float* d_act, const int*, int n,
+                               int B, float* out, int out_stride) {
+    const bq5_0* b = (const bq5_0*)src;
+    const int nb = n / 32;
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int k = 0; k < nb; ++k) {
+            uint32_t qh; __builtin_memcpy(&qh, b[k].qh, 4);
+            int8_t w[32];
+            for (int j = 0; j < 16; ++j) {
+                w[j]      = (int8_t)(((b[k].qs[j] & 0xF) | (((qh >> j) & 1) << 4)) - 16);
+                w[j + 16] = (int8_t)(((b[k].qs[j] >> 4)  | (((qh >> (j + 16)) & 1) << 4)) - 16);
+            }
+            const float d = h2f(b[k].d);
+            for (int t = 0; t < bt; ++t) {
+                const int s = dot32_i8(w, qx + (size_t)(t0 + t) * n + k * 32);
+                acc[t] += d * d_act[(size_t)(t0 + t) * nb + k] * (float)s;
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+LUNA_MV void dot_q4_K_i8_batch(const void* src, const int8_t* qx,
+                               const float* d_act, const int* sum_qx, int n,
+                               int B, float* out, int out_stride) {
+    const bq4k* b = (const bq4k*)src;
+    const int nb = n / 256;
+    const int nb32 = n / 32;
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int k = 0; k < nb; ++k) {
+            const float d = h2f(b[k].d), dmin = h2f(b[k].dmin);
+            const uint8_t* q = b[k].qs;
+            for (int c = 0; c < 4; ++c) {
+                int8_t lo_w[32], hi_w[32];
+                for (int i = 0; i < 32; ++i) {
+                    lo_w[i] = (int8_t)(q[i] & 0xF);
+                    hi_w[i] = (int8_t)(q[i] >> 4);
+                }
+                uint8_t s0, m0, s1, m1;
+                gsm(2 * c,     b[k].scales, &s0, &m0);
+                gsm(2 * c + 1, b[k].scales, &s1, &m1);
+                const int base = k * 256 + c * 64;
+                for (int t = 0; t < bt; ++t) {
+                    const int8_t* x = qx + (size_t)(t0 + t) * n + base;
+                    const float* da = d_act + (size_t)(t0 + t) * nb32 + k * 8;
+                    const int* sq = sum_qx + (size_t)(t0 + t) * nb32 + k * 8;
+                    const int lo = dot32_i8(lo_w, x);
+                    const int hi = dot32_i8(hi_w, x + 32);
+                    acc[t] += da[2 * c]     * (d * s0 * (float)lo - dmin * m0 * (float)sq[2 * c]);
+                    acc[t] += da[2 * c + 1] * (d * s1 * (float)hi - dmin * m1 * (float)sq[2 * c + 1]);
+                }
+                q += 32;
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+
 } // namespace
 
 bool fastmm_supported(GgmlType t, int n_in) {
@@ -173,6 +272,98 @@ float row_dot_q8(GgmlType t, const void* row, const int8_t* qx,
                                        : dot_q6_K_i8  (row, qx, d_act, sum_qx, n);
         default: return 0.f;
     }
+}
+
+void row_dot_q8_batch(GgmlType t, const void* row, const int8_t* qx,
+                      const float* d_act, const int* sum_qx, int n,
+                      int B, float* out, int out_stride) {
+    if (B <= 0) return;
+    if (B == 1) { out[0] = row_dot_q8(t, row, qx, d_act, sum_qx, n); return; }
+    static const bool dp = has_dotprod();
+    switch (t) {
+        case GgmlType::Q4_K:
+            if (dp) dot_q4_K_sdot_batch(row, qx, d_act, sum_qx, n, B, out, out_stride);
+            else    dot_q4_K_i8_batch  (row, qx, d_act, sum_qx, n, B, out, out_stride);
+            break;
+        case GgmlType::Q5_0:
+            if (dp) dot_q5_0_sdot_batch(row, qx, d_act, sum_qx, n, B, out, out_stride);
+            else    dot_q5_0_i8_batch  (row, qx, d_act, sum_qx, n, B, out, out_stride);
+            break;
+        case GgmlType::Q8_0:
+            if (dp) dot_q8_0_sdot_batch(row, qx, d_act, sum_qx, n, B, out, out_stride);
+            else    dot_q8_0_i8_batch  (row, qx, d_act, sum_qx, n, B, out, out_stride);
+            break;
+        case GgmlType::Q6_K:
+            if (dp) dot_q6_K_sdot_batch(row, qx, d_act, sum_qx, n, B, out, out_stride);
+            else {
+                // Medido na VM (x86, formas do Qwen2.5-0.5B, B=8/14/32):
+                // o batch portátil do Q6_K saiu 0,63-0,67x do loop antigo
+                // (o kernel de 1 token vetoriza melhor que unpack+dot16).
+                // Sem dotprod, fica o loop antigo; com dotprod (A32) o
+                // batch NEON economiza o unpack e mantém os mesmos vdot.
+                const int nb32 = n / 32;
+                for (int b = 0; b < B; ++b)
+                    out[(size_t)b * out_stride] = dot_q6_K_i8(
+                        row, qx + (size_t)b * n, d_act + (size_t)b * nb32,
+                        sum_qx + (size_t)b * nb32, n);
+            }
+            break;
+        default:
+            for (int b = 0; b < B; ++b) out[(size_t)b * out_stride] = 0.f;
+            break;
+    }
+}
+
+bool matvec_fused_q8(const MatvecItem* items, int n_items,
+                     const float* x, int n_in) {
+    // Interruptor de emergência/medição A/B no mesmo binário.
+    static const bool desligado = [] {
+        const char* e = std::getenv("LUNA_NO_FUSE");
+        return e && e[0] && !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (desligado || !items || n_items < 2 || n_items > 8 || !x || n_in <= 0) return false;
+    int total = 0;
+    for (int i = 0; i < n_items; ++i) {
+        if (!items[i].o || !items[i].t || items[i].n_out <= 0) return false;
+        if (!fastmm_supported(items[i].t->type, n_in)) return false;
+        total += items[i].n_out;
+    }
+    // Ativação quantizada 1x (antes: 1x por item). Buffers thread_local
+    // da thread chamadora; os workers só leem. Backend já não é
+    // thread-safe entre chamadas simultâneas (buffers próprios), então
+    // isto não muda o contrato.
+    thread_local std::vector<int8_t> qx;
+    thread_local std::vector<float> d_act;
+    thread_local std::vector<int> sum_qx;
+    const int nb32 = n_in / 32;
+    if ((int)qx.size() < n_in) qx.resize(n_in);
+    if ((int)d_act.size() < nb32) { d_act.resize(nb32); sum_qx.resize(nb32); }
+    quantize_q8(x, qx.data(), d_act.data(), sum_qx.data(), n_in);
+    const int8_t* qxp = qx.data();
+    const float* dap = d_act.data();
+    const int* sqp = sum_qx.data();
+
+    // Pré-calcula base/bytes-por-linha/fim acumulado de cada item (≤3 na
+    // prática; teto generoso pra não alocar no hot path).
+    struct Prep { float* o; const uint8_t* base; size_t bpr; GgmlType ty; int fim; };
+    Prep prep[8];
+    int acc = 0;
+    for (int i = 0; i < n_items; ++i) {
+        acc += items[i].n_out;
+        prep[i] = {items[i].o, (const uint8_t*)items[i].t->data,
+                   ggml_row_bytes(items[i].t->type, n_in), items[i].t->type, acc};
+    }
+    auto body = [&](int i) {
+        int k = 0;
+        while (i >= prep[k].fim) ++k;
+        const int ini = k ? prep[k - 1].fim : 0;
+        const int r = i - ini;
+        prep[k].o[r] = row_dot_q8(prep[k].ty, prep[k].base + (size_t)r * prep[k].bpr,
+                                  qxp, dap, sqp, n_in);
+    };
+    if (total < 64) for (int i = 0; i < total; ++i) body(i);
+    else global_pool().parallel_for(total, body);
+    return true;
 }
 
 }

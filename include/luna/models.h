@@ -26,10 +26,18 @@ std::vector<ModelEntry> discover_models(const std::string& dir);
 // candidato a modelo: ele falha depois, com o erro de carga.
 bool is_runnable_model(const ModelEntry& m);
 
+// Um GGUF de transcrição (arch whisper/parakeet/... — ver
+// luna/transcricao.h) ouve áudio, não gera texto: como o mmproj, ele
+// aparece no scan marcado, mas nunca é escolhido como modelo de
+// linguagem em run/chat/auto/describe -m. Quem resolve STT por nome
+// parcial é o `luna transcrever -m <nome>` (ResolveKind::Stt).
+bool is_stt_model(const ModelEntry& m);
+
 // O que a resolução por nome parcial pode devolver:
 enum class ResolveKind {
     Runnable,  // só modelos de linguagem (padrão: run/chat/auto/describe -m)
     Mmproj,    // só projetores de visão (describe --mmproj, luna mmproj)
+    Stt,       // só modelos de transcrição (transcrever -m <nome-parcial>)
     Any        // qualquer .gguf (listagem/diagnóstico)
 };
 

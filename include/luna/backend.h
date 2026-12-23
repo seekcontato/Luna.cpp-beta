@@ -105,9 +105,15 @@ public:
 //   - qwen (Qwen 1.x/1.5, arch "qwen"): MHA em vez de GQA, bias nas
 //     projeções, LogN + dynamic NTK em vez de YaRN, sem sliding window.
 //     O backend qwen2 espera GQA/YaRN.
-//   - qwen35, qwen2moe/qwen3moe/lfm2moe, qwen2vl/qwen3vl, llama,
-//     gemma, phi, gptj/gptneox, mistral, deepseek, mamba: arquiteturas
+//   - qwen35, qwen2moe/qwen3moe/lfm2moe, qwen2vl/qwen3vl, llama4,
+//     gemma, phi, gptj/gptneox, mistral3, deepseek, mamba: arquiteturas
 //     próprias (MoE, visão, SSM, etc.), cada uma com tensores próprios.
+//   - llama (Llama 2/3, Mistral denso...): TEM backend — mesmo desenho
+//     do qwen2 (RMSNorm/GQA/SwiGLU), mas RoPE intercalado (NORM) pelo
+//     layout permutado dos pesos Q/K no GGUF, sem bias, template de
+//     headers do Llama 3, [INST] do Llama 2/Mistral (SentencePiece
+//     com scores + byte fallback). MoE e YaRN sao recusados no load
+//     com o motivo (ver include/luna/llama.h).
 //
 // Para adicionar suporte de verdade a uma família reconhecida, porte um
 // backend próprio (ver README, "Adicionar uma arquitetura nova") e troque
@@ -139,6 +145,9 @@ inline const FamilyDef* family_defs(size_t& n_out) {
         {"lfm2",   "lfm2",   "lfm2",  nullptr},
         {"lfm3",   "lfm3",   "lfm3",  nullptr},
         {"gpt2",   "gpt2",   "gpt2",  nullptr},
+        {"llama3", "llama",  "llama", nullptr},
+        {"llama2", "llama",  "llama", nullptr},
+        {"llama",  "llama",  "llama", nullptr},
         // ---- reconhecidas, sem backend ----
         {"qwen2moe", "qwen2moe", nullptr, "MoE: tem tensores de especialistas, nao e um Qwen2 denso."},
         {"qwen3moe", "qwen3moe", nullptr, "MoE: tem tensores de especialistas, nao e um Qwen3 denso."},
@@ -154,9 +163,6 @@ inline const FamilyDef* family_defs(size_t& n_out) {
         {"gemma2",   "gemma2",   nullptr, "Gemma 2: arquitetura propria do Google, sem backend neste build."},
         {"gemma",    "gemma",    nullptr, "Gemma 1: arquitetura propria do Google, sem backend neste build."},
         {"llama4",   "llama4",   nullptr, "Llama 4: arquitetura propria da Meta, sem backend neste build."},
-        {"llama3",   "llama",    nullptr, "Meta Llama: arquitetura propria, sem backend neste build (no projeto original o backend Llama tinha um bug de degradacao)."},
-        {"llama2",   "llama",    nullptr, "Meta Llama: arquitetura propria, sem backend neste build (no projeto original o backend Llama tinha um bug de degradacao)."},
-        {"llama",    "llama",    nullptr, "Meta Llama: arquitetura propria, sem backend neste build (no projeto original o backend Llama tinha um bug de degradacao)."},
         {"mistral3", "mistral3", nullptr, "Mistral 3: arquitetura propria, sem backend neste build."},
         {"gptneox",  "gptneox",  nullptr, "GPT-NeoX: parecido com GPT-2, mas com RoPE e layout diferente — nao cabe no backend gpt2."},
         {"mamba2",   "mamba2",   nullptr, "Mamba 2: SSM, sem atencao — precisa de outro motor."},
@@ -240,7 +246,7 @@ inline std::string arch_support_message(const std::string& arch) {
         case ArchSupport::Unknown:
             return "arquitetura '" + arch +
                    "' desconhecida neste build. Familias com backend: qwen2, qwen3, "
-                   "lfm2, lfm3, gpt2. Rode 'luna families' para ver a lista completa.";
+                   "lfm2, lfm3, gpt2, llama. Rode 'luna families' para ver a lista completa.";
     }
     return std::string();
 }

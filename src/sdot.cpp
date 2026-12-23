@@ -255,6 +255,183 @@ float dot_q6_K_sdot(const void* src, const int8_t* qx,
     return acc;
 }
 
+// ---- Lote (prefill): unpack NEON 1x por bloco, vdot reusado p/ B tokens ----
+// Mesma ordem de soma em float dos kernels de 1 token acima (bit a bit
+// igual ao loop antigo). acc[] fatura até 32 tokens por passada.
+
+LUNA_DOTPROD_TARGET
+void dot_q4_K_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride) {
+    const auto* blk = (const block_q4_K*)src;
+    const int nb = n / 256, nb32 = n / 32;
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int b = 0; b < nb; ++b) {
+            const auto& Blk = blk[b];
+            const float d = fp16_to_fp32(Blk.d);
+            const float dm = fp16_to_fp32(Blk.dmin);
+            const uint8_t* q = Blk.qs;
+            int is = 0;
+            for (int j = 0; j < 128; j += 32) {
+                uint8_t sc0, m0, sc1, m1;
+                gsm_k4(is + 0, Blk.scales, &sc0, &m0);
+                gsm_k4(is + 1, Blk.scales, &sc1, &m1);
+                uint8x16_t qa = vld1q_u8(q);
+                uint8x16_t qb = vld1q_u8(q + 16);
+                int8x16_t loa = vreinterpretq_s8_u8(vandq_u8(qa, vdupq_n_u8(0x0F)));
+                int8x16_t lob = vreinterpretq_s8_u8(vandq_u8(qb, vdupq_n_u8(0x0F)));
+                int8x16_t hia = vreinterpretq_s8_u8(vshrq_n_u8(qa, 4));
+                int8x16_t hib = vreinterpretq_s8_u8(vshrq_n_u8(qb, 4));
+                for (int t = 0; t < bt; ++t) {
+                    const int8_t* xp = qx + (size_t)(t0 + t) * n + b * 256 + j * 2;
+                    const float* d_act_b = d_act + (size_t)(t0 + t) * nb32 + b * 8;
+                    const int* sum_b = sum_qx + (size_t)(t0 + t) * nb32 + b * 8;
+                    int32x4_t a0 = vdotq_s32(vdupq_n_s32(0), loa, vld1q_s8(xp + 0));
+                    int32x4_t a1 = vdotq_s32(vdupq_n_s32(0), lob, vld1q_s8(xp + 16));
+                    int32x4_t a2 = vdotq_s32(vdupq_n_s32(0), hia, vld1q_s8(xp + 32));
+                    int32x4_t a3 = vdotq_s32(vdupq_n_s32(0), hib, vld1q_s8(xp + 48));
+                    int dot_lo = vaddvq_s32(vaddq_s32(a0, a1));
+                    int dot_hi = vaddvq_s32(vaddq_s32(a2, a3));
+                    acc[t] += d_act_b[is + 0] * (d * sc0 * (float)dot_lo - dm * m0 * (float)sum_b[is + 0]);
+                    acc[t] += d_act_b[is + 1] * (d * sc1 * (float)dot_hi - dm * m1 * (float)sum_b[is + 1]);
+                }
+                q += 32;
+                is += 2;
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+LUNA_DOTPROD_TARGET
+void dot_q5_0_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride) {
+    (void)sum_qx;
+    const auto* blk = (const block_q5_0*)src;
+    const int nb = n / 32;
+    static const uint8_t idx_lo[16] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1};
+    static const uint8_t idx_hi[16] = {2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3};
+    static const int8_t  sh_bit[16] = {4,3,2,1,0,-1,-2,-3,4,3,2,1,0,-1,-2,-3};
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int b = 0; b < nb; ++b) {
+            const auto& Blk = blk[b];
+            const float d = fp16_to_fp32(Blk.d);
+            uint32_t qh;
+            std::memcpy(&qh, Blk.qh, 4);
+            uint8x16_t qhb = vreinterpretq_u8_u32(vdupq_n_u32(qh));
+            int8x16_t sh = vld1q_s8(sh_bit);
+            uint8x16_t bit_lo = vandq_u8(vshlq_u8(vqtbl1q_u8(qhb, vld1q_u8(idx_lo)), sh),
+                                         vdupq_n_u8(0x10));
+            uint8x16_t bit_hi = vandq_u8(vshlq_u8(vqtbl1q_u8(qhb, vld1q_u8(idx_hi)), sh),
+                                         vdupq_n_u8(0x10));
+            uint8x16_t qs = vld1q_u8(Blk.qs);
+            int8x16_t v0 = vsubq_s8(vreinterpretq_s8_u8(
+                vorrq_u8(vandq_u8(qs, vdupq_n_u8(0x0F)), bit_lo)), vdupq_n_s8(16));
+            int8x16_t v1 = vsubq_s8(vreinterpretq_s8_u8(
+                vorrq_u8(vshrq_n_u8(qs, 4), bit_hi)), vdupq_n_s8(16));
+            for (int t = 0; t < bt; ++t) {
+                const int8_t* x = qx + (size_t)(t0 + t) * n + b * 32;
+                int32x4_t a = vdotq_s32(vdupq_n_s32(0), v0, vld1q_s8(x));
+                a = vdotq_s32(a, v1, vld1q_s8(x + 16));
+                acc[t] += d_act[(size_t)(t0 + t) * nb + b] * d * (float)vaddvq_s32(a);
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+LUNA_DOTPROD_TARGET
+void dot_q8_0_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride) {
+    (void)sum_qx;
+    const auto* blk = (const block_q8_0*)src;
+    const int nb = n / 32;
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int b = 0; b < nb; ++b) {
+            const float d = fp16_to_fp32(blk[b].d);
+            int8x16_t v0 = vld1q_s8(blk[b].qs);
+            int8x16_t v1 = vld1q_s8(blk[b].qs + 16);
+            for (int t = 0; t < bt; ++t) {
+                const int8_t* x = qx + (size_t)(t0 + t) * n + b * 32;
+                int32x4_t a = vdotq_s32(vdupq_n_s32(0), v0, vld1q_s8(x));
+                a = vdotq_s32(a, v1, vld1q_s8(x + 16));
+                acc[t] += d_act[(size_t)(t0 + t) * nb + b] * d * (float)vaddvq_s32(a);
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
+LUNA_DOTPROD_TARGET
+void dot_q6_K_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride) {
+    (void)sum_qx;
+    const auto* blk = (const block_q6_K*)src;
+    const int nb = n / 256, nb32 = n / 32;
+    const uint8x16_t m0F = vdupq_n_u8(0x0F);
+    const uint8x16_t m30 = vdupq_n_u8(0x30);
+    const int8x16_t  c32 = vdupq_n_s8(32);
+    for (int t0 = 0; t0 < B; t0 += 32) {
+        const int bt = B - t0 < 32 ? B - t0 : 32;
+        float acc[32] = {};
+        for (int b = 0; b < nb; ++b) {
+            const auto& Blk = blk[b];
+            const float d = fp16_to_fp32(Blk.d);
+            const uint8_t* ql = Blk.ql;
+            const uint8_t* qh = Blk.qh;
+            const int8_t*  sc = Blk.scales;
+            for (int half = 0; half < 2; ++half) {
+                uint8x16_t ql0 = vld1q_u8(ql),      ql1 = vld1q_u8(ql + 16);
+                uint8x16_t ql2 = vld1q_u8(ql + 32), ql3 = vld1q_u8(ql + 48);
+                uint8x16_t qh0 = vld1q_u8(qh),      qh1 = vld1q_u8(qh + 16);
+                // Grupo a grupo (2 registradores de peso vivos, não 8):
+                // unpack uma vez, vdot reusado pelos bt tokens. As
+                // máscaras 0x30 são as do kernel de 1 token.
+                for (int g = 0; g < 4; ++g) {
+                    int8x16_t v0, v1;
+                    switch (g) {
+                        case 0:
+                            v0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m0F), vandq_u8(vshlq_n_u8(qh0, 4), m30))), c32);
+                            v1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m0F), vandq_u8(vshlq_n_u8(qh1, 4), m30))), c32);
+                            break;
+                        case 1:
+                            v0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql2, m0F), vandq_u8(vshlq_n_u8(qh0, 2), m30))), c32);
+                            v1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql3, m0F), vandq_u8(vshlq_n_u8(qh1, 2), m30))), c32);
+                            break;
+                        case 2:
+                            v0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(qh0, m30))), c32);
+                            v1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qh1, m30))), c32);
+                            break;
+                        default:
+                            v0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql2, 4), vandq_u8(vshrq_n_u8(qh0, 2), m30))), c32);
+                            v1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql3, 4), vandq_u8(vshrq_n_u8(qh1, 2), m30))), c32);
+                            break;
+                    }
+                    for (int t = 0; t < bt; ++t) {
+                        const int8_t* xg = qx + (size_t)(t0 + t) * n + b * 256 + half * 128 + g * 32;
+                        const float* da = d_act + (size_t)(t0 + t) * nb32 + b * 8;
+                        int p0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), v0, vld1q_s8(xg)));
+                        int p1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), v1, vld1q_s8(xg + 16)));
+                        acc[t] += d * da[half * 4 + g] *
+                                  ((float)sc[g * 2] * (float)p0 + (float)sc[g * 2 + 1] * (float)p1);
+                    }
+                }
+                ql += 64; qh += 32; sc += 8;
+            }
+        }
+        for (int t = 0; t < bt; ++t) out[(size_t)(t0 + t) * out_stride] = acc[t];
+    }
+}
+
 bool has_dotprod() {
     static int cached = -1;
     if (cached < 0) {
@@ -277,6 +454,19 @@ float dot_q4_K_sdot(const void*, const int8_t*, const float*, const int*, int) {
 float dot_q5_0_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
 float dot_q8_0_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
 float dot_q6_K_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
+// Lote: inalcançável sem dotprod (o despacho do fastmm só chama com
+// has_dotprod()); zera a saída em vez de devolver lixo se alguém chamar.
+static void zera_batch(int B, float* out, int out_stride) {
+    for (int b = 0; b < B; ++b) out[(size_t)b * out_stride] = 0.f;
+}
+void dot_q4_K_sdot_batch(const void*, const int8_t*, const float*, const int*, int,
+                         int B, float* out, int out_stride) { zera_batch(B, out, out_stride); }
+void dot_q5_0_sdot_batch(const void*, const int8_t*, const float*, const int*, int,
+                         int B, float* out, int out_stride) { zera_batch(B, out, out_stride); }
+void dot_q8_0_sdot_batch(const void*, const int8_t*, const float*, const int*, int,
+                         int B, float* out, int out_stride) { zera_batch(B, out, out_stride); }
+void dot_q6_K_sdot_batch(const void*, const int8_t*, const float*, const int*, int,
+                         int B, float* out, int out_stride) { zera_batch(B, out, out_stride); }
 
 bool has_dotprod() { return false; }
 

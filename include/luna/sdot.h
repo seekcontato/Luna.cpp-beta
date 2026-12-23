@@ -29,4 +29,21 @@ float dot_q8_0_sdot(const void* src, const int8_t* qx,
 float dot_q6_K_sdot(const void* src, const int8_t* qx,
                      const float* d_act, const int* sum_qx, int n);
 
+// Versões em lote (prefill): mesma linha contra B ativações (layout de
+// lote do fastmm.h), out[b*out_stride]. O unpack NEON de cada bloco é
+// feito uma vez e os registradores int8 são reusados nos vdot dos B
+// tokens. Só chamar com has_dotprod() (x86: stubs que zeram a saída).
+void dot_q4_K_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride);
+void dot_q5_0_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride);
+void dot_q8_0_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride);
+void dot_q6_K_sdot_batch(const void* src, const int8_t* qx,
+                         const float* d_act, const int* sum_qx, int n,
+                         int B, float* out, int out_stride);
+
 }

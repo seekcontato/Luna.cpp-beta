@@ -53,6 +53,8 @@ ModelIdentity make_identity(GgufFile& g, const IArchBackend& b, const std::strin
     id.quant = ggml_type_name((GgmlType)best);
 
     id.ctx_train = (int)g.get_int(g.arch() + ".context_length", 0);
+    if (id.ctx_train <= 0)
+        id.ctx_train = (int)g.get_int(arch_family(g.arch()) + ".context_length", 0);
     id.ctx_max = b.max_seq_len();
     id.vocab = b.vocab_size();
     return id;
@@ -241,6 +243,24 @@ static bool is_gpt2_model(const ChatState& S) {
     return arch_family(S.identity.arch) == "gpt2";
 }
 
+// Template de conversa do backend (chat_template()): "chatml" (qwen2/
+// qwen3/lfm2/lfm3), "llama3" (headers do Llama 3 Instruct), "inst"/
+// "inst-nobos" ([INST] do Llama 2-Chat/Mistral-Instruct, SentencePiece),
+// "llama" (modelo base com <|begin_of_text|>), "spm" (base SentencePiece
+// com <s>) e "plain" (texto puro). Sem backend (testes), cai no ChatML
+// historico.
+static std::string chat_tmpl(const ChatState& S) {
+    return S.backend ? S.backend->chat_template() : std::string("chatml");
+}
+static bool is_inst_model(const ChatState& S) {
+    const std::string t = chat_tmpl(S);
+    return t == "inst" || t == "inst-nobos";
+}
+static bool is_plain_model(const ChatState& S) {
+    const std::string t = chat_tmpl(S);
+    return is_gpt2_model(S) || t == "llama" || t == "spm" || t == "plain";
+}
+
 static std::string sys_text(const ChatState& S) {
     const ModelIdentity& d = S.identity;
     const char* custom = std::getenv("LUNA_SYS_PROMPT");
@@ -268,7 +288,24 @@ static std::string sys_text(const ChatState& S) {
     if (is_gpt2_model(S) && context_budget(S) <= 256)
         return "Voce e " + d.name + ". Responda em portugues, de forma breve.\n\n";
     if (is_gpt2_model(S)) return body + "\n\n";
-    std::string t = S.backend->chat_template();
+    std::string t = chat_tmpl(S);
+    // Llama 3 Instruct: BOS + header de sistema, fechado com <|eot_id|>
+    // (o fim de turno dele; o loop de geracao ja para nesse token).
+    if (t == "llama3")
+        return "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n" +
+               body + "<|eot_id|>";
+    // Llama 2-Chat/Mistral-Instruct: o sistema entra DENTRO da
+    // primeira instrucao (e assim que os dois foram treinados; o
+    // Mistral nem tem papel system). O sys_text deixa o [INST]
+    // aberto e o primeiro user_chunk fecha com [/INST]; os turnos
+    // seguintes abrem <s>[INST] de novo (ver user_chunk_for).
+    if (t == "inst") return "<s>[INST] " + body + "\n\n";
+    if (t == "inst-nobos") return "[INST] " + body + "\n\n";
+    // Llama base: BOS + texto puro. Sem BOS o modelo base comeca fora
+    // da distribuicao; com ChatML, os marcadores virariam BPE solto.
+    if (t == "llama") return "<|begin_of_text|>" + body + "\n\n";
+    if (t == "spm") return "<s>" + body + "\n\n";
+    if (t == "plain") return body + "\n\n";
     std::string pre = (t == "lfm2" || t == "lfm3") ? "<|startoftext|>" : "";
     return pre + "<|im_start|>system\n" + body + "<|im_end|>\n";
 }
@@ -283,14 +320,44 @@ static bool empty_think_needed(const ChatState& S) {
 }
 
 static std::string user_chunk_for(const ChatState& S, const std::string& user_msg) {
-    if (is_gpt2_model(S)) return user_msg;
+    if (is_plain_model(S)) return user_msg;
+    if (is_inst_model(S)) {
+        // Primeiro turno: o [INST] ja esta aberto pelo sys_text (com
+        // o sistema dentro). Turnos seguintes: a resposta anterior
+        // terminou em </s> (o eos entrou no contexto) e abre uma
+        // instrucao nova. O resumo de ramificacao chama isto com
+        // historico nao vazio, entao o prompt dele tambem sai como
+        // instrucao nova, fechada — e o que se quer.
+        if (S.history.empty()) return user_msg + " [/INST]";
+        return std::string(chat_tmpl(S) == "inst" ? "<s>[INST] " : "[INST] ") +
+               user_msg + " [/INST]";
+    }
+    if (chat_tmpl(S) == "llama3")
+        return "<|start_header_id|>user<|end_header_id|>\n\n" + user_msg +
+               "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
     std::string c = "<|im_start|>user\n" + user_msg + "<|im_end|>\n<|im_start|>assistant\n";
     if (empty_think_needed(S)) c += "<think>\n\n</think>\n\n";
     return c;
 }
 
-static std::string turn_text(const ChatState& S, const Turn& t) {
-    if (is_gpt2_model(S)) return t.user + "\n" + t.assistant + "\n";
+// abre_inst: no template [INST], o primeiro turno da janela entra no
+// [INST] que o sys_text deixou aberto; os seguintes abrem <s>[INST]
+// depois do </s> anterior, igual ao turno vivo (user_chunk_for).
+static std::string turn_text(const ChatState& S, const Turn& t,
+                             bool abre_inst = false) {
+    if (is_plain_model(S)) return t.user + "\n" + t.assistant + "\n";
+    if (is_inst_model(S)) {
+        std::string abre = abre_inst
+            ? (chat_tmpl(S) == "inst" ? "<s>[INST] " : "[INST] ") : "";
+        // A resposta guardada ja traz o espaco da primeira peca
+        // (" resposta"); nao duplicar o espaco depois do [/INST].
+        std::string sep = (!t.assistant.empty() &&
+                           (t.assistant[0] == ' ' || t.assistant[0] == '\n'))
+                              ? "" : " ";
+        return abre + t.user + " [/INST]" + sep + t.assistant + "</s>";
+    }
+    if (chat_tmpl(S) == "llama3")
+        return user_chunk_for(S, t.user) + t.assistant + "<|eot_id|>";
     return user_chunk_for(S, t.user) + t.assistant + "<|im_end|>\n";
 }
 
@@ -299,7 +366,15 @@ static std::string turn_text(const ChatState& S, const Turn& t) {
 // É contexto interno: nunca aparece no histórico exibido.
 static std::string branch_block_text(const ChatState& S) {
     if (S.branch_summary.empty()) return "";
-    if (is_gpt2_model(S)) return "[Resumo da conversa anterior: " + S.branch_summary + "]\n";
+    if (is_plain_model(S)) return "[Resumo da conversa anterior: " + S.branch_summary + "]\n";
+    if (is_inst_model(S))
+        // Dentro do [INST] que o sys_text deixou aberto, antes dos
+        // turnos herdados: sistema + resumo + usuario numa instrucao
+        // so, como o modelo espera.
+        return "[Resumo da conversa anterior: " + S.branch_summary + "]\n";
+    if (chat_tmpl(S) == "llama3")
+        return "<|start_header_id|>system<|end_header_id|>\n\nResumo da conversa anterior: " +
+               S.branch_summary + "<|eot_id|>";
     return "<|im_start|>system\nResumo da conversa anterior: " + S.branch_summary + "\n<|im_end|>\n";
 }
 
@@ -399,17 +474,23 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     free_space -= (int)sum_ids.size();
     int keep_budget = std::max(0, std::min(free_space - incoming, free_space * 2 / 5));
 
-    std::vector<std::vector<int32_t>> kept;
+    std::vector<size_t> kept_idx;
     int used = 0;
     size_t from = S.history.size();
     for (size_t i = S.history.size(); i-- > 0;) {
-        auto ids = tok.encode(turn_text(S, S.history[i]));
+        // Conta com a abertura [INST] (forma maior) para o orcamento
+        // nao estourar quando a janela for montada de verdade.
+        auto ids = tok.encode(turn_text(S, S.history[i], true));
         if (used + (int)ids.size() > keep_budget) break;
         used += (int)ids.size();
-        kept.push_back(std::move(ids));
+        kept_idx.push_back(i);
         from = i;
     }
-    std::reverse(kept.begin(), kept.end());
+    std::reverse(kept_idx.begin(), kept_idx.end());
+    std::vector<std::vector<int32_t>> kept;
+    for (size_t k = 0; k < kept_idx.size(); ++k)
+        kept.push_back(tok.encode(
+            turn_text(S, S.history[kept_idx[k]], k > 0)));
     S.active_from = from;
 
     S.tokens_seen = sys_ids;
@@ -491,6 +572,7 @@ static std::string generate_once(ChatState& S, const std::vector<int32_t>& promp
         const std::string& ts = tok.token_str(nx);
         bool is_stop = (nx == eos_id || nx == im_end_id) ||
             ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
+            ts == "</s>" ||
             ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
         if (is_stop) break;
         S.backend->forward(nx, pos);
@@ -623,12 +705,62 @@ std::string branches_report(const ChatState& S) {
 // ===========================================================================
 // Geração
 // ===========================================================================
+// Token especial pelo texto cru do vocab: <|...|>, <think>, <eos> etc.
+// Sob gramática, especial nunca entra no texto da resposta (só EOS/
+// <|im_end|> como parada, e só com a gramática completa). Um token comum
+// tipo "<div>" NÃO é especial aqui — só os marcadores conhecidos.
+static bool grammar_token_especial(const std::string& ts, int32_t id,
+                                   int32_t bos, int32_t eos) {
+    if (id == bos || id == eos) return true;
+    if (ts.size() >= 4 && ts.rfind("<|", 0) == 0 &&
+        ts.compare(ts.size() - 2, 2, "|>") == 0) return true;
+    static const char* kEspeciais[] = {
+        "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
+        "<bos>", "<eos>", "<pad>", "<unk>", "<s>", "</s>", "<image>",
+    };
+    for (const char* e : kEspeciais) if (ts == e) return true;
+    return false;
+}
+
 std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         bool stream_stdout, bool live_stats,
                         const TokenCallback& on_token) {
     S.branch_note.clear();   // só vale se ESTE turno trocar de ramificação
+    S.grammar_note.clear();
     chat_init(S, live_stats);
     const Tokenizer& tok = S.backend->tokenizer();
+
+    // Gramática restritiva (se ligada): compila ANTES de consumir o
+    // turno — gramática inválida devolve "" com o motivo em
+    // grammar_note, sem mexer no histórico/janela.
+    const bool usa_grammar = S.json_mode || !S.grammar_text.empty();
+    Grammar grammar;
+    if (usa_grammar) {
+        std::string erro;
+        bool ok = S.json_mode
+            ? Grammar::compilar(Grammar::texto_json(), grammar, erro)
+            : Grammar::compilar(S.grammar_text, grammar, erro);
+        if (!ok) {
+            S.grammar_note = "gramatica invalida: " + erro;
+            return "";
+        }
+        // Peças decodificadas do vocab inteiro, uma vez por modelo:
+        // a máscara precisa do texto de cada token candidato.
+        const int vocab = S.backend->vocab_size();
+        if (S.grammar_vocab != vocab) {
+            S.grammar_pieces.assign(vocab, "");
+            S.grammar_special.assign(vocab, 0);
+            for (int id = 0; id < vocab; ++id) {
+                const std::string& ts = tok.token_str(id);
+                bool esp = grammar_token_especial(ts, id, tok.bos_id(),
+                                                  tok.eos_id());
+                S.grammar_special[id] = esp ? 1 : 0;
+                S.grammar_pieces[id] = esp ? ts : tok.decode({id}, false);
+            }
+            S.grammar_index = IndiceVocab::construir(S.grammar_pieces);
+            S.grammar_vocab = vocab;
+        }
+    }
     const int budget = context_budget(S);
     const int reserve = reserve_for(S, budget);
     const int max_in = std::max(16, budget - S.sys_tokens - reserve);
@@ -688,17 +820,48 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     std::string pending;   // bytes de um caractere UTF-8 ainda incompleto (emoji/acento partido entre tokens)
     for (int s = 0; s < S.max_tokens && pos < hard_limit; ++s) {
         std::memcpy(logits.data(), S.backend->logits(), logits.size() * sizeof(float));
+        if (usa_grammar) {
+            // Máscara ANTES do sampler (penalidades/temperatura/top-k
+            // só veem token que a gramática aceita). EOS/<|im_end|> só
+            // liberam com a gramática completa.
+            std::vector<int32_t> stops;
+            if (eos_id >= 0) stops.push_back(eos_id);
+            if (im_end_id >= 0 && im_end_id != eos_id)
+                stops.push_back(im_end_id);
+            int liberados = grammar.mascarar(logits, S.grammar_pieces,
+                                             S.grammar_special, stops,
+                                             &S.grammar_index);
+            if (liberados == 0) {
+                // Beco sem saída: nenhum token do vocab continua o
+                // formato. Para e avisa — amostrar do -inf inventaria
+                // texto fora da gramática fingindo garantia.
+                S.grammar_note =
+                    "gramatica sem token possivel neste ponto (vocab nao "
+                    "tem peca que continue o formato); resposta parcial";
+                break;
+            }
+        }
         int32_t nx = sampler.sample(logits, S.backend->vocab_size(), S.tokens_seen);
+
+        const std::string& ts = tok.token_str(nx);
+        bool is_stop = (nx == eos_id || nx == im_end_id) ||
+            ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
+            ts == "</s>" ||
+            ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
+        if (usa_grammar && !is_stop &&
+            !grammar.avancar(S.grammar_pieces[nx])) {
+            // A máscara garantiu que cabia; se não avançou, é bug ou
+            // peça divergente — para sem encaminhar o token.
+            S.grammar_note =
+                "gramatica recusou token liberado pela mascara (bug); "
+                "resposta parcial";
+            break;
+        }
 
         S.tokens_seen.push_back(nx);
         S.backend->forward(nx, pos);
         ++pos;
         S.cached_pos = pos;
-
-        const std::string& ts = tok.token_str(nx);
-        bool is_stop = (nx == eos_id || nx == im_end_id) ||
-            ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
-            ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
         if (is_stop && S.think && think_open) {
             // Qwen3 (principalmente o 0.6B) às vezes emite <|im_end|>
             // no meio do próprio pensamento: não é fim de turno.
@@ -768,6 +931,16 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                          gen, shown.c_str(), dt_ms, avg > 0 ? gen / avg : 0);
         }
     }
+    if (usa_grammar && S.grammar_note.empty() && !grammar.completo())
+        S.grammar_note =
+            "resposta cortada antes de completar a gramatica "
+            "(max_tokens/janela); o texto parcial pode ser invalido";
+    if (usa_grammar && grammar.estourou_limite() &&
+        S.grammar_note.find("limite") == std::string::npos)
+        S.grammar_note +=
+            (S.grammar_note.empty() ? "" : "; ") +
+            std::string("gramatica bateu no limite interno de pilhas "
+                        "(recursao a esquerda?); garantia incompleta");
     if (!pending.empty() && stream_stdout) { std::fputs(pending.c_str(), stdout); std::fflush(stdout); }
     if (live_stats) {
         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -782,6 +955,133 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         S.history.push_back(turn);
     }
     return out;
+}
+
+// ---- geracao stateless: ver engine.h ----
+static std::string bloco_mensagem(const ChatState& S, const std::string& role,
+                                  const std::string& content, bool abrir_assistente) {
+    std::string r = (role == "developer") ? "system" : role;
+    if (is_plain_model(S)) {
+        if (r == "system") return content + "\n\n";
+        if (r == "user") return content + "\n";
+        if (r == "assistant") return content + "\n";
+        return "[resultado de ferramenta]\n" + content + "\n";  // tool
+    }
+    if (chat_tmpl(S) == "llama3") {
+        std::string papel = (r == "tool") ? "user" : r;
+        std::string corpo = (r == "tool")
+            ? "<tool_response>\n" + content + "\n</tool_response>" : content;
+        std::string o = "<|start_header_id|>" + papel + "<|end_header_id|>\n\n" +
+                        corpo + "<|eot_id|>";
+        if (abrir_assistente) o += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        return o;
+    }
+    // ChatML (qwen/lfm e padrao): resultado de tool volta como turno user
+    // delimitado — formato que a familia Qwen viu no treino.
+    std::string papel = (r == "tool") ? "user" : r;
+    std::string corpo = (r == "tool")
+        ? "<tool_response>\n" + content + "\n</tool_response>" : content;
+    std::string o = "<|im_start|>" + papel + "\n" + corpo + "<|im_end|>\n";
+    if (abrir_assistente) {
+        o += "<|im_start|>assistant\n";
+        if (empty_think_needed(S)) o += "<think>\n\n</think>\n\n";
+    }
+    return o;
+}
+
+StatelessResult generate_stateless(ChatState& S,
+                                   const std::vector<PromptMessage>& messages,
+                                   const SamplingParams& sampling,
+                                   int max_tokens,
+                                   const std::vector<std::string>& stop_seqs) {
+    StatelessResult res;
+    if (!S.backend) { res.erro = "nenhum modelo carregado"; return res; }
+    bool tem_system = false;
+    for (auto& m : messages) if (m.role == "system" || m.role == "developer") tem_system = true;
+    std::string prompt;
+    if (!tem_system) prompt += sys_text(S);
+    else if (chat_tmpl(S) == "lfm2" || chat_tmpl(S) == "lfm3") prompt += "<|startoftext|>";
+    for (size_t i = 0; i < messages.size(); ++i)
+        prompt += bloco_mensagem(S, messages[i].role, messages[i].content,
+                                 i + 1 == messages.size());
+    if (messages.empty() || (messages.back().role != "user" &&
+                             messages.back().role != "tool" &&
+                             messages.back().role != "system" &&
+                             messages.back().role != "developer")) {
+        // Ultima mensagem assistant: abre um turno novo p/ continuar.
+        if (is_plain_model(S)) {}
+        else if (chat_tmpl(S) == "llama3")
+            prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        else {
+            prompt += "<|im_start|>assistant\n";
+            if (empty_think_needed(S)) prompt += "<think>\n\n</think>\n\n";
+        }
+    }
+    const Tokenizer& tok = S.backend->tokenizer();
+    auto prompt_ids = tok.encode(prompt);
+    const int budget = context_budget(S);
+    const int hard_limit = std::min(budget, S.backend->max_seq_len()) - 2;
+    res.prompt_tokens = (int)prompt_ids.size();
+    if ((int)prompt_ids.size() >= hard_limit) {
+        res.erro = "contexto estourado: prompt tem " + std::to_string(prompt_ids.size()) +
+                   " tokens e a janela util e " + std::to_string(hard_limit) +
+                   " (nada foi truncado em silencio)";
+        return res;
+    }
+    if (max_tokens < 1) max_tokens = 1;
+    S.backend->reset();
+    prefill(S, prompt_ids, 0, (int)prompt_ids.size());
+    int pos = (int)prompt_ids.size();
+
+    Sampler sampler(sampling);
+    sampler.set_special_ids(tok.bos_id(), tok.eos_id());
+    std::vector<float> logits(S.backend->vocab_size());
+    std::vector<int32_t> historico_ids = prompt_ids;
+    const int32_t eos_id = tok.eos_id();
+    const int32_t im_end_id = tok.id_of("<|im_end|>");
+    const int32_t think_open_id = S.backend->think_open_id();
+    const int32_t think_close_id = S.backend->think_close_id();
+    bool think_open = false;
+    std::string out;
+    int gen = 0;
+    res.finish_reason = "length";
+    for (int passo = 0; passo < max_tokens && pos < hard_limit; ++passo) {
+        std::memcpy(logits.data(), S.backend->logits(), logits.size() * sizeof(float));
+        int32_t nx = sampler.sample(logits, S.backend->vocab_size(), historico_ids);
+        historico_ids.push_back(nx);
+        S.backend->forward(nx, pos);
+        ++pos;
+        const std::string& ts = tok.token_str(nx);
+        bool is_stop = (nx == eos_id || nx == im_end_id) ||
+            ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
+            ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
+        if (is_stop && S.think && think_open) continue;  // fim dentro do <think> nao e fim
+        if (is_stop) { res.finish_reason = "stop"; break; }
+        if (nx == think_open_id) think_open = true;
+        else if (nx == think_close_id) think_open = false;
+        out += tok.decode({nx}, false);
+        ++gen;
+        bool cortou = false;
+        for (auto& seq : stop_seqs) {
+            if (!seq.empty() && out.size() >= seq.size() &&
+                out.compare(out.size() - seq.size(), seq.size(), seq) == 0) {
+                out.resize(out.size() - seq.size());  // stop nao entra na saida
+                cortou = true;
+                break;
+            }
+        }
+        if (cortou) { res.finish_reason = "stop"; break; }
+    }
+    if (S.think) out = strip_think(out);
+    // KV foi reusado: janela da conversa recompoe no proximo turno;
+    // historico e ramificacoes NAO foram tocados.
+    S.initialized = false;
+    S.cached_pos = 0;
+    S.tokens_seen.clear();
+    res.ok = true;
+    res.text = out;
+    res.completion_tokens = gen;
+    return res;
 }
 
 bool save_text_to_file(const std::string& path, const std::string& text) {

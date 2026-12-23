@@ -18,14 +18,19 @@
 #include "luna/quant.h"
 #include "luna/tokenizer.h"
 #include "luna/sampler.h"
+#include "luna/grammar.h"
 #include "luna/pool.h"
 #include "luna/embed.h"
 #include "luna/engine.h"
 #include "luna/httpserver.h"
 #include "luna/agente.h"
+#include "luna/audio.h"
+#include "luna/api_openai.h"
 #include "luna/fastmm.h"
+#include "luna/kv_cache.h"
 #include "luna/sdot.h"
 #include "jpeg_fixtures.h"
+#include "../src/iq_codebooks.h"  // invariantes das grades IQ1/IQ2/IQ3
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -37,6 +42,7 @@
 #include <thread>
 #include <chrono>
 #include <vector>
+#include <set>
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -123,6 +129,157 @@ static void teste_tokenizer_bpe_fallback() {
     CHECA(tok.decode(ids, false) == "AB");
 }
 
+
+static void teste_tokenizer_spm() {
+    // SentencePiece (Llama 2/Mistral): vocab sintetico montado a mao,
+    // com scores que provam a ordem de merge. Layout: <unk>0 <s>1
+    // </s>2 [INST]3 [/INST]4, depois byte fallback, pecas e um
+    // especial "unused" e um "control" fora da lista de nomes.
+    std::vector<std::string> tokens;
+    std::vector<float> scores;
+    std::vector<int32_t> tipos;
+    auto add = [&](const std::string& t, int32_t tipo, float score) {
+        tokens.push_back(t); tipos.push_back(tipo); scores.push_back(score);
+    };
+    add("<unk>", 2, 0.f);
+    add("<s>", 3, 0.f);
+    add("</s>", 3, 0.f);
+    add("[INST]", 4, 0.f);
+    add("[/INST]", 4, 0.f);
+    add("<SPECIAL_32>", 5, 0.f);   // unused: especial pelo tipo
+    add("<|fim|>", 3, 0.f);        // control fora da lista de nomes
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        add(buf, 6, -1000.f);
+    }
+    add("▁", 1, -10.f);
+    for (const char* c : {"o","l","á","m","u","n","d","a","b","c",
+                          "ç","ã","\n",".",",",":"})
+        add(c, 1, -10.f);
+    // Pecas intermediarias: sem elas nao ha caminho de merge ate a
+    // palavra inteira (no vocab real elas existem todas).
+    add("▁o", 1, -5.f); add("▁ol", 1, -4.f); add("ol", 1, -6.f);
+    add("▁m", 1, -5.f); add("▁mu", 1, -4.8f);
+    add("▁mun", 1, -4.6f); add("▁mund", 1, -4.4f);
+    add("mu", 1, -6.f); add("mun", 1, -5.8f); add("mund", 1, -5.6f);
+    add("▁olá", 1, -1.f);
+    add("▁mundo", 1, -1.f);
+    add("olá", 1, -2.f);
+    add("mundo", 1, -2.f);
+    add("▁a", 1, -2.f);
+    add("ab", 1, -1.f);      // score maior que ▁a: junta antes
+    add("bc", 1, -1.5f);
+    add("ção", 1, -1.f);
+    add("ão", 1, -1.5f);
+    add("\n\n", 1, -3.f);
+
+    Tokenizer tok;
+    CHECA(tok.load_spm(tokens, scores, tipos, 1, 2, 0));
+    CHECA(tok.spm_mode());
+    CHECA(!tok.char_mode());
+    CHECA(tok.bos_id() == 1 && tok.eos_id() == 2 && tok.unk_id() == 0);
+    auto id = [&](const std::string& t) { return tok.id_of(t); };
+
+    // Dummy prefix + pecas com ▁; decode por peca mantem o espaco
+    // inicial (contrato do streaming: 1 token por vez).
+    auto ids = tok.encode("olá mundo");
+    CHECA(ids == std::vector<int32_t>({id("▁olá"), id("▁mundo")}));
+    CHECA(tok.decode(ids, false) == " olá mundo");
+    CHECA(tok.decode({id("▁mundo")}, false) == " mundo");
+    CHECA(tok.dropped_tokens() == 0);
+
+    // Ordem por score, nao ganancia nem esquerda-primeiro: em "ab"
+    // o par ab (-1) junta antes de ▁a (-2), sobrando [▁, ab].
+    CHECA(tok.encode("ab") ==
+          std::vector<int32_t>({id("▁"), id("ab")}));
+    CHECA(tok.encode("abc") ==
+          std::vector<int32_t>({id("▁"), id("ab"), id("c")}));
+    // Acentos juntam em peca: "ação" -> [▁a, ção], volta exato.
+    auto ids_acao = tok.encode("ação");
+    CHECA(ids_acao == std::vector<int32_t>({id("▁a"), id("ção")}));
+    CHECA(tok.decode(ids_acao, false) == " ação");
+
+    // Especiais viram token unico, com o espaco antes do [/INST]
+    // virando a peca ▁ solta (como no Mistral).
+    CHECA(tok.encode("<s>[INST] olá mundo [/INST]") ==
+          std::vector<int32_t>({1, 3, id("▁olá"), id("▁mundo"),
+                                id("▁"), 4}));
+    // Sem espaco depois do especial, o dummy entra: [INST]olá.
+    CHECA(tok.encode("[INST]olá") ==
+          std::vector<int32_t>({3, id("▁olá")}));
+    // Especial pelo token_type, mesmo fora da lista de nomes.
+    CHECA(tok.encode("a<SPECIAL_32>b") ==
+          std::vector<int32_t>({id("▁a"), id("<SPECIAL_32>"),
+                                id("▁"), id("b")}));
+    CHECA(tok.encode("<|fim|>") == std::vector<int32_t>({id("<|fim|>")}));
+    // Decode: skip_special tira control/user_defined/unused.
+    CHECA(tok.decode({1, 3, id("▁olá"), 4, 2}, true) == " olá");
+    CHECA(tok.decode({1, 3, id("▁olá"), 4, 2}, false) ==
+          "<s>[INST] olá[/INST]</s>");
+
+    // Quebra de linha nao ganha ▁: "olá\nmundo" -> mundo sem prefixo.
+    CHECA(tok.encode("olá\nmundo") ==
+          std::vector<int32_t>({id("▁olá"), id("\n"), id("mundo")}));
+    CHECA(tok.encode("olá\n\nmundo") ==
+          std::vector<int32_t>({id("▁olá"), id("\n\n"), id("mundo")}));
+    // Espacos repetidos e bordas.
+    CHECA(tok.encode("  olá") ==
+          std::vector<int32_t>({id("▁"), id("▁olá")}));
+    CHECA(tok.encode("").empty());
+    CHECA(tok.encode(" ") == std::vector<int32_t>({id("▁")}));
+
+    // Byte fallback: emoji sem peca vira os 4 bytes UTF-8 e volta.
+    auto ids_emoji = tok.encode("😀");
+    CHECA(ids_emoji == std::vector<int32_t>({id("▁"), id("<0xF0>"),
+                                             id("<0x9F>"), id("<0x98>"),
+                                             id("<0x80>")}));
+    CHECA(tok.decode(ids_emoji, false) == " 😀");
+    CHECA(tok.dropped_tokens() == 0);
+    // Byte UTF-8 invalido tambem cai no fallback e volta igual.
+    std::string invalido = "a";
+    invalido += (char)0xFF;
+    auto ids_inv = tok.encode(invalido);
+    CHECA(ids_inv.back() == id("<0xFF>"));
+    CHECA(tok.decode(ids_inv, false) == " " + invalido);
+
+    // Sem token_type: infere especial/byte pelo nome.
+    Tokenizer tok2;
+    CHECA(tok2.load_spm(tokens, scores, {}, 1, 2, -1));
+    CHECA(tok2.unk_id() == 0);  // achou o <unk> pelo nome
+    CHECA(tok2.encode("<s>[INST] olá [/INST]") ==
+          std::vector<int32_t>({1, 3, id("▁olá"), id("▁"), 4}));
+
+    // Sem byte fallback: desconhecido vira <unk>; sem <unk>, descarta
+    // e conta (nunca some em silencio).
+    Tokenizer tok3;
+    CHECA(tok3.load_spm({"<unk>", "<s>", "</s>", "▁", "a"},
+                        {0.f, 0.f, 0.f, -10.f, -10.f},
+                        {2, 3, 3, 1, 1}, 1, 2, 0));
+    CHECA(tok3.encode("a☃") == std::vector<int32_t>({3, 4, 0}));
+    CHECA(tok3.dropped_tokens() == 0);
+    Tokenizer tok4;
+    CHECA(tok4.load_spm({"<s>", "</s>", "▁", "a"},
+                        {0.f, 0.f, -10.f, -10.f}, {3, 3, 1, 1}, 0, 1, -1));
+    CHECA(tok4.encode("☃") == std::vector<int32_t>({2}));
+    CHECA(tok4.dropped_tokens() == 1);
+
+    // Tamanhos incompativeis recusam o load (sem scores nao ha merge).
+    Tokenizer tok5;
+    CHECA(!tok5.load_spm(tokens, {}, tipos, 1, 2, 0));
+    CHECA(!tok5.load_spm(tokens, scores, {1, 2}, 1, 2, 0));
+    CHECA(!tok5.load_spm({}, {}, {}, -1, -1, -1));
+
+    // Texto longo: nao trava nem descarta (fila de prioridade).
+    std::string longo;
+    for (int i = 0; i < 500; ++i) longo += "olá mundo, ação! ";
+    tok.reset_dropped();
+    auto ids_longo = tok.encode(longo);
+    CHECA(ids_longo.size() > 1000);
+    CHECA(tok.dropped_tokens() == 0);
+    CHECA(tok.decode(ids_longo, false) == " " + longo);
+}
+
 static void teste_sampler() {
     SamplingParams p;
     p.temperature = 0.f;  // guloso
@@ -188,6 +345,259 @@ static void teste_sampler() {
         CHECA(sn.sample(lg5, 3, {}) == 1);
         std::vector<float> lg6 = {NAN, NAN};
         CHECA(sn.sample(lg6, 2, {}) == 0);
+    }
+
+    // Top-p renormalizado dentro do top-k (semântica nova, explícita):
+    // probs cheias .45/.35/.10/.10, k=3, top_p=.85 -> suporte {0,1};
+    // o id 2 (keep=3 no algoritmo antigo) nunca sai.
+    {
+        SamplingParams pp;
+        pp.temperature = 1.f; pp.top_k = 3; pp.top_p = 0.85f;
+        pp.min_p = 0.f; pp.repeat_penalty = 1.f;
+        bool viu0 = false, viu1 = false;
+        for (int seed = 0; seed < 200; ++seed) {
+            pp.seed = (uint64_t)seed;
+            Sampler sp(pp);
+            std::vector<float> lg = {(float)std::log(0.45), (float)std::log(0.35),
+                                     (float)std::log(0.10), (float)std::log(0.10)};
+            int32_t r = sp.sample(lg, 4, {});
+            CHECA(r == 0 || r == 1);
+            viu0 = viu0 || r == 0; viu1 = viu1 || r == 1;
+        }
+        CHECA(viu0 && viu1);
+    }
+    // min_p corta pela razão p_i/p_max; empate fica nos menores ids;
+    // mesma seed repete a sequência; guloso ignora NaN; parâmetro NaN
+    // cai no valor seguro (temp NaN = guloso).
+    {
+        SamplingParams pm;
+        pm.temperature = 1.f; pm.top_k = 3; pm.top_p = 1.f;
+        pm.repeat_penalty = 1.f; pm.min_p = 0.5f;
+        for (int seed = 0; seed < 50; ++seed) {
+            pm.seed = (uint64_t)seed;
+            Sampler sm(pm);
+            std::vector<float> lg = {2.f, 1.f, 0.f};  // w={1,.37,.14}
+            CHECA(sm.sample(lg, 3, {}) == 0);
+        }
+        SamplingParams pe;
+        pe.temperature = 1.f; pe.top_k = 2; pe.top_p = 1.f;
+        pe.min_p = 0.f; pe.repeat_penalty = 1.f;
+        for (int seed = 0; seed < 50; ++seed) {
+            pe.seed = (uint64_t)seed;
+            Sampler se(pe);
+            std::vector<float> lg = {1.f, 1.f, 1.f, 1.f};
+            int32_t r = se.sample(lg, 4, {});
+            CHECA(r == 0 || r == 1);
+        }
+        SamplingParams pd;
+        pd.temperature = 1.f; pd.top_k = 3; pd.top_p = 1.f;
+        pd.min_p = 0.f; pd.repeat_penalty = 1.f; pd.seed = 7;
+        Sampler s_a(pd), s_b(pd);
+        for (int i = 0; i < 20; ++i) {
+            std::vector<float> la = {1.f, 0.f, -1.f};
+            std::vector<float> lb = la;
+            CHECA(s_a.sample(la, 3, {}) == s_b.sample(lb, 3, {}));
+        }
+        SamplingParams pg;
+        pg.temperature = 0.f; pg.repeat_penalty = 1.f;
+        Sampler sg(pg);
+        std::vector<float> lg = {NAN, 1.f, 5.f};
+        CHECA(sg.sample(lg, 3, {}) == 2);
+        pg.temperature = NAN;
+        Sampler sgn(pg);
+        std::vector<float> lg2 = {0.f, 5.f, 1.f};
+        CHECA(sgn.sample(lg2, 3, {}) == 1);
+    }
+}
+
+static void teste_grammar() {
+    // ---- modo JSON: completo só quando é JSON válido inteiro ----
+    auto json_completo = [](const std::string& s) {
+        Grammar g = Grammar::json();
+        return g.avancar(s) && g.completo();
+    };
+    CHECA(Grammar::json().valida());
+    CHECA(json_completo("{}"));
+    CHECA(json_completo("[]"));
+    CHECA(json_completo("{\"nome\": \"ação\", \"n\": [1, -2.5e3, null, true, false]}"));
+    CHECA(json_completo("  { \"a\" : { \"b\" : [ { } ] } }  "));
+    CHECA(json_completo("\"texto com \\\"aspas\\\" e \\u00e7\""));
+    CHECA(json_completo("-0.5E-2"));
+    CHECA(json_completo("123"));
+    // Inválidos: ou nem avança, ou não completa.
+    CHECA(!json_completo(""));
+    CHECA(!json_completo("{"));
+    CHECA(!json_completo("{\"a\":}"));
+    CHECA(!json_completo("{\"a\" 1}"));
+    CHECA(!json_completo("{a: 1}"));
+    CHECA(!json_completo("{'a': 1}"));
+    CHECA(!json_completo("[1,]"));
+    CHECA(!json_completo("{\"a\": 1,}"));
+    CHECA(!json_completo("01"));       // zero à esquerda
+    CHECA(!json_completo("+1"));
+    CHECA(!json_completo(".5"));
+    CHECA(!json_completo("1."));
+    CHECA(!json_completo("NaN"));
+    CHECA(!json_completo("tru"));
+    CHECA(!json_completo("{} {}"));    // lixo depois do valor
+    CHECA(!json_completo("\"a\\x\""));  // escape inválido
+    CHECA(!json_completo(std::string("\"a\x01\"")));  // controle cru na string
+
+    // Peças de token arbitrárias (corte no meio de palavra/número):
+    {
+        Grammar g = Grammar::json();
+        const char* pedacos[] = {"{\"no", "me\": \"a", "ção\", \"n\": [1,",
+                                 " 2.5e", "3, null]}"};
+        for (int i = 0; i < 5; ++i) {
+            CHECA(g.avancar(pedacos[i]));
+            if (i < 4) CHECA(!g.completo());
+        }
+        CHECA(g.completo());
+        CHECA(!g.pode_aceitar("x"));  // depois do fim, nada entra
+    }
+    // Escape partido entre tokens e UTF-8 partido dentro de string:
+    {
+        Grammar g = Grammar::json();
+        CHECA(g.avancar("\"a\\"));
+        CHECA(g.avancar("n\""));
+        CHECA(g.completo());
+        Grammar h = Grammar::json();
+        CHECA(h.avancar(std::string("\"a\xC3")));   // metade do ç
+        CHECA(h.avancar(std::string("\xA7\"")));    // outra metade
+        CHECA(h.completo());
+    }
+
+    // ---- GBNF do usuário ----
+    auto compila = [](const std::string& texto, Grammar& g) {
+        std::string erro;
+        return Grammar::compilar(texto, g, erro);
+    };
+    auto casa = [&](const std::string& texto, const std::string& entrada) {
+        Grammar g;
+        return compila(texto, g) && g.avancar(entrada) && g.completo();
+    };
+    CHECA(casa("root ::= \"sim\" | \"não\"\n", "sim"));
+    CHECA(casa("root ::= \"sim\" | \"não\"\n", "não"));
+    CHECA(!casa("root ::= \"sim\" | \"não\"\n", "talvez"));
+    // Literal acentuado exige o caractere inteiro num token:
+    {
+        Grammar g;
+        CHECA(compila("root ::= \"não\"\n", g));
+        CHECA(!g.pode_aceitar(std::string("n\xC3")));
+        CHECA(g.pode_aceitar("não"));
+    }
+    CHECA(casa("root ::= \"a\"{2,3} \"b\"?\n", "aa"));
+    CHECA(casa("root ::= \"a\"{2,3} \"b\"?\n", "aaab"));
+    CHECA(!casa("root ::= \"a\"{2,3} \"b\"?\n", "a"));
+    CHECA(!casa("root ::= \"a\"{2,3} \"b\"?\n", "aaaa"));
+    CHECA(casa("root ::= [a-z]+ (\"-\" [0-9]+)*\n", "abc-123-4"));
+    CHECA(!casa("root ::= [a-z]+ (\"-\" [0-9]+)*\n", "abc-"));
+    CHECA(casa("root ::= [^0-9]+\n", "abc"));
+    CHECA(!casa("root ::= [^0-9]+\n", "a1"));
+    CHECA(casa("root ::= .{3}\n", "a b"));
+    CHECA(!casa("root ::= .{3}\n", "abcd"));
+    // Comentário e alternativa na linha seguinte:
+    CHECA(casa("root ::= \"sim\" # comentario\n       | \"nao\"\n", "nao"));
+    // Regras referenciadas fora de ordem e recursão à direita:
+    CHECA(casa("root ::= item (\",\" item)*\nitem ::= [0-9]+\n", "1,22,333"));
+    CHECA(casa("root ::= \"(\" root \")\" | \"x\"\n", "((x))"));
+    // Alternativa vazia: já nasce completo.
+    {
+        Grammar g;
+        CHECA(compila("root ::= \"a\"?\n", g));
+        CHECA(g.completo());
+    }
+    // Erros claros, nunca silêncio:
+    {
+        Grammar g; std::string erro;
+        CHECA(!Grammar::compilar("valor ::= \"x\"\n", g, erro));  // sem root
+        CHECA(!Grammar::compilar("root ::= falta\n", g, erro));   // indefinida
+        CHECA(!Grammar::compilar("root ::= \"a\"\nroot ::= \"b\"\n", g, erro));
+        CHECA(!Grammar::compilar("root ::= \"a\n", g, erro));     // sem fechar
+        CHECA(!Grammar::compilar("root ::= [a-\n", g, erro));
+        CHECA(!Grammar::compilar("root ::= (\"a\"\n", g, erro));
+        CHECA(!Grammar::compilar("root ::= \"a\"{3,2}\n", g, erro));
+        CHECA(!Grammar::compilar("root ::= \\d+\n", g, erro));    // sem \d
+        CHECA(!erro.empty());
+    }
+    // Recursão à esquerda: não trava, marca o limite, outro ramo vive.
+    {
+        Grammar g;
+        CHECA(compila("root ::= root \"x\" | \"y\"\n", g));
+        CHECA(g.estourou_limite());
+        CHECA(g.pode_aceitar("y"));
+    }
+
+    // ---- máscara de logits + sampler guloso ----
+    {
+        // vocab: 0="{" 1="}" 2="\"a\"" 3="x" 4=<|im_end|> 5="" 6=" "
+        std::vector<std::string> pecas = {"{", "}", "\"a\"", "x",
+                                          "<|im_end|>", "", " "};
+        std::vector<char> especiais = {0, 0, 0, 0, 1, 0, 0};
+        Grammar g = Grammar::json();
+        std::vector<float> logits = {1.f, 9.f, 2.f, 10.f, 8.f, 7.f, 0.f};
+        int liberados = g.mascarar(logits, pecas, especiais, {4});
+        CHECA(liberados == 3);              // "{", "\"a\"", " "
+        CHECA(logits[3] == -INFINITY);      // "x" proibido no início
+        CHECA(logits[4] == -INFINITY);      // EOS antes de completar
+        CHECA(logits[5] == -INFINITY);      // peça vazia
+        SamplingParams p;
+        p.temperature = 0.f; p.repeat_penalty = 1.f;
+        Sampler s(p);
+        CHECA(s.sample(logits, 7, {}) == 2);  // guloso cai no liberado
+        // Depois de "{}" completo: só EOS (e espaço) liberam.
+        CHECA(g.avancar("{}"));
+        std::vector<float> lg2 = {9.f, 9.f, 9.f, 9.f, 1.f, 9.f, 0.f};
+        int lib2 = g.mascarar(lg2, pecas, especiais, {4});
+        CHECA(lib2 == 2);
+        CHECA(lg2[4] == 1.f);
+        CHECA(lg2[0] == -INFINITY);
+    }
+    // Máscara com índice == máscara sem índice:
+    {
+        std::vector<std::string> pecas = {"{", "}", "\"", "abc", "a\"b",
+                                          ":", ",", "123", " ", "\\n",
+                                          "ção", "<|im_end|>", ""};
+        std::vector<char> especiais(pecas.size(), 0);
+        especiais[11] = 1;
+        IndiceVocab idx = IndiceVocab::construir(pecas);
+        Grammar g = Grammar::json();
+        CHECA(g.avancar("{\"a\": \""));  // dentro de string
+        std::vector<float> a(pecas.size(), 1.f), b = a;
+        int la = g.mascarar(a, pecas, especiais, {11});
+        int lb = g.mascarar(b, pecas, especiais, {11}, &idx);
+        CHECA(la == lb);
+        CHECA(a == b);
+    }
+    // Custo da máscara num vocab do tamanho do Qwen (só imprime;
+    // o número honesto vai pro relatório, sem assert de tempo):
+    {
+        const int vocab = 151936;
+        std::vector<std::string> pecas;
+        pecas.reserve(vocab);
+        for (int i = 0; i < vocab; ++i) {
+            std::string p;
+            p += (char)('a' + (i % 26));
+            p += std::to_string(i);
+            pecas.push_back(p);
+        }
+        std::vector<char> especiais(vocab, 0);
+        IndiceVocab idx = IndiceVocab::construir(pecas);
+        Grammar g = Grammar::json();
+        CHECA(g.avancar("{\"a\": \""));  // pior caso: dentro de string
+        std::vector<float> logits(vocab);
+        auto t0 = std::chrono::steady_clock::now();
+        int liberados = 0;
+        for (int r = 0; r < 20; ++r) {
+            std::fill(logits.begin(), logits.end(), 0.f);
+            liberados = g.mascarar(logits, pecas, especiais, {}, &idx);
+        }
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count() / 20;
+        std::printf("[grammar] mascara vocab=%d dentro-de-string: "
+                    "%.2f ms/token, %d liberados, %zu configs\n",
+                    vocab, ms, liberados, g.num_configs());
+        CHECA(liberados > 100000);
     }
 }
 
@@ -287,7 +697,9 @@ static void teste_familias() {
     CHECA(arch_support("qwen") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("qwen1.5") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("qwen35") == ArchSupport::RecognizedNoBackend);
-    CHECA(arch_support("llama") == ArchSupport::RecognizedNoBackend);
+    CHECA(arch_support("llama") == ArchSupport::Supported);
+    CHECA(arch_support("llama3.2") == ArchSupport::Supported);
+    CHECA(arch_support("llama4") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("gemma3") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("modelo-inexistente") == ArchSupport::Unknown);
     CHECA(arch_support("") == ArchSupport::Unknown);
@@ -302,7 +714,9 @@ static void teste_familias() {
     CHECA(!is_arch_supported("qwen"));
     CHECA(!is_arch_supported("qwen1.5"));
     CHECA(!is_arch_supported("qwen35"));
-    CHECA(!is_arch_supported("llama"));
+    CHECA(is_arch_supported("llama"));
+    CHECA(is_arch_supported("llama3.2"));
+    CHECA(!is_arch_supported("llama4"));
     CHECA(!is_arch_supported("modelo-inexistente"));
     CHECA(create_backend("qwen2.5") != nullptr);
     CHECA(create_backend("lfm2.5") != nullptr);
@@ -310,6 +724,9 @@ static void teste_familias() {
     CHECA(create_backend("lfm1.2") == nullptr);
     CHECA(create_backend("qwen") == nullptr);
     CHECA(create_backend("qwen35") == nullptr);
+    CHECA(create_backend("llama") != nullptr);
+    CHECA(create_backend("llama3.2") != nullptr);
+    CHECA(create_backend("llama4") == nullptr);
 
     // Mensagem em pt-BR: vazia quando suporta, clara quando não suporta.
     CHECA(arch_support_message("qwen2.5").empty());
@@ -323,7 +740,7 @@ static void teste_familias() {
 
     // Listas para o comando `luna families`.
     auto sup = supported_family_names();
-    CHECA(sup.size() == 5);
+    CHECA(sup.size() == 6);
     auto rec = recognized_family_names();
     bool tem_lfm1 = false, tem_qwen = false;
     for (auto& f : rec) { if (f == "lfm1") tem_lfm1 = true; if (f == "qwen") tem_qwen = true; }
@@ -553,25 +970,290 @@ static void teste_quantizacoes() {
         CHECA(y[0] == -1.f && y[32] == 0.f && y[64] == 1.f && y[96] == 2.f);
     }
 
+    // ---- IQ2/IQ3 com grade: vetores calculados à mão ----
+    // Grade linha 0: IQ2 = (8,...,8), IQ3_XXS = (4,4,4,4), IQ3_S =
+    // (1,1,1,1); linha 1: IQ2 = (43,8,...), IQ3_XXS = (20,4,4,4),
+    // IQ3_S = (3,1,1,1). Com d=1 e escalas locais zeradas, a escala da
+    // lane é 0,125 (IQ2), 0,25 (IQ3_XXS) ou 1 (IQ3_S): bloco zerado
+    // dequantiza para 1,0 em tudo nos cinco tipos.
+    auto bloco_iq = [&](size_t bytes) {
+        std::vector<uint8_t> b(bytes, 0);
+        fp16_1(b, 0);
+        return b;
+    };
+    auto todos_um = [](const std::vector<float>& y) {
+        for (float v : y) if (v != 1.f) return false;
+        return true;
+    };
+    {   // IQ3_S (110 B): qs[0]=1 -> 3; sinal b[74]=1 inverte y[0];
+        // qh b[66]=1 -> índice 256 = (7,5,9,5); escala b[106]=1 ->
+        // grupo 0 com escala 3, grupo 1 continua 1.
+        auto b = bloco_iq(110);
+        std::vector<float> y(256, -9.f);
+        dequant_iq3_s(b.data(), y.data(), 256);
+        CHECA(todos_um(y));
+        b[2] = 1; b[74] = 0x01;
+        dequant_iq3_s(b.data(), y.data(), 256);
+        CHECA(y[0] == -3.f && y[1] == 1.f && y[4] == 1.f);
+        auto b2 = bloco_iq(110); b2[66] = 0x01;
+        dequant_iq3_s(b2.data(), y.data(), 256);
+        CHECA(y[0] == 7.f && y[1] == 5.f && y[2] == 9.f && y[3] == 5.f);
+        auto b3 = bloco_iq(110); b3[106] = 0x01;
+        dequant_iq3_s(b3.data(), y.data(), 256);
+        CHECA(y[0] == 3.f && y[31] == 3.f && y[32] == 1.f);
+        // cauda: n=10 não escreve além de 10
+        std::vector<float> y4(16, -123.f);
+        dequant_iq3_s(b3.data(), y4.data(), 10);
+        CHECA(y4[9] == 3.f && y4[10] == -123.f && y4[15] == -123.f);
+    }
+    {   // IQ2_XS (74 B): palavra 1 -> índice 1, y[0]=43*0,125=5,375;
+        // bit 9 da palavra = sinal 0 (+ paridade no sinal 7);
+        // b[66]=0x10 -> lanes 2,3 do grupo 0 com escala local 1.
+        auto b = bloco_iq(74);
+        std::vector<float> y(256, -9.f);
+        dequant_iq2_xs(b.data(), y.data(), 256);
+        CHECA(todos_um(y));
+        b[2] = 1;
+        dequant_iq2_xs(b.data(), y.data(), 256);
+        CHECA(y[0] == 5.375f && y[1] == 1.f);
+        b[3] = 0x02;  // palavra = 0x0201: sinal 0 ligado, paridade liga o 7
+        dequant_iq2_xs(b.data(), y.data(), 256);
+        CHECA(y[0] == -5.375f && y[1] == 1.f && y[7] == -1.f);
+        auto b2 = bloco_iq(74); b2[66] = 0x10;
+        dequant_iq2_xs(b2.data(), y.data(), 256);
+        CHECA(y[0] == 1.f && y[16] == 3.f);
+    }
+    {   // IQ2_XXS (66 B): b[2]=1 -> índice 1; aux em b[6..9]: bit 28 =
+        // escala do grupo (0,5+1)*0,25=0,375; bit 0 = sinal 0 (+paridade).
+        auto b = bloco_iq(66);
+        std::vector<float> y(256, -9.f);
+        dequant_iq2_xxs(b.data(), y.data(), 256);
+        CHECA(todos_um(y));
+        b[2] = 1;
+        dequant_iq2_xxs(b.data(), y.data(), 256);
+        CHECA(y[0] == 5.375f && y[8] == 1.f);
+        auto b2 = bloco_iq(66); b2[9] = 0x10;
+        dequant_iq2_xxs(b2.data(), y.data(), 256);
+        CHECA(y[0] == 3.f && y[31] == 3.f && y[32] == 1.f);
+        auto b3 = bloco_iq(66); b3[6] = 0x01;
+        dequant_iq2_xxs(b3.data(), y.data(), 256);
+        CHECA(y[0] == -1.f && y[1] == 1.f && y[7] == -1.f);
+    }
+    {   // IQ2_S (82 B): b[2]=1 -> índice 1; sinais explícitos em b[34];
+        // qh b[66]=1 -> índice 256 = (25,25,25,25,25,8,25,8);
+        // b[74]=1 -> lanes 0,1 com escala local 1 (0,375).
+        auto b = bloco_iq(82);
+        std::vector<float> y(256, -9.f);
+        dequant_iq2_s(b.data(), y.data(), 256);
+        CHECA(todos_um(y));
+        b[2] = 1; b[34] = 0x80;
+        dequant_iq2_s(b.data(), y.data(), 256);
+        CHECA(y[0] == 5.375f && y[7] == -1.f);
+        auto b2 = bloco_iq(82); b2[66] = 0x01;
+        dequant_iq2_s(b2.data(), y.data(), 256);
+        CHECA(y[0] == 3.125f && y[5] == 1.f);
+        auto b3 = bloco_iq(82); b3[74] = 0x01;
+        dequant_iq2_s(b3.data(), y.data(), 256);
+        CHECA(y[0] == 3.f && y[16] == 1.f);
+    }
+    {   // IQ3_XXS (98 B): b[2]=1 -> (20,4,4,4)*0,25; aux em b[66..69]:
+        // bit 28 = escala (0,5+1)*0,5=0,75; bit 0 = sinal 0 (+paridade).
+        auto b = bloco_iq(98);
+        std::vector<float> y(256, -9.f);
+        dequant_iq3_xxs(b.data(), y.data(), 256);
+        CHECA(todos_um(y));
+        b[2] = 1;
+        dequant_iq3_xxs(b.data(), y.data(), 256);
+        CHECA(y[0] == 5.f && y[1] == 1.f && y[4] == 1.f);
+        auto b2 = bloco_iq(98); b2[69] = 0x10;
+        dequant_iq3_xxs(b2.data(), y.data(), 256);
+        CHECA(y[0] == 3.f && y[32] == 1.f);
+        auto b3 = bloco_iq(98); b3[66] = 0x01;
+        dequant_iq3_xxs(b3.data(), y.data(), 256);
+        CHECA(y[0] == -1.f && y[1] == 1.f && y[7] == -1.f);
+    }
+    // ---- IQ1_S/IQ1_M: grade ternária + delta ±0,125, escala ímpar ----
+    // Linha 0 = (-1,...,-1), linha 1 = (1,-1,...,-1), linha 256 =
+    // (-1,0,1,0,1,-1,0,-1). Com d=1, t=0 e delta +0,125, bloco zerado
+    // dequantiza para -0,875 em tudo nos dois tipos.
+    auto todos_menos_0875 = [](const std::vector<float>& y) {
+        for (float v : y) if (v != -0.875f) return false;
+        return true;
+    };
+    {   // IQ1_S (50 B): b[2]=1 -> linha 1; qh do grupo 0 em b[34..35]:
+        // bit 15 = delta negativo do grupo, bits 12..14 = t (escala
+        // 2t+1), bits 3l..3l+2 = bits altos do índice da lane l.
+        auto b = bloco_iq(50);
+        std::vector<float> y(256, -9.f);
+        dequant_iq1_s(b.data(), y.data(), 256);
+        CHECA(todos_menos_0875(y));
+        b[2] = 1;
+        dequant_iq1_s(b.data(), y.data(), 256);
+        CHECA(y[0] == 1.125f && y[1] == -0.875f && y[8] == -0.875f);
+        auto b2 = bloco_iq(50); b2[35] = 0x80;  // delta -0,125 no grupo 0
+        dequant_iq1_s(b2.data(), y.data(), 256);
+        CHECA(y[0] == -1.125f && y[31] == -1.125f && y[32] == -0.875f);
+        auto b3 = bloco_iq(50); b3[35] = 0x10;  // t=1 -> escala 3
+        dequant_iq1_s(b3.data(), y.data(), 256);
+        CHECA(y[0] == -2.625f && y[31] == -2.625f && y[32] == -0.875f);
+        auto b4 = bloco_iq(50); b4[34] = 0x01;  // lane 0: índice 256
+        dequant_iq1_s(b4.data(), y.data(), 256);
+        CHECA(y[0] == -0.875f && y[1] == 0.125f && y[2] == 1.125f &&
+              y[3] == 0.125f && y[4] == 1.125f && y[5] == -0.875f &&
+              y[6] == 0.125f && y[7] == -0.875f && y[8] == -0.875f);
+        auto b5 = bloco_iq(50); b5[35] = 0x02;  // lane 3: índice 256
+        dequant_iq1_s(b5.data(), y.data(), 256);
+        CHECA(y[24] == -0.875f && y[25] == 0.125f && y[0] == -0.875f);
+        // cauda: n=10 não escreve além de 10
+        std::vector<float> y4(16, -123.f);
+        dequant_iq1_s(b4.data(), y4.data(), 10);
+        CHECA(y4[9] == -0.875f && y4[10] == -123.f && y4[15] == -123.f);
+    }
+    {   // IQ1_M (56 B): sem campo d próprio — os nibbles altos das
+        // palavras de escala b[48..55] remontam o fp16 do bloco
+        // (d=1 -> 0x3C00 -> b[53]=0xC0, b[55]=0x30); nibble de lane em
+        // b[32..47] (3 bits altos do índice + bit do delta, por lane);
+        // t de 3 bits por par de lanes nos 12 bits baixos das palavras.
+        auto bloco_iq1m = [&]() {
+            std::vector<uint8_t> b(56, 0);
+            b[53] = 0xC0; b[55] = 0x30;  // d = 1
+            return b;
+        };
+        auto b = bloco_iq1m();
+        std::vector<float> y(256, -9.f);
+        dequant_iq1_m(b.data(), y.data(), 256);
+        CHECA(todos_menos_0875(y));
+        b[0] = 1;  // lane 0: linha 1
+        dequant_iq1_m(b.data(), y.data(), 256);
+        CHECA(y[0] == 1.125f && y[1] == -0.875f && y[8] == -0.875f);
+        auto b2 = bloco_iq1m(); b2[32] = 0x08;  // delta -0,125 só na lane 0
+        dequant_iq1_m(b2.data(), y.data(), 256);
+        CHECA(y[0] == -1.125f && y[7] == -1.125f && y[8] == -0.875f);
+        auto b3 = bloco_iq1m(); b3[32] = 0x01;  // lane 0: índice 256
+        dequant_iq1_m(b3.data(), y.data(), 256);
+        CHECA(y[0] == -0.875f && y[1] == 0.125f && y[2] == 1.125f &&
+              y[8] == -0.875f);
+        auto b4 = bloco_iq1m(); b4[32] = 0x10;  // lane 1: índice 256
+        dequant_iq1_m(b4.data(), y.data(), 256);
+        CHECA(y[8] == -0.875f && y[9] == 0.125f && y[0] == -0.875f);
+        auto b5 = bloco_iq1m(); b5[48] = 0x01;  // t=1 nas lanes 0,1
+        dequant_iq1_m(b5.data(), y.data(), 256);
+        CHECA(y[0] == -2.625f && y[15] == -2.625f && y[16] == -0.875f);
+        auto b6 = bloco_iq1m(); b6[48] = 0x08;  // t=1 nas lanes 2,3
+        dequant_iq1_m(b6.data(), y.data(), 256);
+        CHECA(y[0] == -0.875f && y[16] == -2.625f && y[31] == -2.625f &&
+              y[32] == -0.875f);
+        auto b7 = bloco_iq1m(); b7[48] = 0x40;  // t=1 no grupo 1, lanes 0,1
+        dequant_iq1_m(b7.data(), y.data(), 256);
+        CHECA(y[0] == -0.875f && y[32] == -2.625f && y[47] == -2.625f &&
+              y[48] == -0.875f);
+        auto b8 = bloco_iq1m(); b8[50] = 0x01;  // t=1 no grupo 2, lanes 0,1
+        dequant_iq1_m(b8.data(), y.data(), 256);
+        CHECA(y[64] == -2.625f && y[79] == -2.625f && y[80] == -0.875f);
+        // d espalhado: 0x4000 = 2,0 -> escala dobra, resto igual
+        auto b9 = bloco_iq1m(); b9[53] = 0x00; b9[55] = 0x40;
+        dequant_iq1_m(b9.data(), y.data(), 256);
+        CHECA(y[0] == -1.75f && y[255] == -1.75f);
+        // cauda: n=10 não escreve além de 10
+        std::vector<float> y4(16, -123.f);
+        dequant_iq1_m(b3.data(), y4.data(), 10);
+        CHECA(y4[9] == -0.875f && y4[10] == -123.f && y4[15] == -123.f);
+    }
+    {   // Blocos pseudoaleatórios determinísticos: tudo finito e
+        // dentro do teto teórico de cada tipo com d=1.
+        auto enche = [&](std::vector<uint8_t>& b) {
+            uint32_t x = 0x12345678u;
+            for (size_t i = 2; i < b.size(); ++i) {
+                x = x * 1664525u + 1013904223u;
+                b[i] = (uint8_t)(x >> 24);
+            }
+        };
+        struct Caso { size_t bytes; DequantFn fn; float teto; };
+        const Caso casos[] = {
+            {66, dequant_iq2_xxs, 43.f * 15.5f * 0.25f},
+            {74, dequant_iq2_xs,  43.f * 15.5f * 0.25f},
+            {82, dequant_iq2_s,   43.f * 15.5f * 0.25f},
+            {98, dequant_iq3_xxs, 62.f * 15.5f * 0.5f},
+            {110, dequant_iq3_s,  15.f * 31.f},
+            {50, dequant_iq1_s,   15.f * 1.125f},
+        };
+        bool ok = true;
+        for (const auto& c : casos) {
+            auto b = bloco_iq(c.bytes);
+            enche(b);
+            std::vector<float> y(256, -9.f);
+            c.fn(b.data(), y.data(), 256);
+            for (float v : y)
+                if (!std::isfinite(v) || std::fabs(v) > c.teto) ok = false;
+        }
+        CHECA(ok);
+        // IQ1_M à parte: o enche aleatorizaria os nibbles altos das
+        // palavras de escala, que são o d do bloco; fixa d=1 neles e
+        // mantém os t aleatórios nos 12 bits baixos de cada palavra.
+        auto b = bloco_iq(56);
+        enche(b);
+        const uint8_t nibble_d[4] = {0x00, 0x00, 0xC0, 0x30};
+        for (int k = 0; k < 4; ++k)
+            b[49 + 2 * k] = (uint8_t)((b[49 + 2 * k] & 0x0F) | nibble_d[k]);
+        std::vector<float> y(256, -9.f);
+        dequant_iq1_m(b.data(), y.data(), 256);
+        bool ok_m = true;
+        for (float v : y)
+            if (!std::isfinite(v) || std::fabs(v) > 15.f * 1.125f) ok_m = false;
+        CHECA(ok_m);
+    }
+    {   // Invariantes das grades transcritas: linhas todas distintas e
+        // estritamente ordenadas pela tupla invertida (propriedade das
+        // grades do ggml). Um dígito hexadecimal trocado na transcrição
+        // quase certamente quebra uma das duas.
+        auto confere = [](auto& grade, int bits, const int8_t* valores,
+                          int linhas, int largura) {
+            std::set<std::vector<int>> vistas;
+            std::vector<int> anterior;
+            for (int r = 0; r < linhas; ++r) {
+                std::vector<int> linha;
+                for (int j = largura - 1; j >= 0; --j)
+                    linha.push_back(iqcb::grid_value(grade, bits, valores, r, largura, j));
+                if (!vistas.insert(linha).second) return false;
+                if (r > 0 && !(anterior < linha)) return false;
+                anterior = linha;
+            }
+            return true;
+        };
+        CHECA(confere(iqcb::kIq2Xxs, 2, iqcb::kValoresIq2, 256, 8));
+        CHECA(confere(iqcb::kIq2Xs, 2, iqcb::kValoresIq2, 512, 8));
+        CHECA(confere(iqcb::kIq2S, 2, iqcb::kValoresIq2, 1024, 8));
+        CHECA(confere(iqcb::kIq3Xxs, 4, iqcb::kValoresIq3Xxs, 256, 4));
+        CHECA(confere(iqcb::kIq3S, 4, iqcb::kValoresIq3S, 512, 4));
+        // IQ1: antes do confere (que indexa kValoresIq1), nenhum dos
+        // 16384 campos de 2 bits pode valer 3 — a lista só tem 3 valores.
+        bool campos_ok = true;
+        for (uint8_t byte : iqcb::kIq1S.bytes)
+            for (int s = 0; s < 8; s += 2)
+                if (((byte >> s) & 3) == 3) campos_ok = false;
+        CHECA(campos_ok);
+        CHECA(confere(iqcb::kIq1S, 2, iqcb::kValoresIq1, 2048, 8));
+        // Âncoras da iq1s_grid conferidas à mão na fonte.
+        auto v1 = [](int linha, int j) {
+            return iqcb::grid_value(iqcb::kIq1S, 2, iqcb::kValoresIq1,
+                                    linha, 8, j);
+        };
+        CHECA(v1(0, 0) == -1 && v1(0, 7) == -1 && v1(1, 0) == 1 &&
+              v1(1, 1) == -1 && v1(256, 0) == -1 && v1(256, 1) == 0 &&
+              v1(256, 2) == 1 && v1(1024, 0) == 0 && v1(1024, 1) == 1 &&
+              v1(1024, 2) == -1 && v1(2047, 0) == 1 && v1(2047, 7) == 1);
+    }
+
     // ---- reconhecidos, mas SEM suporte: tamanho certo, sem dequant ----
-    CHECA(get_dequant(GgmlType::IQ2_XXS) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ2_XS) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ2_S) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ3_XXS) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ3_S) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ1_S) == nullptr);
-    CHECA(get_dequant(GgmlType::IQ1_M) == nullptr);
     CHECA(get_dequant(GgmlType::Q4_0_4_4) == nullptr);
     CHECA(get_dequant(GgmlType::Q4_0_4_8) == nullptr);
     CHECA(get_dequant(GgmlType::Q4_0_8_8) == nullptr);
     CHECA(get_dequant(GgmlType::Q4_2) == nullptr);
     CHECA(get_dequant(GgmlType::Q4_3) == nullptr);
-    CHECA(ggml_type_unsupported_reason(GgmlType::IQ2_XXS) != nullptr);
-    CHECA(ggml_type_unsupported_reason(GgmlType::IQ1_M) != nullptr);
     CHECA(ggml_type_unsupported_reason(GgmlType::Q4_0_4_4) != nullptr);
     CHECA(ggml_type_unsupported_reason(GgmlType::Q4_2) != nullptr);
-    std::string motivo = ggml_type_unsupported_reason(GgmlType::IQ2_XXS);
-    CHECA(motivo.find("grade") != std::string::npos);
+    std::string motivo = ggml_type_unsupported_reason(GgmlType::Q4_0_4_4);
+    CHECA(motivo.find("GPU") != std::string::npos);
     // Suportados não têm motivo; desconhecido também não.
     CHECA(ggml_type_unsupported_reason(GgmlType::Q4_K) == nullptr);
     CHECA(ggml_type_unsupported_reason(GgmlType::Q8_K) == nullptr);
@@ -586,6 +1268,17 @@ static void teste_quantizacoes() {
     CHECA(get_dequant(GgmlType::BF16) != nullptr);
     CHECA(get_dequant(GgmlType::Q1_0) != nullptr);
     CHECA(get_dequant(GgmlType::Q2_0) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ2_XXS) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ2_XS) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ2_S) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ3_XXS) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ3_S) != nullptr);
+    CHECA(ggml_type_unsupported_reason(GgmlType::IQ3_S) == nullptr);
+    CHECA(ggml_type_unsupported_reason(GgmlType::IQ2_XS) == nullptr);
+    CHECA(get_dequant(GgmlType::IQ1_S) != nullptr);
+    CHECA(get_dequant(GgmlType::IQ1_M) != nullptr);
+    CHECA(ggml_type_unsupported_reason(GgmlType::IQ1_S) == nullptr);
+    CHECA(ggml_type_unsupported_reason(GgmlType::IQ1_M) == nullptr);
     CHECA(get_dequant(GgmlType::IQ4_NL) != nullptr);
     CHECA(get_dequant(GgmlType::IQ4_XS) != nullptr);
     CHECA(get_dequant(GgmlType::TQ1_0) != nullptr);
@@ -746,6 +1439,35 @@ static void teste_scan_selecao() {
     CHECA(select_model_by_input(vl, ".gguf", caminho, cands));
     CHECA(caminho == vl[0].path);
     CHECA(cands.size() == 1);
+
+    // ---- áudio: GGUF de transcrição (whisper) nunca é modelo de linguagem ----
+    // Mesmo tratamento do mmproj: scan lista marcado, run/chat não escolhem,
+    // e o `transcrever -m <nome-parcial>` resolve só o STT (ResolveKind::Stt).
+    fs::create_directories(base + "/stt");
+    escreve_gguf_minimo(base + "/stt/ggml-whisper-base-q5_1.gguf", "whisper");
+    escreve_gguf_minimo(base + "/stt/qwen2.5-0.5b.gguf", "qwen2");
+    auto stt_scan = scan_models({base + "/stt"}, 3);
+    CHECA(stt_scan.size() == 2);
+    const ModelEntry* whisper_e = nullptr;
+    const ModelEntry* llm_e = nullptr;
+    for (auto& e : stt_scan) {
+        if (e.arch == "whisper") whisper_e = &e;
+        if (e.arch == "qwen2") llm_e = &e;
+    }
+    CHECA(whisper_e && is_stt_model(*whisper_e) && !is_runnable_model(*whisper_e));
+    CHECA(llm_e && !is_stt_model(*llm_e) && is_runnable_model(*llm_e));
+    // Nome parcial do whisper não resolve como LLM...
+    CHECA(!resolve_model_path("whisper-base", {base + "/stt"}, resolvido, cands));
+    CHECA(cands.empty());
+    // ...resolve como STT, e o LLM não resolve como STT.
+    CHECA(resolve_model_path("whisper-base", {base + "/stt"}, resolvido, cands,
+                             ResolveKind::Stt));
+    CHECA(whisper_e && resolvido == whisper_e->path);
+    CHECA(!resolve_model_path("qwen2.5", {base + "/stt"}, resolvido, cands,
+                              ResolveKind::Stt));
+    // Mmproj continua só clip (STT não vaza pra resolução de projetor).
+    CHECA(!resolve_model_path("whisper-base", {base + "/stt"}, resolvido, cands,
+                              ResolveKind::Mmproj));
 
     // Mesmo arquivo por dois caminhos (symlink, como
     // ~/storage/shared/Modelos -> /storage/emulated/0/Modelos no
@@ -2057,9 +2779,11 @@ static void teste_embed() {
 // o prefill rodar token a token, ele não come o roteiro).
 class BackendRoteiro : public IArchBackend {
 public:
-    BackendRoteiro(Tokenizer tok, std::vector<int32_t> roteiro, int max_seq = 512)
+    BackendRoteiro(Tokenizer tok, std::vector<int32_t> roteiro, int max_seq = 512,
+                   std::string tmpl = "")
         : tok_(std::move(tok)), roteiro_(std::move(roteiro)),
-          max_seq_(max_seq), logits_((size_t)tok_.vocab_size(), 0.f) {}
+          max_seq_(max_seq), tmpl_(std::move(tmpl)),
+          logits_((size_t)tok_.vocab_size(), 0.f) {}
     bool load(GgufFile&) override { return true; }
     void forward(int32_t, int) override {
         if (pronto_ && idx_ < roteiro_.size()) ++idx_;
@@ -2076,7 +2800,7 @@ public:
     int vocab_size() const override { return tok_.vocab_size(); }
     int max_seq_len() const override { return max_seq_; }
     const Tokenizer& tokenizer() const override { return tok_; }
-    std::string chat_template() const override { return ""; }
+    std::string chat_template() const override { return tmpl_; }
     std::string model_name() const override { return "roteiro-qwen3"; }
     bool supports_thinking() const override { return true; }
     int32_t think_open_id() const override { return tok_.id_of("<think>"); }
@@ -2085,6 +2809,7 @@ private:
     Tokenizer tok_;
     std::vector<int32_t> roteiro_;
     int max_seq_;
+    std::string tmpl_;
     size_t idx_ = 0;
     mutable bool pronto_ = false;
     mutable std::vector<float> logits_;
@@ -2164,6 +2889,76 @@ static void teste_think_im_end() {
         ChatState S = estado(std::move(roteiro), true, 5);
         CHECA(chat_reply(S, "oi", false, false).empty());
     }
+}
+
+
+// ---- Template [INST] + SentencePiece no engine ---------------------
+// Llama 2-Chat/Mistral-Instruct: sistema dentro da primeira instrucao,
+// turnos seguintes abrem <s>[INST] depois do </s>, e a janela
+// recomposta (rebuild) tem de montar a mesma sequencia de marcadores.
+static void teste_inst_spm_engine() {
+    std::vector<std::string> tokens;
+    std::vector<float> scores;
+    std::vector<int32_t> tipos;
+    auto add = [&](const std::string& t, int32_t tipo, float score) {
+        tokens.push_back(t); tipos.push_back(tipo); scores.push_back(score);
+    };
+    add("<unk>", 2, 0.f);
+    add("<s>", 3, 0.f);
+    add("</s>", 3, 0.f);
+    add("[INST]", 4, 0.f);
+    add("[/INST]", 4, 0.f);
+    add("▁", 1, -10.f);
+    for (int c = 33; c <= 126; ++c)
+        add(std::string(1, (char)c), 1, -10.f);
+    for (const char* c : {"á","à","â","ã","é","ê","í","ó","ô","õ","ú","ç",
+                          "Á","É","Í","Ó","Ú","Ç","\n"})
+        add(c, 1, -10.f);
+    add("▁resposta", 1, -1.f);
+    Tokenizer tok;
+    CHECA(tok.load_spm(tokens, scores, tipos, 1, 2, 0));
+    const int32_t inst = tok.id_of("[INST]");
+    const int32_t fim_inst = tok.id_of("[/INST]");
+    const int32_t resp = tok.id_of("▁resposta");
+
+    ChatState S;
+    S.backend = std::make_unique<BackendRoteiro>(
+        tok, std::vector<int32_t>({resp, 2, resp, 2}), 512, "inst");
+    S.identity = ModelIdentity{"mistral-teste", "mistral.gguf", "llama",
+                               "Q4_K_M", "7B", 0, 0, 512, 0};
+    S.max_tokens = 10;
+    S.sampling.temperature = 0.f;
+    unsetenv("LUNA_SYS_PROMPT");
+    // Sistema dentro do primeiro [INST], aberto para o usuario.
+    std::string sys = system_prompt_text(S);
+    CHECA(sys.rfind("<s>[INST] ", 0) == 0);
+    CHECA(sys.size() >= 2 && sys.compare(sys.size() - 2, 2, "\n\n") == 0);
+    CHECA(sys.find("[/INST]") == std::string::npos);
+
+    auto conta = [&](int32_t id) {
+        int n = 0;
+        for (int32_t t : S.tokens_seen) if (t == id) ++n;
+        return n;
+    };
+    std::string r1 = chat_reply(S, "oi", false, false);
+    CHECA(r1 == " resposta");  // peca ▁resposta com o espaco
+    CHECA(S.history.size() == 1);
+    CHECA(!S.tokens_seen.empty() && S.tokens_seen[0] == 1);  // <s>
+    CHECA(conta(inst) == 1 && conta(fim_inst) == 1);
+
+    std::string r2 = chat_reply(S, "de novo", false, false);
+    CHECA(r2 == " resposta");
+    CHECA(S.history.size() == 2);
+    // Segundo turno abriu <s>[INST] novo depois do </s> anterior.
+    CHECA(conta(1) == 2 && conta(inst) == 2 && conta(fim_inst) == 2);
+
+    // Janela recomposta do historico: mesmos marcadores, na ordem.
+    S.initialized = false;
+    S.tokens_seen.clear();
+    S.cached_pos = 0;
+    chat_init(S, false);
+    CHECA(conta(1) == 2 && conta(inst) == 2 && conta(fim_inst) == 2);
+    CHECA(conta(2) == 2);  // </s> fechando cada turno guardado
 }
 
 // -----------------------------------------------------------------------------
@@ -2589,6 +3384,57 @@ static void teste_agente() {
     { std::ifstream in("/tmp/luna-agente-fora.txt"); std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       CHECA(s.find("fato invasor")==std::string::npos); }
     fs::remove_all(base, ec); fs::remove("/tmp/luna-agente-fora.txt", ec);
+
+    // ---- endurecimento (auditoria 2026-12-22): limites e sensiveis ----
+    const std::string base2 = "/tmp/luna-agente-duro";
+    fs::remove_all(base2, ec); fs::create_directories(base2 + "/.ssh", ec);
+    { std::ofstream o(base2 + "/.env"); o << "TOKEN=segredo\n"; }
+    { std::ofstream o(base2 + "/.ssh/id_ed25519"); o << "chave\n"; }
+    { std::ofstream o(base2 + "/visivel.txt"); o << "oi\n"; }
+    // Oculto/sensivel: nao lista, nao le, nao busca (mesmo com base ampla).
+    CHECA(executar_ferramenta(base2,"listar","").find(".env")==std::string::npos);
+    CHECA(executar_ferramenta(base2,"listar","").find("visivel.txt")!=std::string::npos);
+    CHECA(executar_ferramenta(base2,"ler",".env").find("erro")==0);
+    CHECA(executar_ferramenta(base2,"ler",".ssh/id_ed25519").find("erro")==0);
+    CHECA(executar_ferramenta(base2,"buscar","segredo").find(".env")==std::string::npos);
+    // ler pasta = erro claro; base inexistente/raiz = erro (nao mascara).
+    CHECA(executar_ferramenta(base2,"ler",".").find("erro")==0);
+    CHECA(executar_ferramenta("/tmp/luna-nao-existe-xyz","buscar","x").find("erro")==0);
+    CHECA(executar_ferramenta("/","listar","").find("erro")==0);
+    // Arquivo gigante: le so o comeco, cortado, sem carregar tudo.
+    { std::ofstream o(base2 + "/grande.txt", std::ios::binary);
+      o << "comeco\n"; o.seekp(50*1024*1024); o << "fim\n"; }
+    std::string grande = executar_ferramenta(base2,"ler","grande.txt");
+    CHECA(grande.find("comeco")==0 && grande.size() < 4000);
+    // FIFO: recusado de imediato, sem travar.
+    CHECA(std::system(("mkfifo " + base2 + "/cano 2>/dev/null").c_str())==0);
+    CHECA(executar_ferramenta(base2,"ler","cano").find("erro")==0);
+    // Proposta do esquecer mostra quantas/quais notas casam.
+    executar_ferramenta_aprovada(base2,"lembrar","o gato Breg dorme",true);
+    executar_ferramenta_aprovada(base2,"lembrar","a gata Rafaely dorme",true);
+    std::string prop2 = descrever_proposta(base2,"esquecer","dorme");
+    CHECA(prop2.find("2 nota")!=std::string::npos);
+    CHECA(prop2.find("Breg")!=std::string::npos && prop2.find("Rafaely")!=std::string::npos);
+    CHECA(descrever_proposta(base2,"esquecer","nada-aqui").find("nenhuma nota casa")!=std::string::npos);
+    // Temporario preexistente do usuario nao e destruido pelo esquecer.
+    { std::ofstream o(base2 + "/.luna-notas.tmp"); o << "conteudo do usuario\n"; }
+    CHECA(executar_ferramenta_aprovada(base2,"esquecer","Breg",true).find("apaguei 1")!=std::string::npos);
+    { std::ifstream in(base2 + "/.luna-notas.tmp"); std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      CHECA(s.find("conteudo do usuario")!=std::string::npos); }
+    // Notas como hardlink pra fora: escrita recusada, fora intacto.
+    { std::ofstream o("/tmp/luna-agente-fora2.txt"); o << "fora\n"; }
+    fs::remove(base2 + "/luna-notas.txt", ec);
+    fs::create_hard_link("/tmp/luna-agente-fora2.txt", base2 + "/luna-notas.txt", ec);
+    if(!ec){
+        CHECA(executar_ferramenta_aprovada(base2,"lembrar","fato invasor",true).find("erro")==0);
+        std::ifstream in("/tmp/luna-agente-fora2.txt"); std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECA(s.find("fato invasor")==std::string::npos);
+    }
+    // hora em 12h com periodo.
+    std::string h = executar_ferramenta(base2,"hora","");
+    CHECA(h.find("da manha")!=std::string::npos || h.find("da tarde")!=std::string::npos ||
+          h.find("da noite")!=std::string::npos || h.find("da madrugada")!=std::string::npos);
+    fs::remove_all(base2, ec); fs::remove("/tmp/luna-agente-fora2.txt", ec);
 }
 // row_dot_q8 (Q4_K/Q5_0/Q6_K/Q8_0) contra a referência exata:
 // dequant da linha · ativação já quantizada (qx*d_act). A única
@@ -2644,18 +3490,1018 @@ static void teste_fastmm_q8() {
                     max_err, max_rel, has_dotprod() ? "SIM" : "NAO");
     }
 }
+// row_dot_q8_batch (GEMM prefill, unpack único) contra o loop antigo de
+// row_dot_q8: tem que ser BIT A BIT igual (mesma ordem de soma), pra
+// qualquer B (inclusive >32, que fatia) e com out_stride != 1. No ARM
+// com dotprod exercita o batch NEON; no x86, o portátil.
+static void teste_fastmm_batch() {
+    struct Caso { GgmlType ty; int n; size_t blk; size_t d_off; };
+    const Caso casos[] = {
+        { GgmlType::Q5_0, 896,  22,  0   },  // forma real do gate/up Qwen2.5-0.5B
+        { GgmlType::Q8_0, 896,  34,  0   },  // token_embd/LM head idem
+        { GgmlType::Q4_K, 1024, 144, 0   },
+        { GgmlType::Q6_K, 1024, 210, 208 },
+    };
+    const int Bs[] = {1, 2, 3, 7, 8, 14, 32, 40};
+    for (const auto& c : casos) {
+        uint32_t s = 999 + (uint32_t)c.ty * 131;
+        auto rndb = [&]() { s = s * 1664525u + 1013904223u; return (uint8_t)(s >> 24); };
+        auto rndf = [&]() { s = s * 1664525u + 1013904223u;
+                            return (float)((s >> 8) & 0xFFFF) / 32767.5f - 1.0f; };
+        const size_t nblk = (size_t)(c.n / (c.ty == GgmlType::Q5_0 || c.ty == GgmlType::Q8_0 ? 32 : 256));
+        for (int B : Bs) {
+            std::vector<int8_t> qx((size_t)B * c.n);
+            std::vector<float> d_act((size_t)B * (c.n / 32));
+            std::vector<int> sum_qx((size_t)B * (c.n / 32));
+            for (int b = 0; b < B; ++b) {
+                std::vector<float> x(c.n);
+                for (auto& v : x) v = rndf() * (1 + b % 5);
+                quantize_q8(x.data(), qx.data() + (size_t)b * c.n,
+                            d_act.data() + (size_t)b * (c.n / 32),
+                            sum_qx.data() + (size_t)b * (c.n / 32), c.n);
+            }
+            for (int row = 0; row < 4; ++row) {
+                std::vector<uint8_t> w(nblk * c.blk);
+                for (auto& v : w) v = rndb();
+                for (size_t off = 0; off < w.size(); off += c.blk) {
+                    uint16_t d = 0x3400;  // 0.25
+                    std::memcpy(w.data() + off + c.d_off, &d, 2);
+                    if (c.ty == GgmlType::Q4_K) { uint16_t dm = 0x3000; std::memcpy(w.data() + off + 2, &dm, 2); }
+                }
+                const int stride = 7;
+                std::vector<float> out((size_t)B * stride, -12345.f);
+                row_dot_q8_batch(c.ty, w.data(), qx.data(), d_act.data(),
+                                 sum_qx.data(), c.n, B, out.data(), stride);
+                bool igual = true, sem_vazamento = true;
+                for (int b = 0; b < B; ++b) {
+                    float ref = row_dot_q8(c.ty, w.data(),
+                                           qx.data() + (size_t)b * c.n,
+                                           d_act.data() + (size_t)b * (c.n / 32),
+                                           sum_qx.data() + (size_t)b * (c.n / 32), c.n);
+                    if (out[(size_t)b * stride] != ref) igual = false;  // exato, sem tolerância
+                    for (int k = 1; k < stride; ++k)
+                        if (out[(size_t)b * stride + k] != -12345.f) sem_vazamento = false;
+                }
+                CHECA(igual);
+                CHECA(sem_vazamento);
+            }
+        }
+    }
+    std::printf("fastmm batch: bit a bit igual ao loop antigo (B=1..40, sdot=%s)\n",
+                has_dotprod() ? "SIM" : "NAO");
+}
+
+// Fusão de decode (matvec_fused_q8): Q/K/V e gate/up num dispatch só,
+// quantizando a ativação 1x. Tem que ser BIT A BIT igual ao caminho
+// separado (mesma quantização, mesmo row_dot_q8 por linha), inclusive
+// com tipos mistos (Q5_0+Q8_0, como o attn_v de metade das camadas do
+// Qwen2.5-0.5B) e formas reais (H=896, Q=896, KV=128). Item sem kernel
+// rápido => false SEM escrever nas saídas (quem chama refaz separado).
+static void teste_matvec_fusao() {
+    const int H = 896;
+    struct Forma { GgmlType ty; int n_out; };
+    const Forma formas[3] = {{GgmlType::Q5_0, 896}, {GgmlType::Q5_0, 128},
+                             {GgmlType::Q8_0, 128}};
+    uint32_t s = 424242;
+    auto rndb = [&]() { s = s * 1664525u + 1013904223u; return (uint8_t)(s >> 24); };
+    auto rndf = [&]() { s = s * 1664525u + 1013904223u;
+                        return (float)((s >> 8) & 0xFFFF) / 32767.5f - 1.0f; };
+    std::vector<float> x(H);
+    for (auto& v : x) v = rndf();
+    // referência: quantiza 1x + row_dot_q8 linha a linha
+    std::vector<int8_t> qx(H); std::vector<float> d_act(H / 32);
+    std::vector<int> sum_qx(H / 32);
+    quantize_q8(x.data(), qx.data(), d_act.data(), sum_qx.data(), H);
+    TensorInfo tens[3]; std::vector<uint8_t> pesos[3];
+    std::vector<float> ref[3], got[3];
+    MatvecItem itens[3];
+    for (int i = 0; i < 3; ++i) {
+        const size_t bpr = ggml_row_bytes(formas[i].ty, H);
+        pesos[i].assign(bpr * formas[i].n_out, 0);
+        for (auto& v : pesos[i]) v = rndb();
+        // escala d sã por bloco (senão NaN/inf de bits aleatórios)
+        const size_t blk = formas[i].ty == GgmlType::Q8_0 ? 34 : 22;
+        for (size_t off = 0; off < pesos[i].size(); off += blk) {
+            uint16_t d = 0x3400; std::memcpy(pesos[i].data() + off, &d, 2);
+        }
+        tens[i].type = formas[i].ty; tens[i].data = pesos[i].data();
+        ref[i].assign(formas[i].n_out, 0.f);
+        got[i].assign(formas[i].n_out, -777.f);
+        for (int r = 0; r < formas[i].n_out; ++r)
+            ref[i][r] = row_dot_q8(formas[i].ty, pesos[i].data() + (size_t)r * bpr,
+                                   qx.data(), d_act.data(), sum_qx.data(), H);
+        itens[i] = {got[i].data(), &tens[i], formas[i].n_out};
+    }
+    CHECA(matvec_fused_q8(itens, 3, x.data(), H));
+    bool igual = true;
+    for (int i = 0; i < 3; ++i)
+        for (int r = 0; r < formas[i].n_out; ++r)
+            if (got[i][r] != ref[i][r]) igual = false;  // exato, sem tolerância
+    CHECA(igual);
+    // gate/up (2 itens grandes) também
+    MatvecItem gu[2] = {itens[0], itens[0]};
+    std::vector<float> g2(896, -777.f); gu[1].o = g2.data();
+    CHECA(matvec_fused_q8(gu, 2, x.data(), H));
+    CHECA(g2 == ref[0]);
+    // recusas: 1 item só; item F32 (sem kernel) não escreve nada
+    CHECA(!matvec_fused_q8(itens, 1, x.data(), H));
+    TensorInfo tf; tf.type = GgmlType::F32; tf.data = x.data();
+    std::vector<float> sent(128, -555.f);
+    MatvecItem mau[2] = {{sent.data(), &tf, 128}, itens[1]};
+    std::vector<float> antes = got[1];
+    CHECA(!matvec_fused_q8(mau, 2, x.data(), H));
+    CHECA(sent == std::vector<float>(128, -555.f));
+    CHECA(got[1] == antes);
+    std::printf("matvec fusao: bit a bit igual ao separado (QKV misto + gate/up)\n");
+}
+
+// ---- Backend llama: GGUF sintetico + referencia independente ----
+// Escreve um GGUF arch "llama" minimo (F32, pesos deterministicos) e
+// confere os logits contra um forward de referencia em double escrito
+// aqui no teste — com RoPE INTERCALADO (NORM), GQA e SwiGLU. Se alguem
+// trocar o RoPE do llama pelo split-half do qwen2 (o provavel bug de
+// degradacao antigo), a referencia split-half abaixo mostra que o
+// resultado muda bem acima da tolerancia: o teste pega.
+struct LlamaSintetico {
+    static constexpr int H = 32, HEADS = 4, KVH = 2, HD = 8;
+    static constexpr int Q = HEADS * HD, KV = KVH * HD;
+    static constexpr int FF = 64, LAYERS = 2, CTX = 64;
+    std::vector<std::string> tokens = {
+        "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
+        "<|eot_id|>", "<|end_of_text|>", "a", "b", "c",
+        "\xC4\xA0", "\xC4\xA0" "a"};  // Ġ, Ġa (byte-level do espaco)
+    int vocab() const { return (int)tokens.size(); }
+    // pesos por nome, linha de saida majoritaria: w[saida * entrada + i]
+    std::vector<std::pair<std::string, std::vector<float>>> pesos;
+    std::vector<std::pair<std::string, std::pair<int,int>>> dims;  // [in,out]
+    bool rope_freqs = false, output_separado = false;
+    // Vocab SentencePiece sintetico (Llama 2/Mistral em miniatura):
+    // <unk>0 <s>1 </s>2 [INST]3 [/INST]4 <0x41>5 ▁6 a7 b8 c9 ▁a10 ab11
+    static std::vector<std::string> tokens_spm() {
+        return {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "<0x41>",
+                "▁", "a", "b", "c", "▁a", "ab", "\n"};
+    }
+
+    const std::vector<float>& w(const std::string& nome) const {
+        for (auto& p : pesos) if (p.first == nome) return p.second;
+        static const std::vector<float> vazio;
+        return vazio;
+    }
+    void gerar_pesos() {
+        uint32_t estado = 12345;
+        auto rnd = [&]() {  // LCG deterministico em [-0.1, 0.1]
+            estado = estado * 1664525u + 1013904223u;
+            return ((estado >> 8) / 16777216.0f - 0.5f) * 0.2f;
+        };
+        auto add = [&](const std::string& nome, int in, int out, bool norm) {
+            std::vector<float> v((size_t)in * (out > 0 ? out : 1));
+            for (auto& x : v) x = norm ? 1.0f + rnd() * 0.1f : rnd();
+            pesos.push_back({nome, v});
+            dims.push_back({nome, {in, out}});
+        };
+        add("token_embd.weight", H, vocab(), false);
+        for (int l = 0; l < LAYERS; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add(p + "attn_norm.weight", H, -1, true);
+            add(p + "attn_q.weight", H, Q, false);
+            add(p + "attn_k.weight", H, KV, false);
+            add(p + "attn_v.weight", H, KV, false);
+            add(p + "attn_output.weight", Q, H, false);
+            add(p + "ffn_norm.weight", H, -1, true);
+            add(p + "ffn_gate.weight", H, FF, false);
+            add(p + "ffn_up.weight", H, FF, false);
+            add(p + "ffn_down.weight", FF, H, false);
+        }
+        add("output_norm.weight", H, -1, true);
+        if (output_separado) add("output.weight", H, vocab(), false);
+        if (rope_freqs) {
+            pesos.push_back({"rope_freqs.weight", {1.0f, 1.0f, 2.0f, 8.0f}});
+            dims.push_back({"rope_freqs.weight", {HD / 2, -1}});
+        }
+    }
+    // variante: "" ok (BPE); "spm" ok (SentencePiece);
+    // "spm-sem-scores"|"moe"|"yarn"|"sem-down" tem de ser recusada
+    void escrever(const std::string& caminho, const std::string& variante) const {
+        std::ofstream f(caminho, std::ios::binary);
+        auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+        auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
+        auto str = [&](const std::string& s) {
+            u64(s.size()); f.write(s.data(), (std::streamsize)s.size());
+        };
+        // metadados montados num buffer (precisa contar antes)
+        std::string meta;
+        int n_meta = 0;
+        auto m_str = [&](const std::string& k, const std::string& v) {
+            std::ofstream dummy; (void)dummy;
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 8; put(&t, 4);
+            uint64_t lv = v.size(); put(&lv, 8); meta += v;
+            ++n_meta;
+        };
+        auto m_u32 = [&](const std::string& k, uint32_t v) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 4; put(&t, 4); put(&v, 4);
+            ++n_meta;
+        };
+        auto m_f32 = [&](const std::string& k, float v) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 6; put(&t, 4); put(&v, 4);
+            ++n_meta;
+        };
+        auto m_arr = [&](const std::string& k, const std::vector<std::string>& vs) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 9, et = 8; put(&t, 4); put(&et, 4);
+            uint64_t n = vs.size(); put(&n, 8);
+            for (auto& v : vs) { uint64_t lv = v.size(); put(&lv, 8); meta += v; }
+            ++n_meta;
+        };
+        auto m_arr_f32 = [&](const std::string& k, const std::vector<float>& vs) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 9, et = 6; put(&t, 4); put(&et, 4);
+            uint64_t n = vs.size(); put(&n, 8);
+            for (float v : vs) put(&v, 4);
+            ++n_meta;
+        };
+        auto m_arr_i32 = [&](const std::string& k, const std::vector<int32_t>& vs) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 9, et = 5; put(&t, 4); put(&et, 4);
+            uint64_t n = vs.size(); put(&n, 8);
+            for (int32_t v : vs) put(&v, 4);
+            ++n_meta;
+        };
+        auto m_bool = [&](const std::string& k, bool v) {
+            auto put = [&](const void* p, size_t n) { meta.append((const char*)p, n); };
+            uint64_t lk = k.size(); put(&lk, 8); meta += k;
+            uint32_t t = 7; put(&t, 4);
+            uint8_t b = v ? 1 : 0; put(&b, 1);
+            ++n_meta;
+        };
+        m_str("general.architecture", "llama");
+        m_str("general.name", "llama-sintetico-teste");
+        m_u32("llama.block_count", LAYERS);
+        m_u32("llama.context_length", CTX);
+        m_u32("llama.embedding_length", H);
+        m_u32("llama.feed_forward_length", FF);
+        m_u32("llama.attention.head_count", HEADS);
+        m_u32("llama.attention.head_count_kv", KVH);
+        m_u32("llama.attention.key_length", HD);
+        m_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        m_f32("llama.rope.freq_base", 500000.0f);
+        if (variante == "moe") m_u32("llama.expert_count", 8);
+        if (variante == "yarn") {
+            m_str("llama.rope.scaling.type", "yarn");
+            m_f32("llama.rope.scaling.factor", 4.0f);
+        }
+        const bool eh_spm = variante == "spm" ||
+                            variante == "spm-sem-scores";
+        m_str("tokenizer.ggml.model", eh_spm ? "llama" : "gpt2");
+        m_arr("tokenizer.ggml.tokens", tokens);
+        if (eh_spm) {
+            if (variante != "spm-sem-scores")
+                m_arr_f32("tokenizer.ggml.scores",
+                          {0.f, 0.f, 0.f, 0.f, 0.f, -1000.f, -10.f,
+                           -10.f, -10.f, -10.f, -2.f, -1.f, -10.f});
+            m_arr_i32("tokenizer.ggml.token_type",
+                      {2, 3, 3, 4, 4, 6, 1, 1, 1, 1, 1, 1, 1});
+            m_u32("tokenizer.ggml.bos_token_id", 1);       // <s>
+            m_u32("tokenizer.ggml.eos_token_id", 2);       // </s>
+            m_u32("tokenizer.ggml.unknown_token_id", 0);   // <unk>
+            m_bool("tokenizer.ggml.add_bos_token", true);
+            m_bool("tokenizer.ggml.add_eos_token", false);
+        } else {
+            m_arr("tokenizer.ggml.merges",
+                  std::vector<std::string>{"\xC4\xA0 \xC4\xA0"});
+            m_u32("tokenizer.ggml.bos_token_id", 0);
+            m_u32("tokenizer.ggml.eos_token_id", 3);
+        }
+
+        // tensores (sem-down omite blk.0.ffn_down.weight)
+        std::vector<size_t> idx;
+        for (size_t i = 0; i < pesos.size(); ++i) {
+            if (variante == "sem-down" && pesos[i].first == "blk.0.ffn_down.weight")
+                continue;
+            idx.push_back(i);
+        }
+        f.write("GGUF", 4); u32(3); u64(idx.size()); u64(n_meta);
+        f.write(meta.data(), (std::streamsize)meta.size());
+        // infos + offsets alinhados em 32
+        std::string infos;
+        std::vector<uint64_t> offsets;
+        uint64_t off = 0;
+        for (size_t i : idx) {
+            if (off % 32) off += 32 - (off % 32);
+            offsets.push_back(off);
+            off += pesos[i].second.size() * 4;
+            auto put = [&](const void* p, size_t n) { infos.append((const char*)p, n); };
+            uint64_t ln = pesos[i].first.size(); put(&ln, 8); infos += pesos[i].first;
+            const int in = dims[i].second.first, out = dims[i].second.second;
+            uint32_t nd = out > 0 ? 2 : 1; put(&nd, 4);
+            uint64_t d0 = (uint64_t)in; put(&d0, 8);
+            if (out > 0) { uint64_t d1 = (uint64_t)out; put(&d1, 8); }
+            uint32_t ty = 0; put(&ty, 4);  // F32
+            put(&offsets.back(), 8);
+        }
+        f.write(infos.data(), (std::streamsize)infos.size());
+        // secao de dados alinhada em 32 a partir do inicio do arquivo
+        uint64_t pos = 24 + meta.size() + infos.size();
+        if (pos % 32) {
+            const std::string pad(32 - (pos % 32), '\0');
+            f.write(pad.data(), (std::streamsize)pad.size());
+            pos += pad.size();
+        }
+        for (size_t j = 0; j < idx.size(); ++j) {
+            const uint64_t alvo = pos + offsets[j];
+            const uint64_t atual = (uint64_t)f.tellp();
+            if (atual < alvo) {
+                const std::string pad(alvo - atual, '\0');
+                f.write(pad.data(), (std::streamsize)pad.size());
+            }
+            const auto& v = pesos[idx[j]].second;
+            f.write((const char*)v.data(), (std::streamsize)(v.size() * 4));
+        }
+    }
+    // Forward de referencia em double. intercalado=false calcula o
+    // RoPE split-half (errado p/ llama) so para provar que difere.
+    std::vector<double> referencia(const std::vector<int32_t>& seq,
+                                   bool intercalado) const {
+        auto matvec = [](const std::vector<float>& W, const std::vector<double>& x,
+                         int in, int out) {
+            std::vector<double> y(out, 0.0);
+            for (int o = 0; o < out; ++o)
+                for (int i = 0; i < in; ++i) y[o] += (double)W[(size_t)o * in + i] * x[i];
+            return y;
+        };
+        auto rms = [](const std::vector<double>& x, const std::vector<float>& w) {
+            double ss = 0;
+            for (double v : x) ss += v * v;
+            const double inv = 1.0 / std::sqrt(ss / (double)x.size() + 1e-5);
+            std::vector<double> y(x.size());
+            for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * inv * w[i];
+            return y;
+        };
+        // KV por camada/posicao
+        std::vector<std::vector<std::vector<double>>> kc(LAYERS), vc(LAYERS);
+        std::vector<double> x(H), logits;
+        for (size_t pos = 0; pos < seq.size(); ++pos) {
+            const auto& emb = w("token_embd.weight");
+            for (int i = 0; i < H; ++i) x[i] = emb[(size_t)seq[pos] * H + i];
+            for (int l = 0; l < LAYERS; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                auto xb = rms(x, w(p + "attn_norm.weight"));
+                auto q = matvec(w(p + "attn_q.weight"), xb, H, Q);
+                auto k = matvec(w(p + "attn_k.weight"), xb, H, KV);
+                auto v = matvec(w(p + "attn_v.weight"), xb, H, KV);
+                auto rope = [&](std::vector<double>& vec, int n_heads) {
+                    for (int h = 0; h < n_heads; ++h)
+                        for (int i = 0; i < HD / 2; ++i) {
+                            double freq = 1.0 / std::pow(500000.0, (2.0 * i) / HD);
+                            if (rope_freqs) freq /= w("rope_freqs.weight")[i];
+                            const double a = (double)pos * freq;
+                            const double c = std::cos(a), s = std::sin(a);
+                            double* vh = &vec[h * HD];
+                            if (intercalado) {
+                                const double v0 = vh[2*i], v1 = vh[2*i+1];
+                                vh[2*i] = v0 * c - v1 * s;
+                                vh[2*i+1] = v0 * s + v1 * c;
+                            } else {
+                                const double v0 = vh[i], v1 = vh[i + HD/2];
+                                vh[i] = v0 * c - v1 * s;
+                                vh[i + HD/2] = v0 * s + v1 * c;
+                            }
+                        }
+                };
+                rope(q, HEADS); rope(k, KVH);
+                kc[l].push_back(k); vc[l].push_back(v);
+                std::vector<double> attn(Q, 0.0);
+                for (int h = 0; h < HEADS; ++h) {
+                    const int kh = h / (HEADS / KVH);
+                    std::vector<double> sc(pos + 1);
+                    double mx = -1e30;
+                    for (size_t t = 0; t <= pos; ++t) {
+                        double acc = 0;
+                        for (int i = 0; i < HD; ++i)
+                            acc += q[h * HD + i] * kc[l][t][kh * HD + i];
+                        sc[t] = acc / std::sqrt((double)HD);
+                        mx = std::max(mx, sc[t]);
+                    }
+                    double soma = 0;
+                    for (auto& s : sc) { s = std::exp(s - mx); soma += s; }
+                    for (size_t t = 0; t <= pos; ++t)
+                        for (int i = 0; i < HD; ++i)
+                            attn[h * HD + i] += (sc[t] / soma) * vc[l][t][kh * HD + i];
+                }
+                auto proj = matvec(w(p + "attn_output.weight"), attn, Q, H);
+                for (int i = 0; i < H; ++i) x[i] += proj[i];
+                xb = rms(x, w(p + "ffn_norm.weight"));
+                auto gate = matvec(w(p + "ffn_gate.weight"), xb, H, FF);
+                auto up = matvec(w(p + "ffn_up.weight"), xb, H, FF);
+                std::vector<double> ff(FF);
+                for (int i = 0; i < FF; ++i)
+                    ff[i] = (gate[i] / (1.0 + std::exp(-gate[i]))) * up[i];
+                auto down = matvec(w(p + "ffn_down.weight"), ff, FF, H);
+                for (int i = 0; i < H; ++i) x[i] += down[i];
+            }
+            auto xf = rms(x, w("output_norm.weight"));
+            const auto& lmh = output_separado ? w("output.weight")
+                                              : w("token_embd.weight");
+            logits = matvec(lmh, xf, H, vocab());
+        }
+        return logits;
+    }
+};
+
+static void teste_llama_backend() {
+    force_link_backends();
+    const std::string base = "/tmp/luna_testes_llama";
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    const std::vector<int32_t> seq_bpe = {0, 5, 6, 7, 5, 9};
+    // <s>[INST]▁a▁[/INST] no vocab SPM sintetico
+    const std::vector<int32_t> seq_spm = {1, 3, 10, 6, 4};
+
+    for (int variante_ok = 0; variante_ok < 4; ++variante_ok) {
+        LlamaSintetico sint;
+        sint.rope_freqs = variante_ok == 1;       // Llama 3.1+
+        sint.output_separado = variante_ok == 1;  // LM head nao empatada
+        if (variante_ok == 2) {  // derivada ChatML (ex. SmolLM2)
+            sint.tokens[1] = "<|im_start|>";
+            sint.tokens[2] = "<|im_end|>";
+        }
+        if (variante_ok == 3)  // SentencePiece (Llama 2/Mistral)
+            sint.tokens = LlamaSintetico::tokens_spm();
+        sint.gerar_pesos();
+        const std::string caminho = base + "/ok" + std::to_string(variante_ok) + ".gguf";
+        sint.escrever(caminho, variante_ok == 3 ? "spm" : "");
+        const std::vector<int32_t>& seq =
+            variante_ok == 3 ? seq_spm : seq_bpe;
+
+        GgufFile g;
+        CHECA(g.load(caminho));
+        auto backend = create_backend(g.arch());
+        CHECA(backend != nullptr);
+        if (!backend) continue;
+        CHECA(backend->load(g));
+        CHECA(backend->vocab_size() == sint.vocab());
+        CHECA(backend->max_seq_len() == LlamaSintetico::CTX);
+        CHECA(backend->chat_template() ==
+              (variante_ok == 2 ? "chatml" :
+               variante_ok == 3 ? "inst" : "llama3"));
+        if (variante_ok == 3) {
+            const auto& tok = backend->tokenizer();
+            CHECA(tok.spm_mode());
+            CHECA(tok.bos_id() == 1 && tok.eos_id() == 2 &&
+                  tok.unk_id() == 0);
+            // Prompt [INST] codifica exato, especial como token unico
+            CHECA(tok.encode("<s>[INST] a [/INST]") == seq_spm);
+            CHECA(tok.decode(seq_spm, false) == "<s>[INST] a [/INST]");
+            CHECA(tok.decode(seq_spm, true) == " a ");
+            // Desconhecido sem byte fallback completo vira <unk>
+            CHECA(tok.encode("☃").back() == 0);
+        } else {
+            // BOS/header codificam como tokens unicos (template do engine)
+            auto ids = backend->tokenizer().encode(
+                "<|begin_of_text|><|start_header_id|>user<|end_header_id|>");
+            if (variante_ok != 2)
+                CHECA(ids.size() >= 3 && ids[0] == 0 && ids[1] == 1);
+        }
+
+        // sequencial x referencia intercalada (e split-half difere)
+        for (size_t i = 0; i < seq.size(); ++i)
+            backend->forward(seq[i], (int)i);
+        auto ref = sint.referencia(seq, true);
+        auto ref_errada = sint.referencia(seq, false);
+        double max_d = 0, max_d_errada = 0;
+        for (int i = 0; i < sint.vocab(); ++i) {
+            max_d = std::max(max_d, std::fabs(backend->logits()[i] - ref[i]));
+            max_d_errada = std::max(max_d_errada,
+                                    std::fabs(backend->logits()[i] - ref_errada[i]));
+        }
+        std::printf("  llama variante %d: max|dlogit| ref=%.2e split-half=%.2e\n",
+                    variante_ok, max_d, max_d_errada);
+        CHECA(max_d < 2e-4);
+        CHECA(max_d_errada > 1e-3);  // o teste distingue o RoPE certo
+        std::vector<float> logits_seq(backend->logits(),
+                                      backend->logits() + sint.vocab());
+
+        // lote (prefill) == sequencial; reset + repetir == igual
+        backend->reset();
+        backend->forward_batch(seq.data(), (int)seq.size(), 0, true);
+        double max_lote = 0;
+        for (int i = 0; i < sint.vocab(); ++i)
+            max_lote = std::max(max_lote,
+                (double)std::fabs(backend->logits()[i] - logits_seq[i]));
+        CHECA(max_lote < 1e-6);
+    }
+
+    // Recusas corretas: carrega o GGUF, o backend recusa com motivo.
+    for (const char* variante :
+         {"spm-sem-scores", "moe", "yarn", "sem-down"}) {
+        LlamaSintetico sint;
+        if (std::string(variante) == "spm-sem-scores")
+            sint.tokens = LlamaSintetico::tokens_spm();
+        sint.gerar_pesos();
+        const std::string caminho = base + "/" + variante + ".gguf";
+        sint.escrever(caminho, variante);
+        GgufFile g;
+        CHECA(g.load(caminho));
+        auto backend = create_backend(g.arch());
+        CHECA(backend != nullptr);
+        if (backend) CHECA(!backend->load(g));
+    }
+}
+
+// ---- KvCache (frente KV: f16/persistência/rollback) ----
+static void teste_kv_cache() {
+    // Parse explícito: só "0" desliga ("abc" desligava no atoi antigo).
+    CHECA(KvCache::f16_from_env(nullptr));
+    CHECA(KvCache::f16_from_env("1"));
+    CHECA(KvCache::f16_from_env("abc"));
+    CHECA(!KvCache::f16_from_env("0"));
+
+    // Init recusa dims inválidas, estouro e teto — sem alocar nada.
+    KvCache ruim;
+    CHECA(!ruim.init(0, 128, 2048, true));
+    CHECA(!ruim.init(28, 0, 2048, true));
+    CHECA(!ruim.init(28, 128, 0, true));
+    CHECA(!ruim.init(100000, 100000, 100000, false));
+    CHECA(!ruim.init(28, 1024, 2048, true, 1024));  // teto minúsculo
+    CHECA(!ruim.initialized() && ruim.bytes_allocated() == 0);
+
+    // f32: roundtrip exato, fronteira de bloco 127/128/129, isolamento
+    // camada/K×V/cabeça, sob demanda (cap em blocos de 128).
+    KvCache c32;
+    CHECA(c32.init(2, 8, 300, false));
+    CHECA(c32.cap() == 0 && c32.bytes_allocated() == 0);
+    auto linha = [](int l, int pos, int w) {
+        std::vector<float> v(8);
+        for (int i = 0; i < 8; ++i) v[i] = l * 10000.f + pos * 10.f + w + i * 0.25f;
+        return v;
+    };
+    bool ok = true;
+    for (int pos : {0, 1, 127, 128, 129, 299})
+        for (int l = 0; l < 2; ++l)
+            for (int w = 0; w < 2; ++w) {
+                auto v = linha(l, pos, w);
+                ok &= c32.store(l, pos, w, v.data());
+            }
+    CHECA(ok);
+    CHECA(c32.cap() == 384);                    // 3 blocos p/ pos 299
+    CHECA(c32.valid_len() == 300);
+    CHECA(c32.bytes_allocated() == (size_t)2 * 2 * 384 * 8 * 4);
+    ok = true;
+    for (int pos : {0, 1, 127, 128, 129, 299})
+        for (int l = 0; l < 2; ++l)
+            for (int w = 0; w < 2; ++w) {
+                float out[8] = {};
+                ok &= c32.load_head(l, pos, w, 0, out, 8);
+                auto v = linha(l, pos, w);
+                for (int i = 0; i < 8; ++i) ok &= (out[i] == v[i]);
+            }
+    CHECA(ok);
+    {   // leitura de uma cabeça (off/len) e fora do alocado -> zeros
+        float out[4] = {-1, -1, -1, -1};
+        CHECA(c32.load_head(1, 128, 1, 4, out, 4));
+        CHECA(out[0] == linha(1, 128, 1)[4]);
+        KvCache vazio; CHECA(vazio.init(1, 8, 64, true));
+        float z[8]; for (auto& x : z) x = 9.f;
+        CHECA(!vazio.load_head(0, 0, 0, 0, z, 8));
+        CHECA(z[0] == 0.f && z[7] == 0.f);
+        CHECA(!c32.store(0, 300, 0, linha(0, 0, 0).data()));  // fora ctx
+        CHECA(!c32.store(2, 0, 0, linha(0, 0, 0).data()));    // camada
+        CHECA(!c32.store(0, 0, 2, linha(0, 0, 0).data()));    // which
+    }
+
+    // f16: metade dos bytes, erro pequeno e limitado, subnormal sobrevive.
+    KvCache c16;
+    CHECA(c16.init(2, 8, 300, true));
+    ok = true;
+    for (int pos : {0, 127, 128, 299})
+        for (int l = 0; l < 2; ++l)
+            for (int w = 0; w < 2; ++w) {
+                auto v = linha(l, pos, w);
+                for (auto& x : v) x *= 0.001f;   // faixa típica de K/V
+                ok &= c16.store(l, pos, w, v.data());
+            }
+    CHECA(ok && c16.bytes_allocated() * 2 ==
+          (size_t)2 * 2 * 384 * 8 * 4);
+    double erro_max = 0;
+    for (int pos : {0, 127, 128, 299}) {
+        float out[8] = {};
+        CHECA(c16.load_head(1, pos, 1, 0, out, 8));
+        auto v = linha(1, pos, 1);
+        for (int i = 0; i < 8; ++i)
+            erro_max = std::max(erro_max,
+                (double)std::fabs(out[i] - v[i] * 0.001f));
+    }
+    std::printf("kv f16 erro_max=%.6f (valores ate ~13)\n", erro_max);
+    CHECA(erro_max < 0.005);   // espaçamento f16 em ~13 é 0,0078
+    {
+        float tiny[8] = {1e-7f, -1e-7f, 6e-5f, 0.f, 1.f, -2.5f, 100.f, 0.1f};
+        float out[8] = {};
+        CHECA(c16.store(0, 5, 0, tiny) && c16.load_head(0, 5, 0, 0, out, 8));
+        CHECA(out[0] > 0.f && out[0] < 1e-6f);        // subnormal != 0
+        CHECA(std::fabs(out[5] + 2.5f) < 0.01f);
+        CHECA(std::fabs(out[6] - 100.f) < 0.1f);
+    }
+
+    // Rollback: marca volta, prefixo intacto, sufixo sobrescreve,
+    // persistência só grava o válido; rollback inválido é recusado.
+    KvCache rb; CHECA(rb.init(1, 4, 64, false));
+    for (int pos = 0; pos < 10; ++pos) {
+        float v[4] = {(float)pos, (float)pos, (float)pos, (float)pos};
+        CHECA(rb.store(0, pos, 0, v) && rb.store(0, pos, 1, v));
+    }
+    CHECA(rb.valid_len() == 10 && rb.bytes_valid() == (size_t)1 * 2 * 10 * 4 * 4);
+    CHECA(!rb.rollback_to(11) && !rb.rollback_to(-1));
+    CHECA(rb.rollback_to(4) && rb.valid_len() == 4);
+    CHECA(rb.bytes_valid() == (size_t)1 * 2 * 4 * 4 * 4);
+    CHECA(rb.cap() == 128);   // bloco mantido pra reuso
+    float out4[4] = {};
+    CHECA(rb.load_head(0, 3, 0, 0, out4, 4) && out4[0] == 3.f);  // prefixo
+    { float v[4] = {99, 99, 99, 99}; CHECA(rb.store(0, 4, 0, v)); }
+    CHECA(rb.load_head(0, 4, 0, 0, out4, 4) && out4[0] == 99.f); // novo sufixo
+    CHECA(rb.valid_len() == 5);
+
+    // Snapshot/restore: volta mesmo depois de sobrescrever.
+    auto snap = rb.snapshot("modelo-x");
+    CHECA(!snap.empty() && snap.n_pos == 5);
+    { float v[4] = {-7, -7, -7, -7};
+      CHECA(rb.store(0, 4, 0, v) && rb.rollback_to(0)); }
+    CHECA(rb.restore(snap, "modelo-x") && rb.valid_len() == 5);
+    CHECA(rb.load_head(0, 4, 0, 0, out4, 4) && out4[0] == 99.f);
+    CHECA(!rb.restore(snap, "outro-modelo"));        // fingerprint
+    CHECA(rb.valid_len() == 5);                      // intacto na recusa
+
+    // Persistência: roundtrip em outra instância (f16), recusas deixam
+    // o destino intacto (CRC, truncado, dims, modo, fingerprint).
+    KvCache origem; CHECA(origem.init(3, 16, 256, true));
+    ok = true;
+    for (int pos = 0; pos < 200; ++pos)
+        for (int l = 0; l < 3; ++l)
+            for (int w = 0; w < 2; ++w) {
+                std::vector<float> v(16);
+                for (int i = 0; i < 16; ++i)
+                    v[i] = (l * 100 + pos + w) * 0.01f + i * 0.001f;
+                ok &= origem.store(l, pos, w, v.data());
+            }
+    CHECA(ok);
+    const auto bytes = origem.serialize("qwen3-teste|Q4_K");
+    CHECA(bytes.size() == 36 + std::string("qwen3-teste|Q4_K").size() +
+          origem.bytes_valid() + 4);
+    KvCache destino; CHECA(destino.init(3, 16, 256, true));
+    CHECA(destino.deserialize(bytes, "qwen3-teste|Q4_K"));
+    CHECA(destino.valid_len() == 200);
+    ok = true;
+    for (int pos : {0, 127, 128, 199})
+        for (int l = 0; l < 3; ++l) {
+            float a[16] = {}, b[16] = {};
+            ok &= origem.load_head(l, pos, 1, 0, a, 16);
+            ok &= destino.load_head(l, pos, 1, 0, b, 16);
+            ok &= std::memcmp(a, b, sizeof(a)) == 0;   // bit a bit
+        }
+    CHECA(ok);
+    auto corrompido = bytes; corrompido[corrompido.size() / 2] ^= 0xFF;
+    CHECA(!destino.deserialize(corrompido, "qwen3-teste|Q4_K"));
+    CHECA(destino.valid_len() == 200);
+    auto truncado = bytes; truncado.resize(bytes.size() - 10);
+    CHECA(!destino.deserialize(truncado, "qwen3-teste|Q4_K"));
+    CHECA(!destino.deserialize(bytes, "modelo-errado"));
+    KvCache dims_erradas; CHECA(dims_erradas.init(3, 32, 256, true));
+    CHECA(!dims_erradas.deserialize(bytes, "qwen3-teste|Q4_K"));
+    KvCache modo_errado; CHECA(modo_errado.init(3, 16, 256, false));
+    CHECA(!modo_errado.deserialize(bytes, "qwen3-teste|Q4_K"));
+    CHECA(destino.valid_len() == 200);   // nenhuma recusa mexeu nele
+
+    // Arquivo: save/load com rename, arquivo corrompido recusado.
+    const std::string caminho = "/tmp/luna_kv_teste.lkv";
+    CHECA(origem.save_file(caminho, "qwen3-teste|Q4_K"));
+    KvCache do_arquivo; CHECA(do_arquivo.init(3, 16, 256, true));
+    CHECA(do_arquivo.load_file(caminho, "qwen3-teste|Q4_K"));
+    CHECA(do_arquivo.valid_len() == 200);
+    CHECA(!do_arquivo.load_file(caminho, "outro"));
+    CHECA(!do_arquivo.load_file("/tmp/luna_kv_inexistente.lkv"));
+    { std::FILE* f = std::fopen(caminho.c_str(), "r+b");
+      CHECA(f != nullptr);
+      if (f) { std::fseek(f, 100, SEEK_SET); std::fputc(0xAB, f); std::fclose(f); } }
+    CHECA(!do_arquivo.load_file(caminho, "qwen3-teste|Q4_K"));
+    CHECA(do_arquivo.valid_len() == 200);
+    std::remove(caminho.c_str());
+
+    // release(): libera blocos, cache reutilizável depois.
+    destino.release();
+    CHECA(destino.cap() == 0 && destino.valid_len() == 0 &&
+          destino.bytes_allocated() == 0);
+    float v16[16] = {1.f};
+    CHECA(destino.store(0, 0, 0, v16) && destino.valid_len() == 1);
+}
+
+// ---- fatia serve: API estilo OpenAI + agente so leitura ----
+static void teste_api_openai_e_serve() {
+    using namespace openai;
+    ChatRequest req;
+    // Pedido valido com tools do cliente.
+    std::string corpo = R"JSON({"model":"mini.gguf","messages":[
+        {"role":"system","content":"seja curto"},
+        {"role":"user","content":"leia a nota"}],
+        "tools":[{"type":"function","function":{"name":"ler_arquivo",
+          "description":"le um arquivo",
+          "parameters":{"type":"object","additionalProperties":false,
+            "properties":{"caminho":{"type":"string"},
+                          "modo":{"type":"string","enum":["curto","longo"]}},
+            "required":["caminho"]}}}],
+        "temperature":0,"max_tokens":64})JSON";
+    CHECA(parse_chat_request(corpo, req).ok());
+    CHECA(req.messages.size()==2 && req.tools.size()==1);
+    CHECA(req.tools[0].required.size()==1 && req.tools[0].additional_properties_false);
+    CHECA(!req.parallel_tool_calls);  // padrao false (modelo pequeno)
+    CHECA(catalogo_tools(req).find("ler_arquivo")!=std::string::npos);
+    CHECA(catalogo_tools(req).find("caminho(string, obrigatorio)")!=std::string::npos);
+
+    // Chamada valida vira tool_calls com arguments STRING JSON.
+    auto ex = extrair_tool_calls(
+        "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":\"nota.txt\"}}</tool_call>",
+        req, "call_teste");
+    CHECA(ex.erro.ok() && ex.calls.size()==1);
+    CHECA(ex.calls[0].name=="ler_arquivo" && ex.calls[0].arguments=="{\"caminho\":\"nota.txt\"}");
+    std::string resp = resposta_json("chatcmpl-1", 1, "mini.gguf", ex.content, ex.calls,
+                                     "tool_calls", 10, 5);
+    CHECA(resp.find("\"finish_reason\":\"tool_calls\"")!=std::string::npos);
+    CHECA(resp.find("\"content\":null")!=std::string::npos);
+    CHECA(resp.find("\"arguments\":\"{\\\"caminho\\\":\\\"nota.txt\\\"}\"")!=std::string::npos);
+    CHECA(resp.find("\"prompt_tokens\":10")!=std::string::npos);
+    std::string sse = sse_chunks("chatcmpl-1", 1, "mini.gguf", "", ex.calls, "tool_calls", 10, 5, true);
+    CHECA(sse.find("chat.completion.chunk")!=std::string::npos);
+    CHECA(sse.find("data: [DONE]")!=std::string::npos);
+    CHECA(sse.find("\"usage\"")!=std::string::npos);
+
+    // Chamada invalida nunca sai como tool_calls: falta obrigatorio,
+    // tipo errado, enum fora, argumento extra, tool nao declarada, cortada.
+    for (const char* txt : {
+            "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{}}</tool_call>",
+            "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":3}}</tool_call>",
+            "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":\"a\",\"modo\":\"x\"}}</tool_call>",
+            "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":\"a\",\"extra\":1}}</tool_call>",
+            "<tool_call>{\"name\":\"apagar_tudo\",\"arguments\":{}}</tool_call>",
+            "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":\"a\"}"}) {
+        auto ruim = extrair_tool_calls(txt, req, "call_x");
+        CHECA(!ruim.erro.ok() && ruim.calls.empty());
+        CHECA(ruim.content.find("<tool_call>")==std::string::npos);
+    }
+    // Texto normal sem chamada passa como content.
+    auto texto = extrair_tool_calls("o gato dorme", req, "call_x");
+    CHECA(texto.erro.ok() && texto.calls.empty() && texto.content=="o gato dorme");
+    // tool_choice=none: catalogo some e chamada e barrada.
+    ChatRequest req_none = req; req_none.tool_choice = "none";
+    CHECA(catalogo_tools(req_none).empty());
+    CHECA(!extrair_tool_calls(
+        "<tool_call>{\"name\":\"ler_arquivo\",\"arguments\":{\"caminho\":\"a\"}}</tool_call>",
+        req_none, "call_x").erro.ok());
+
+    // Validacao de entrada: recusas nomeando o campo, antes de gerar.
+    ChatRequest r2;
+    CHECA(!parse_chat_request("{\"messages\":[]}", r2).ok());
+    CHECA(!parse_chat_request("nao-json", r2).ok());
+    CHECA(parse_chat_request(
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}",
+        r2).param=="messages[0].content");
+    CHECA(parse_chat_request(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}],\"response_format\":{\"type\":\"json_object\"}}",
+        r2).code=="unsupported_parameter");
+    CHECA(!parse_chat_request(
+        "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call_9\",\"content\":\"x\"}]}", r2).ok());
+    // Turno tool valido (assistant chamou, cliente executou, devolveu).
+    CHECA(parse_chat_request(R"JSON({"messages":[
+        {"role":"user","content":"leia"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+          "function":{"name":"ler_arquivo","arguments":"{\"caminho\":\"nota.txt\"}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":"o gato Breg"}]})JSON", r2).ok());
+    CHECA(!parse_chat_request(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}],\"tool_choice\":\"sumiu\"}", r2).ok());
+    CHECA(!parse_chat_request(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}],\"temperature\":9}", r2).ok());
+    CHECA(models_json({"mini.gguf"}, 1).find("\"owned_by\":\"luna\"")!=std::string::npos);
+    Erro e; e.message="x"; e.param="model"; e.code="model_not_found";
+    CHECA(erro_json(e).find("\"code\":\"model_not_found\"")!=std::string::npos);
+
+    // Seguranca do serve: bearer em tempo constante, Host anti-rebinding.
+    CHECA(bearer_confere("Bearer segredo123", "segredo123"));
+    CHECA(!bearer_confere("Bearer segredo124", "segredo123"));
+    CHECA(!bearer_confere("segredo123", "segredo123"));
+    CHECA(!bearer_confere("Bearer x", ""));
+    CHECA(host_permitido("127.0.0.1:8080", "127.0.0.1", 8080));
+    CHECA(host_permitido("localhost:8080", "127.0.0.1", 8080));
+    CHECA(!host_permitido("site-malicioso.example:8080", "127.0.0.1", 8080));
+    CHECA(!host_permitido("127.0.0.1:9999", "127.0.0.1", 8080));
+    CHECA(!host_permitido("", "127.0.0.1", 8080));
+
+    // Agente por rede SO LEITURA: escrita e desconhecida recusadas sem
+    // tocar o disco; leitura sandbox continua valendo.
+    std::error_code ec;
+    const std::string base = "/tmp/luna-serve-agente";
+    fs::remove_all(base, ec); fs::create_directories(base, ec);
+    { std::ofstream o(base + "/nota.txt"); o << "o gato Breg dorme\n"; }
+    CHECA(executar_ferramenta_leitura(base,"ler","nota.txt").find("Breg")!=std::string::npos);
+    CHECA(executar_ferramenta_leitura(base,"listar","").find("nota.txt")!=std::string::npos);
+    CHECA(executar_ferramenta_leitura(base,"ler","../fora.txt").find("erro")==0);
+    CHECA(executar_ferramenta_leitura(base,"lembrar","fato invasor").find("erro")==0);
+    CHECA(executar_ferramenta_leitura(base,"esquecer","Breg").find("erro")==0);
+    CHECA(executar_ferramenta_leitura(base,"apagar","nota.txt").find("erro")==0);
+    CHECA(!fs::exists(base + "/luna-notas.txt"));  // nada foi gravado
+    CHECA(fs::exists(base + "/nota.txt"));
+    CHECA(instrucoes_agente_leitura().find("lembrar")==std::string::npos);
+    // Pasta dedicada obrigatoria no serve.
+    CHECA(!erro_pasta_agente("").empty());
+    CHECA(!erro_pasta_agente(".").empty());
+    CHECA(!erro_pasta_agente("~").empty());
+    CHECA(!erro_pasta_agente("/").empty());
+    CHECA(!erro_pasta_agente("/tmp/luna-nao-existe-xyz").empty());
+    if (const char* home = std::getenv("HOME"); home && *home)
+        CHECA(!erro_pasta_agente(home).empty());
+    CHECA(erro_pasta_agente(base).empty());
+    fs::remove_all(base, ec);
+}
+
+// ---- audio (frente A): WAV PCM16 sintetico + resample + log-mel ----
+static std::vector<uint8_t> monta_wav(int canais, int taxa,
+                                      const std::vector<int16_t>& interleaved,
+                                      int formato = 1, int bits = 16,
+                                      bool chunk_extra_impar = false,
+                                      bool extensible = false) {
+    std::vector<uint8_t> b;
+    auto tag = [&](const char* t) { b.insert(b.end(), t, t + 4); };
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back((uint8_t)(v >> (8 * i)));
+    };
+    auto u16 = [&](uint16_t v) {
+        b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8));
+    };
+    const uint32_t data_len = (uint32_t)interleaved.size() * 2;
+    const uint32_t fmt_len = extensible ? 40 : 16;
+    const uint32_t extra = chunk_extra_impar ? 8 + 3 + 1 : 0;  // LIST de 3 + pad
+    tag("RIFF"); u32(4 + (8 + fmt_len) + extra + (8 + data_len)); tag("WAVE");
+    tag("fmt "); u32(fmt_len);
+    u16((uint16_t)(extensible ? 0xFFFE : formato));
+    u16((uint16_t)canais); u32((uint32_t)taxa);
+    u32((uint32_t)(taxa * canais * 2));       // byte_rate
+    u16((uint16_t)(canais * 2));              // block_align
+    u16((uint16_t)bits);
+    if (extensible) {
+        u16(22); u16(16); u32(0x3);           // cbSize, validBits, channelMask
+        const uint8_t guid[16] = {0x01,0,0,0, 0,0,0x10,0,
+                                  0x80,0,0,0xAA, 0,0x38,0x9B,0x71};
+        b.insert(b.end(), guid, guid + 16);
+    }
+    if (chunk_extra_impar) {
+        tag("LIST"); u32(3);
+        b.push_back('a'); b.push_back('b'); b.push_back('c'); b.push_back(0);
+    }
+    tag("data"); u32(data_len);
+    for (int16_t v : interleaved) u16((uint16_t)v);
+    return b;
+}
+
+static void teste_audio() {
+    std::string err;
+    AudioWav w;
+
+    // Mono: normalizacao /32768, pontas exatas.
+    CHECA(decode_wav_pcm16(monta_wav(1, 16000, {-32768, 0, 16384, 32767}), w, err));
+    CHECA(w.sample_rate == 16000 && w.channels == 1 && w.mono.size() == 4);
+    CHECA(w.mono[0] == -1.0f && w.mono[1] == 0.0f && w.mono[2] == 0.5f);
+    CHECA(std::fabs(w.mono[3] - 32767.0f / 32768.0f) < 1e-7f);
+
+    // Estereo: media dos canais; chunk extra de tamanho impar antes do data.
+    CHECA(decode_wav_pcm16(monta_wav(2, 44100, {16384, 16384, 32767, -32768},
+                                     1, 16, true), w, err));
+    CHECA(w.channels == 2 && w.mono.size() == 2 && w.mono[0] == 0.5f);
+    CHECA(std::fabs(w.mono[1]) < 1e-4f);  // (32767-32768)/2/32768 ~ 0
+
+    // WAVE_FORMAT_EXTENSIBLE com SubFormat PCM (gravador Windows/Android).
+    CHECA(decode_wav_pcm16(monta_wav(1, 48000, {8192}, 1, 16, false, true), w, err));
+    CHECA(w.mono.size() == 1 && w.mono[0] == 0.25f);
+
+    // Recusas claras, sem crash.
+    CHECA(!decode_wav_pcm16(monta_wav(1, 16000, {0}, 3), w, err) && !err.empty());       // float
+    CHECA(!decode_wav_pcm16(monta_wav(1, 16000, {0}, 1, 24), w, err));                   // 24 bits
+    CHECA(!decode_wav_pcm16(monta_wav(3, 16000, {0, 0, 0}), w, err));                    // 3 canais
+    CHECA(!decode_wav_pcm16(monta_wav(1, 4000, {0}), w, err));                           // taxa baixa
+    CHECA(!decode_wav_pcm16(monta_wav(1, 16000, {}), w, err));                           // sem amostras
+    CHECA(!decode_wav_pcm16(std::vector<uint8_t>{'R','I','F','F'}, w, err));             // curto
+    {
+        auto truncado = monta_wav(1, 16000, {100, 200, 300});
+        truncado.pop_back();  // data declarado maior que o arquivo
+        CHECA(!decode_wav_pcm16(truncado, w, err));
+        auto rifx = monta_wav(1, 16000, {100});
+        rifx[3] = 'X';
+        CHECA(!decode_wav_pcm16(rifx, w, err));
+        auto nao_wav = monta_wav(1, 16000, {100});
+        nao_wav[8] = 'X';
+        CHECA(!decode_wav_pcm16(nao_wav, w, err));
+    }
+
+    // Resample linear: identidade exata, sobe interpolando, desce pegando
+    // os pontos da grade, ponta presa no ultimo valor.
+    std::vector<float> saida;
+    CHECA(resample_linear({0.1f, -0.2f, 0.3f}, 16000, 16000, saida, err));
+    CHECA(saida.size() == 3 && saida[1] == -0.2f);
+    CHECA(resample_linear({0.0f, 1.0f}, 8000, 16000, saida, err));
+    CHECA(saida.size() == 4 && saida[0] == 0.0f && saida[1] == 0.5f &&
+          saida[2] == 1.0f && saida[3] == 1.0f);
+    CHECA(resample_linear({0.0f, 0.3f, 0.6f, 0.9f, 1.2f, 1.5f},
+                          48000, 16000, saida, err));
+    CHECA(saida.size() == 2 && saida[0] == 0.0f && saida[1] == 0.9f);
+    CHECA(!resample_linear({0.0f}, 0, 16000, saida, err));
+    CHECA(resample_linear({}, 44100, 16000, saida, err) && saida.empty());
+
+    // Estatisticas.
+    const AudioStats st = audio_stats({-1.0f, 1.0f, -1.0f, 1.0f});
+    CHECA(st.pico == 1.0f && std::fabs(st.rms - 1.0) < 1e-9 &&
+          std::fabs(st.dc) < 1e-9);
+
+    // Log-mel: silencio cai no piso log10(1e-10) = -10 em tudo.
+    MelConfig cfg;  // padrao Whisper: 16 kHz, fft 400, hop 160, 80 mels
+    LogMel mel;
+    CHECA(compute_log_mel(std::vector<float>(16000, 0.0f), cfg, mel, err));
+    CHECA(mel.n_frames == 100 && mel.n_mels == 80);  // 1 s -> 100 quadros
+    bool tudo_piso = true;
+    for (float v : mel.data) if (std::fabs(v - (-10.0f)) > 1e-4f) tudo_piso = false;
+    CHECA(tudo_piso);
+
+    // Tom puro: o pico cai no mel cujo centro esta mais perto do tom,
+    // e tom agudo cai em mel maior que tom grave.
+    auto argmax_mel_do_tom = [&](double freq) {
+        std::vector<float> tom(16000);
+        for (size_t i = 0; i < tom.size(); ++i)
+            tom[i] = 0.5f * (float)std::sin(2.0 * 3.141592653589793 *
+                                            freq * (double)i / 16000.0);
+        LogMel m;
+        if (!compute_log_mel(tom, cfg, m, err)) return -1;
+        const int quadro = m.n_frames / 2;
+        int melhor = 0;
+        for (int k = 1; k < m.n_mels; ++k)
+            if (m.at(quadro, k) > m.at(quadro, melhor)) melhor = k;
+        return melhor;
+    };
+    std::vector<float> centros;
+    CHECA(mel_center_freqs(cfg, centros, err) && centros.size() == 80);
+    CHECA(centros.front() > 0.0f && centros.back() < 8000.0f);
+    bool centros_crescem = true;
+    for (size_t i = 1; i < centros.size(); ++i)
+        if (!(centros[i] > centros[i - 1])) centros_crescem = false;
+    CHECA(centros_crescem);
+    int esperado_1000 = 0;
+    for (int k = 1; k < 80; ++k)
+        if (std::fabs(centros[k] - 1000.0f) <
+            std::fabs(centros[esperado_1000] - 1000.0f)) esperado_1000 = k;
+    const int pico_1000 = argmax_mel_do_tom(1000.0);
+    CHECA(std::abs(pico_1000 - esperado_1000) <= 2);
+    CHECA(argmax_mel_do_tom(4000.0) > pico_1000);
+    CHECA(argmax_mel_do_tom(200.0) < pico_1000);
+
+    // Sinal curto (menos que a janela) e determinismo.
+    CHECA(compute_log_mel(std::vector<float>(100, 0.25f), cfg, mel, err));
+    CHECA(mel.n_frames == 1 && mel.n_mels == 80);
+    bool finito = true;
+    for (float v : mel.data) if (!std::isfinite(v)) finito = false;
+    CHECA(finito);
+    LogMel mel2;
+    CHECA(compute_log_mel(std::vector<float>(100, 0.25f), cfg, mel2, err));
+    CHECA(mel.data == mel2.data);
+
+    // Configuracoes invalidas recusadas.
+    MelConfig ruim = cfg; ruim.hop = 0;
+    CHECA(!compute_log_mel({0.0f, 0.0f}, ruim, mel, err));
+    ruim = cfg; ruim.n_mels = 0;
+    CHECA(!compute_log_mel({0.0f, 0.0f}, ruim, mel, err));
+    ruim = cfg; ruim.fmax = 9000.0f;  // acima de Nyquist (8000)
+    CHECA(!compute_log_mel({0.0f, 0.0f}, ruim, mel, err));
+    CHECA(!compute_log_mel({}, cfg, mel, err));
+}
+
 int main() {
     teste_fastmm_q8();
+    teste_fastmm_batch();
+    teste_matvec_fusao();
     teste_gpu();
     teste_row_bytes();
     teste_dequant_cauda();
     teste_quantizacoes();
     teste_fp16();
+    teste_kv_cache();
     teste_tokenizer_char();
     teste_tokenizer_bpe_fallback();
+    teste_tokenizer_spm();
     teste_sampler();
+    teste_grammar();
     teste_pool();
     teste_familias();
+    teste_llama_backend();
     teste_scan_selecao();
     teste_mmproj();
     teste_jpeg();
@@ -2664,10 +4510,13 @@ int main() {
     teste_gguf_corrompido();
     teste_embed();
     teste_think_im_end();
+    teste_inst_spm_engine();
     teste_sys_prompt();
     teste_ramificacoes();
     teste_httpserver();
     teste_agente();
+    teste_api_openai_e_serve();
+    teste_audio();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;

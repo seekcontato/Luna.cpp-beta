@@ -2,6 +2,7 @@
 #include "luna/gguf.h"
 #include "luna/backend.h"
 #include "luna/sampler.h"
+#include "luna/grammar.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -55,6 +56,24 @@ struct ChatState {
     std::vector<size_t>      branch_starts{0};   // history[i] onde começa cada ramificação
     std::vector<std::string> branch_summaries{""}; // resumo herdado por cada ramificação ("" na 1)
     std::string branch_note;             // marca da última troca ("", se não trocou)
+
+    // ---- gramática restritiva (GBNF simples / modo JSON) ----
+    // Ligada, cada resposta inteira tem que casar com a gramática: os
+    // logits dos tokens que quebrariam o formato viram -inf antes do
+    // sampler, e o EOS só sai com a gramática completa. Desligada
+    // (padrão), nada muda. json_mode usa a gramática JSON interna;
+    // grammar_text é GBNF do usuário (--grammar). Os dois juntos: erro.
+    bool json_mode = false;
+    std::string grammar_text;
+    // Aviso do último turno com gramática ("", se completou limpo):
+    // cortada por max_tokens/janela, beco sem saída, limite estourado.
+    std::string grammar_note;
+    // Cache das peças decodificadas do vocabulário p/ a máscara
+    // (construído na 1ª resposta com gramática, por tamanho de vocab).
+    std::vector<std::string> grammar_pieces;
+    std::vector<char> grammar_special;
+    IndiceVocab grammar_index;
+    int grammar_vocab = 0;
 };
 
 // Checagem de RAM + carrega o modelo + lê a identidade dele.
@@ -99,6 +118,31 @@ std::string branches_report(const ChatState& S);
 
 // Esquece a conversa atual (janela + histórico em memória).
 void reset_conversation(ChatState& S);
+
+// ---- geracao stateless (fatia serve / API estilo OpenAI) ----
+// Gera a partir das mensagens do pedido, SEM ler nem gravar o historico/
+// ramificacoes da conversa (web/CLI). O KV e um so: depois da chamada a
+// janela da conversa e marcada p/ recompor (initialized=false) — o
+// historico fica intacto, so o cache recompoe no proximo turno web.
+// system do cliente manda; sem system, entra o universal (sys_text).
+// tool: resultado entra delimitado como dado (<tool_response>), nao instrucao.
+struct PromptMessage {
+    std::string role;     // system|developer|user|assistant|tool
+    std::string content;
+};
+struct StatelessResult {
+    bool ok = false;
+    std::string erro;            // ex: contexto estourado (com numeros)
+    std::string text;
+    std::string finish_reason;   // "stop" | "length"
+    int prompt_tokens = 0;       // contagem REAL do prompt renderizado
+    int completion_tokens = 0;   // tokens gerados (sem o token de parada)
+};
+StatelessResult generate_stateless(ChatState& S,
+                                   const std::vector<PromptMessage>& messages,
+                                   const SamplingParams& sampling,
+                                   int max_tokens,
+                                   const std::vector<std::string>& stop_seqs);
 
 bool save_text_to_file(const std::string& path, const std::string& text);
 

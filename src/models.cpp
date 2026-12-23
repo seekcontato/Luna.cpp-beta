@@ -1,6 +1,7 @@
 #include "luna/models.h"
 #include "luna/gguf.h"
 #include "luna/backend.h"
+#include "luna/transcricao.h"
 #include <filesystem>
 #include <algorithm>
 #include <cctype>
@@ -47,11 +48,19 @@ static std::string file_identity_key(const fs::path& p) {
     return "abs=" + fs::weakly_canonical(fs::absolute(p, ec)).string();
 }
 
+bool is_stt_model(const ModelEntry& m) {
+    auto s = stt::stt_support(m.arch);
+    return s == stt::SttSupport::Supported ||
+           s == stt::SttSupport::RecognizedNoBackend;
+}
+
 bool is_runnable_model(const ModelEntry& m) {
     // arch "clip" = projetor de visão (mmproj), não modelo de linguagem.
+    // arch de STT (whisper etc.) também não: ouve áudio, não gera texto
+    // — oferecê-lo em run/chat só renderia erro de carga confuso.
     // Arquivo quebrado (arch "?") continua candidato: ele falha depois,
     // na carga, com o erro de GGUF inválido.
-    return m.arch != "clip";
+    return m.arch != "clip" && !is_stt_model(m);
 }
 
 static ModelEntry entry_from_path(const fs::path& p) {
@@ -107,9 +116,13 @@ bool resolve_model_path(const std::string& query,
     //    cada diretório de busca, só com o tipo pedido e sem repetir o
     //    mesmo arquivo físico alcançado por dois caminhos.
     auto aceita = [&](const ModelEntry& m) {
-        if (kind == ResolveKind::Any) return true;
-        bool runnable = is_runnable_model(m);
-        return kind == ResolveKind::Runnable ? runnable : !runnable;
+        switch (kind) {
+            case ResolveKind::Any:      return true;
+            case ResolveKind::Runnable: return is_runnable_model(m);
+            case ResolveKind::Mmproj:   return m.arch == "clip";
+            case ResolveKind::Stt:      return is_stt_model(m);
+        }
+        return false;
     };
     std::string q = lower_arch(query);
     std::set<std::string> vistos;  // identidade (dev+inode): mesma pasta por dois nomes não duplica

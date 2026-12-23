@@ -4,6 +4,7 @@
 #include "luna/lfm2.h"
 #include "luna/lfm3.h"
 #include "luna/gpt2.h"
+#include "luna/llama.h"
 #include <unordered_map>
 
 namespace luna {
@@ -82,6 +83,13 @@ static bool reg_gpt2 = [] {
     return true;
 }();
 
+static bool reg_llama = [] {
+    register_backend("llama", []() -> std::unique_ptr<IArchBackend> {
+        return std::make_unique<LlamaBackend>();
+    });
+    return true;
+}();
+
 // Força o linker a não descartar os .o dos backends (eles só se registram
 // via efeito colateral de inicialização estática, nunca são chamados
 // diretamente) — chame isso uma vez no main() antes de usar create_backend.
@@ -91,6 +99,7 @@ void force_link_backends() {
     (void)reg_lfm2;
     (void)reg_lfm3;
     (void)reg_gpt2;
+    (void)reg_llama;
 }
 
 }

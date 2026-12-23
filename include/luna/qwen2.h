@@ -4,6 +4,23 @@
 
 namespace luna {
 
+// Backend transformer denso estilo Qwen2: RMSNorm pre-norm, GQA, RoPE,
+// SwiGLU, bias opcional nas projecoes Q/K/V, LM head empatada ou nao.
+//
+// A arch "llama" (Llama 2/3, Mistral denso, SmolLM...) e o MESMO desenho
+// com tres diferencas que importam, por isso ela herda daqui em vez de
+// duplicar o forward (ver include/luna/llama.h):
+//   1. RoPE INTERCALADO (pares adjacentes 2i/2i+1, estilo "NORM" do
+//      llama.cpp): o conversor GGUF permuta as linhas de attn_q/attn_k
+//      do llama para esse layout. O Qwen2 usa split-half ("NEOX",
+//      pares i/i+half) sem permutacao. Trocar um pelo outro nao gera
+//      lixo obvio: gera texto plausivel degradado — o provavel "bug de
+//      degradacao" do backend Llama antigo citado em backend.h.
+//   2. Sem bias em Q/K/V (o add_bias ja e no-op sem o tensor).
+//   3. Defaults/metadata proprios (rope_theta 10000/500000, eps 1e-5,
+//      prefixo "llama.*", template de headers do Llama 3, rope_freqs).
+// As opcoes abaixo tem os valores do Qwen2 como padrao: o caminho do
+// Qwen2 nao muda; a subclasse so troca as opcoes antes de load_impl().
 class Qwen2Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
@@ -22,8 +39,28 @@ public:
     int max_seq_len() const override { return cfg_.max_seq_len; }
     const Tokenizer& tokenizer() const override { return tok_; }
 
-    std::string chat_template() const override { return "chatml"; }
+    std::string chat_template() const override { return chat_template_; }
     std::string model_name() const override { return model_name_; }
+
+protected:
+    // ---- Opcoes por familia (padrao = Qwen2; ver comentario acima) ----
+    std::string family_ = "qwen2";        // arch_family() esperada
+    std::string tag_ = "qwen2";           // prefixo dos logs "[qwen2]"
+    std::string chat_template_ = "chatml";
+    std::string def_name_ = "Qwen2.5";
+    int def_layers_ = 24, def_heads_ = 14, def_kv_heads_ = 2;
+    int def_ff_ = 4864, def_head_dim_ = 64;
+    float def_rope_theta_ = 1000000.0f;
+    float def_rms_eps_ = 1e-6f;
+    int32_t def_bos_ = 151643, def_eos_ = 151645;
+    bool rope_interleaved_ = false;       // llama: true (NORM); qwen2: NEOX
+    // Validacao estrita no load (llama): config, dimensoes de TODOS os
+    // tensores, tokenizer BPE ou SentencePiece com scores, MoE/YaRN
+    // recusados com motivo. O
+    // Qwen2 mantem o comportamento historico (tolerante) para nao
+    // quebrar modelo que hoje roda no aparelho do Sergio.
+    bool strict_ = false;
+    bool load_impl(GgufFile& g);
 
 private:
     struct Config {
@@ -90,6 +127,10 @@ private:
 
     // Tabelas de RoPE: inv_freq fixo por modelo; cos/sin so mudam com a posicao.
     std::vector<float> rope_inv_freq_, rope_cos_, rope_sin_;
+    // Llama 3.1+: tensor rope_freqs.weight com um fator por par de
+    // dimensoes (inv_freq /= fator). Vazio = sem fator (Qwen2 e demais).
+    std::vector<float> rope_freq_factors_;
+    float rope_freq_scale_ = 1.0f;  // rope.scaling.type=linear: 1/fator
     int rope_pos_ = -1;
     void add_bias(float* o, const TensorInfo* bias, int n);
 };

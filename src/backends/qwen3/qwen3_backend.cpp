@@ -134,11 +134,12 @@ bool Qwen3Backend::load(GgufFile& g) {
 
     // ---- KV cache: nada alocado aqui. Cresce em blocos de 128 posições,
     //      sob demanda, conforme a conversa avança. ----
-    const char* kvf = std::getenv("LUNA_KV_F16");
-    kv_f16_ = !(kvf && std::atoi(kvf) == 0);
+    if (!kv_.init(cfg_.n_layers, KV, cfg_.max_seq_len,
+                  KvCache::f16_from_env(std::getenv("LUNA_KV_F16"))))
+        return false;
 
     std::fprintf(stderr, "[qwen3] kv cache: sob demanda (%s, blocos de %d pos) | threads: %d | sdot: %s\n",
-        kv_f16_ ? "f16" : "f32", KV_CHUNK, global_pool().size(),
+        kv_.f16() ? "f16" : "f32", KV_CHUNK, global_pool().size(),
         has_dotprod() ? "SIM" : "NAO");
     return true;
 }
@@ -146,45 +147,22 @@ bool Qwen3Backend::load(GgufFile& g) {
 // ===========================================================================
 // KV cache
 // ===========================================================================
-void Qwen3Backend::kv_ensure(int pos) {
-    if (pos + 1 <= kv_cap_) return;
-    const int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    const size_t per_chunk = (size_t)cfg_.n_layers * 2 * KV_CHUNK * KV;
-    while (kv_cap_ < pos + 1) {
-        if (kv_f16_) kv_chunks_.emplace_back(per_chunk, 0);
-        else         kv_chunks32_.emplace_back(per_chunk, 0.f);
-        kv_cap_ += KV_CHUNK;
-    }
-}
+void Qwen3Backend::kv_ensure(int pos) { kv_.ensure(pos); }
 
 void Qwen3Backend::kv_store(int layer, int pos, int which, const float* src, int KV) {
-    const size_t c = (size_t)pos / KV_CHUNK;
-    const size_t slot = (size_t)pos % KV_CHUNK;
-    const size_t off = ((size_t)layer * 2 + which) * KV_CHUNK * KV + slot * KV;
-    if (kv_f16_) {
-        uint16_t* dst = kv_chunks_[c].data() + off;
-        for (int i = 0; i < KV; ++i) dst[i] = fp32_to_fp16(src[i]);
-    } else {
-        std::memcpy(kv_chunks32_[c].data() + off, src, KV * sizeof(float));
-    }
+    (void)KV;  // kv_dim já está no componente (init)
+    kv_.store(layer, pos, which, src);
 }
 
 void Qwen3Backend::kv_load(int layer, int pos, int which, int off, float* dst, int len) {
-    const int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    const size_t c = (size_t)pos / KV_CHUNK;
-    const size_t slot = (size_t)pos % KV_CHUNK;
-    const size_t base = ((size_t)layer * 2 + which) * KV_CHUNK * KV + slot * KV + off;
-    if (kv_f16_) {
-        const uint16_t* src = kv_chunks_[c].data() + base;
-        for (int i = 0; i < len; ++i) dst[i] = fp16_to_fp32(src[i]);
-    } else {
-        std::memcpy(dst, kv_chunks32_[c].data() + base, len * sizeof(float));
-    }
+    kv_.load_head(layer, pos, which, off, dst, len);
 }
 
 void Qwen3Backend::reset() {
-    // Nada para zerar: as posições serão sobrescritas na próxima janela.
+    // Rollback da marca d'água: nada para zerar nem liberar — as
+    // posições serão sobrescritas na próxima janela (atenção causal).
     // (O código antigo zerava os 448 MB inteiros a cada reset.)
+    kv_.rollback_to(0);
 }
 
 // ===========================================================================
@@ -270,8 +248,16 @@ void Qwen3Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
         const float*  d_act  = d_act_buf_.data();
         const int*    sum_qx = sum_qx_buf_.data();
 
+        // B>=8: unpack do peso uma vez por linha, reusado pelos B
+        // tokens (row_dot_q8_batch, bit a bit igual). Abaixo disso o
+        // unpack extra não se paga (medido no Q5_0, B=4).
         auto body = [&](int i) {
             const void* rp = base + (size_t)i * bpr;
+            if (B >= 8) {
+                row_dot_q8_batch(ty, rp, qx, d_act, sum_qx, n_in, B,
+                                 o + i, n_out);
+                return;
+            }
             for (int b = 0; b < B; ++b) {
                 const int8_t* qb = qx + (size_t)b * n_in;
                 const float* db = d_act + (size_t)b * nb32;
@@ -424,15 +410,22 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool 
         // uma vez só (antes eram 3 quantizações por camada).
         const bool sdot_qkv = L.wq && L.wk && L.wv &&
                               sdot_ok(L.wq->type, H) && sdot_ok(L.wk->type, H) && sdot_ok(L.wv->type, H);
-        if (sdot_qkv) quantize_act(xb_.data(), B, H);
+        // Decode (B==1): fusão quantiza ela mesma; não quantizar aqui.
+        if (sdot_qkv && B > 1) quantize_act(xb_.data(), B, H);
         // GPU (1.6.2): Q/K/V compartilham a entrada — um único submit.
         {
             GpuMatmulItem it[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
-            const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, B, it, 3);
+            bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, B, it, 3);
+            if (!feito && B == 1 && L.wq && L.wk && L.wv) {
+                // 1 parallel_for p/ QKV (antes 3); bit a bit igual.
+                MatvecItem mv[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
+                feito = matvec_fused_q8(mv, 3, xb_.data(), H);
+            }
             if (!feito) {
-                if (L.wq) matmul_batch(q_.data(), xb_.data(), *L.wq, H, Q, B, sdot_qkv);
-                if (L.wk) matmul_batch(k_.data(), xb_.data(), *L.wk, H, KV, B, sdot_qkv);
-                if (L.wv) matmul_batch(v_.data(), xb_.data(), *L.wv, H, KV, B, sdot_qkv);
+                const bool pre = sdot_qkv && B > 1;
+                if (L.wq) matmul_batch(q_.data(), xb_.data(), *L.wq, H, Q, B, pre);
+                if (L.wk) matmul_batch(k_.data(), xb_.data(), *L.wk, H, KV, B, pre);
+                if (L.wv) matmul_batch(v_.data(), xb_.data(), *L.wv, H, KV, B, pre);
             }
         }
 
@@ -487,14 +480,19 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool 
         // SwiGLU (gate e up compartilham a entrada -> uma quantização só)
         if (L.w_gate && L.w_up && L.w_down) {
             const bool sdot_ff = sdot_ok(L.w_gate->type, H) && sdot_ok(L.w_up->type, H);
-            if (sdot_ff) quantize_act(xb_.data(), B, H);
+            if (sdot_ff && B > 1) quantize_act(xb_.data(), B, H);
             // GPU (1.6.2): gate/up compartilham a entrada — um submit só.
             {
                 GpuMatmulItem it[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
-                const bool feito = gpu_matmul_multi(xb_.data(), H, B, it, 2);
+                bool feito = gpu_matmul_multi(xb_.data(), H, B, it, 2);
+                if (!feito && B == 1) {
+                    MatvecItem mv[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
+                    feito = matvec_fused_q8(mv, 2, xb_.data(), H);
+                }
                 if (!feito) {
-                    matmul_batch(gate_.data(), xb_.data(), *L.w_gate, H, FF, B, sdot_ff);
-                    matmul_batch(up_.data(),   xb_.data(), *L.w_up,   H, FF, B, sdot_ff);
+                    const bool pre = sdot_ff && B > 1;
+                    matmul_batch(gate_.data(), xb_.data(), *L.w_gate, H, FF, B, pre);
+                    matmul_batch(up_.data(),   xb_.data(), *L.w_up,   H, FF, B, pre);
                 }
             }
             for (int b = 0; b < B; ++b) {
