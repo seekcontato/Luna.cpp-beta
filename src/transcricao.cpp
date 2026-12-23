@@ -1,4 +1,5 @@
 #include "luna/transcricao.h"
+#include "luna/whisper.h"
 
 #include <algorithm>
 #include <cmath>
@@ -355,11 +356,11 @@ std::string validar_opcoes(const TranscribeOptions& o) {
 namespace {
 const SttFamilyDef kDefs[] = {
     // ---- STT reconhecidas, sem backend (ainda) ----
-    {"whisper", "whisper", nullptr,
+    {"whisper", "whisper", "whisper",
      "Whisper (encoder de audio + decoder de texto com cross-attention): "
-     "reconhecido, mas o backend ainda nao foi implementado neste build. "
-     "O frontend (WAV 16 kHz + log-mel) e a interface ja existem; falta "
-     "portar encoder/decoder e o tokenizer BPE do modelo."},
+     "backend implementado para o formato ggml legado .bin oficial do "
+     "whisper.cpp (ex.: ggml-base-q5_1.bin multilíngue). GGUF arch "
+     "'whisper' de terceiros e recusado na carga (layout nao padrao)."},
     {"parakeet", "parakeet", nullptr,
      "Parakeet (NVIDIA, encoder Conformer + decoder TDT/RNN-T): arquitetura "
      "propria, sem backend neste build."},
@@ -576,12 +577,28 @@ bool sondar_modelo(const std::string& path, ModelProbe& out, std::string& err) {
     // ggml legado do whisper.cpp: magic 0x67676d6c ("ggml") ou
     // 0x67676d66 ("ggmf", com scores). Não é GGUF.
     if (magic == 0x67676d6cu || magic == 0x67676d66u) {
+        // Formato oficial do whisper.cpp — o backend Whisper lê este
+        // formato direto. Sonda lê os hparams pra diagnóstico.
         out.is_legacy_ggml = true;
         out.arch = "whisper";
-        out.problems.push_back(
-            "formato ggml legado (.bin do whisper.cpp), nao GGUF: esta peca "
-            "so le GGUF. Converta o modelo para GGUF (arch 'whisper') ou "
-            "aguarde um backend que leia o formato legado.");
+        int32_t hp[11];
+        for (int i = 0; i < 11; ++i) {
+            if (!r.num(hp[i])) {
+                out.problems.push_back("cabecalho ggml legado truncado");
+                return true;
+            }
+        }
+        out.meta_int["whisper.vocab_size"] = hp[0];
+        out.meta_int["whisper.audio.context_length"] = hp[1];
+        out.meta_int["whisper.encoder.embedding_length"] = hp[2];
+        out.meta_int["whisper.encoder.attention.head_count"] = hp[3];
+        out.meta_int["whisper.encoder.block_count"] = hp[4];
+        out.meta_int["whisper.text.context_length"] = hp[5];
+        out.meta_int["whisper.decoder.embedding_length"] = hp[6];
+        out.meta_int["whisper.decoder.attention.head_count"] = hp[7];
+        out.meta_int["whisper.decoder.block_count"] = hp[8];
+        out.meta_int["whisper.audio.mel_bins"] = hp[9];
+        out.meta_int["whisper.english_only"] = hp[0] < 51865 ? 1 : 0;
         return true;
     }
     if (magic != 0x46554747u) {  // "GGUF"
@@ -838,10 +855,9 @@ std::unique_ptr<ITranscriptionBackend> create_synthetic_backend() {
 }
 
 std::unique_ptr<ITranscriptionBackend> create_stt_backend(const std::string& arch) {
-    // Quando um backend de verdade existir (ex.: whisper), ele é
-    // registrado aqui E na tabela kDefs (backend != nullptr).
-    // Hoje nenhum arquivo de modelo tem backend: nullptr honesto.
-    (void)arch;
+    const SttFamilyDef* d = find_stt_family(arch);
+    if (d && d->backend && std::string(d->family) == "whisper")
+        return create_whisper_backend();
     return nullptr;
 }
 

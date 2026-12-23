@@ -105,12 +105,11 @@ int main() {
     std::string err;
 
     // ---- registro: recusa honesta ----
-    CHECK(stt_support("whisper") == SttSupport::RecognizedNoBackend,
-          "whisper reconhecido sem backend");
-    CHECK(!stt_support_message("whisper").empty() &&
-          stt_support_message("whisper").find("sem backend") != std::string::npos,
-          "mensagem whisper diz que falta backend");
-    CHECK(stt_support("whisper.2") == SttSupport::RecognizedNoBackend,
+    CHECK(stt_support("whisper") == SttSupport::Supported,
+          "whisper com backend real (ggml legado .bin)");
+    CHECK(stt_support_message("whisper").empty(),
+          "whisper suportado nao tem mensagem de recusa");
+    CHECK(stt_support("whisper.2") == SttSupport::Supported,
           "sub-versao whisper.2 casa na familia");
     CHECK(stt_support("whisperx") == SttSupport::Unknown,
           "whisperx (sufixo com letras) nao casa");
@@ -123,10 +122,13 @@ int main() {
     CHECK(stt_support("clip") == SttSupport::NotStt, "clip (mmproj) nao e STT");
     CHECK(stt_support("arquitetura-inventada") == SttSupport::Unknown,
           "desconhecida e desconhecida");
-    CHECK(create_stt_backend("whisper") == nullptr,
-          "nenhum backend real registrado ainda (honesto)");
-    CHECK(stt_supported_families().empty(),
-          "lista de suportadas vazia ate haver backend de verdade");
+    CHECK(create_stt_backend("whisper") != nullptr,
+          "backend whisper registrado");
+    CHECK(create_stt_backend("parakeet") == nullptr,
+          "parakeet continua sem backend (honesto)");
+    CHECK(stt_supported_families().size() == 1 &&
+          stt_supported_families()[0] == "whisper",
+          "lista de suportadas = whisper");
 
     // ---- opções ----
     TranscribeOptions ok;
@@ -166,10 +168,28 @@ int main() {
 
     // ggml legado (.bin do whisper.cpp) e arquivo que nao e modelo
     std::string p_bin = tmp + "ggml-tiny.bin";
-    { std::ofstream f(p_bin, std::ios::binary); w_u32(f, 0x67676d6cu); w_u32(f, 0); }
+    { std::ofstream f(p_bin, std::ios::binary); w_u32(f, 0x67676d6cu);
+      // hparams do base multilíngue: vocab, audio_ctx, state, heads,
+      // layers, text_ctx, state, heads, layers, mels, ftype
+      for (uint32_t v : {51865u,1500u,512u,8u,6u,448u,512u,8u,6u,80u,1009u})
+          w_u32(f, v); }
     CHECK(sondar_modelo(p_bin, probe, err) && probe.is_legacy_ggml &&
-          !probe.problems.empty(),
-          "ggml legado detectado e recusado com motivo");
+          probe.problems.empty() && probe.arch == "whisper",
+          "ggml legado detectado, hparams lidos, sem problema");
+    CHECK(config_whisper_like(probe).encoder_layers == 6 &&
+          config_whisper_like(probe).vocab_size == 51865 &&
+          !config_whisper_like(probe).english_only,
+          "config do .bin: base multilíngue");
+    // backend recusa GGUF whisper de terceiro e .bin truncado, sem crash
+    {
+        auto be = create_stt_backend("whisper");
+        ModelProbe pg; pg.path = p_whisper; pg.is_gguf = true; pg.arch = "whisper";
+        CHECK(be && !be->load(pg, err) && err.find("ggml legado") != std::string::npos,
+              "GGUF whisper de terceiro recusado com motivo");
+        ModelProbe pb; pb.path = p_bin; pb.is_legacy_ggml = true; pb.arch = "whisper";
+        CHECK(!be->load(pb, err) && !err.empty(),
+              ".bin truncado recusado sem crash");
+    }
     std::string p_txt = tmp + "nada.txt";
     { std::ofstream f(p_txt); f << "isto nao e um modelo, e um texto qualquer...."; }
     CHECK(!sondar_modelo(p_txt, probe, err) && !err.empty(),

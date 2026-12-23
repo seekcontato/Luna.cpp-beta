@@ -328,11 +328,11 @@ Quatro comandos, com o estado honesto de cada um:
 ./build/luna audio info gravacao.wav
 ./build/luna audio mel gravacao.wav --out mel.bin
 
-# Transcrição: interface plugável + frontend (WAV -> mono 16 kHz -> log-mel)
-# + sonda GGUF prontos, mas ainda SEM backend STT: um modelo whisper é
-# reconhecido e recusado com o motivo (saída 3), sem inventar texto.
-# -m aceita caminho ou nome parcial de um GGUF de STT nas pastas de modelo.
-./build/luna transcrever -m whisper-base gravacao.wav
+# Transcrição REAL: backend Whisper lê o .bin ggml legado oficial do
+# whisper.cpp (ex.: ggml-base-q5_1.bin multilíngue, 56,9 MiB) e
+# transcreve pt-BR com encoder+decoder greedy, janelas de 30 s.
+# GGUF whisper de terceiros é recusado (layout não padronizado).
+./build/luna transcrever -m ~/Modelos/ggml-base-q5_1.bin gravacao.wav --idioma pt
 ./build/luna transcrever --sintetico gravacao.wav   # só testa a interface
 
 # Fala: TTS formante pt-BR próprio, sem modelo/download. Voz ROBÓTICA
@@ -352,7 +352,9 @@ Quatro comandos, com o estado honesto de cada um:
 No `scan`, um GGUF de transcrição (whisper etc.) aparece como
 `transcricao (STT ...)` e, como o mmproj, nunca é escolhido como
 modelo de linguagem em `run`/`chat`/`auto`. `luna families` lista as
-famílias de STT reconhecidas (todas ainda sem backend).
+famílias de STT reconhecidas (whisper COM backend para o .bin ggml
+legado oficial; as demais sem backend, recusa honesta). Ver
+RELATORIO-WHISPER.md.
 
 O `run` mostra, em `stderr`, **uma linha por token conforme ele é gerado**
 (não um resumo médio no final, e não redesenhando a mesma linha por cima

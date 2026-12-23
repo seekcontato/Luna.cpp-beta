@@ -166,7 +166,7 @@ static std::string model_status(const ModelEntry& m) {
         return "mmproj (projetor de visao — use 'luna mmproj <arquivo>')";
     if (is_stt_model(m))
         return "transcricao (STT — use 'luna transcrever -m <nome> <audio.wav>'; "
-               "ainda sem backend, recusa com o motivo)";
+               "backend Whisper le .bin ggml legado; GGUF de terceiro recusado)";
     if (is_arch_supported(m.arch)) return "sim";
     if (arch_support(m.arch) == ArchSupport::RecognizedNoBackend)
         return "nao (fam. " + arch_family(m.arch) + ", sem backend)";
@@ -495,10 +495,13 @@ static int cmd_families() {
     std::printf("\nNao casam de proposito: sufixo com letras (qwen2moe, qwen2vl) e digitos\n"
                 "colados (qwen35 = Qwen3.5, outra arquitetura). Rode 'luna validate <modelo>'\n"
                 "para ver o diagnostico de um .gguf local antes de tentar rodar.\n");
-    std::printf("\nTranscricao de audio (STT, 'luna transcrever'): familias reconhecidas,\n"
-                "TODAS ainda SEM backend neste build (recusa honesta com o motivo):\n");
-    for (auto& f : stt::stt_recognized_families())
-        std::printf("  %-12s sem backend\n", f.c_str());
+    std::printf("\nTranscricao de audio (STT, 'luna transcrever'):\n");
+    for (auto& f : stt::stt_recognized_families()) {
+        bool sup = stt::stt_support(f) == stt::SttSupport::Supported;
+        std::printf("  %-12s %s\n", f.c_str(),
+                    sup ? "COM backend (ggml legado .bin do whisper.cpp)"
+                        : "sem backend (recusa honesta com o motivo)");
+    }
     std::printf("Audio sem modelo: 'luna audio info|mel' (WAV + log-mel) e\n"
                 "'luna falar' (TTS formante pt-BR, voz robotica).\n");
     return 0;

@@ -26,11 +26,11 @@ namespace {
 void usage(const char* p) {
     std::fprintf(stderr,
         "Uso:\n"
-        "  %s transcrever -m <modelo-stt.gguf> <audio.wav> [opcoes]\n"
+        "  %s transcrever -m <ggml-base-q5_1.bin> <audio.wav> [opcoes]\n"
         "  %s transcrever --sintetico <audio.wav>   (teste da interface; NAO transcreve fala)\n"
         "\n"
         "Opcoes:\n"
-        "  -m, --modelo <arq>   modelo de transcricao GGUF (ex.: arch 'whisper')\n"
+        "  -m, --modelo <arq>   modelo Whisper ggml legado .bin (ex.: ggml-base-q5_1.bin)\n"
         "  --idioma <codigo>    idioma da fala (padrao: pt; 'auto' = detectar)\n"
         "  --traduzir           traduzir para ingles (se o backend souber)\n"
         "  --sem-tempos         nao pedir timestamps por segmento\n"
@@ -42,8 +42,8 @@ void usage(const char* p) {
         "\n"
         "Audio: WAV PCM/float, qualquer taxa/canais (vira mono 16 kHz aqui).\n"
         "mp3/ogg/m4a ainda nao: converta antes (ffmpeg -i in -ar 16000 -ac 1 out.wav).\n"
-        "Estado honesto: ainda NAO ha backend Whisper neste build — um modelo\n"
-        "'whisper' e reconhecido e recusado com o motivo (saida 3), sem inventar texto.\n",
+        "Backend Whisper real: le o .bin oficial do whisper.cpp e transcreve\n"
+        "com encoder+decoder greedy (janelas de 30 s). GGUF de terceiros: recusado.\n",
         p, p);
 }
 
@@ -181,7 +181,7 @@ int cmd_transcrever(int argc, char** argv) {
         return 1;
     }
     if (!sintetico && modelo.empty()) {
-        std::fprintf(stderr, "falta o modelo (-m <modelo-stt.gguf>) ou --sintetico para testar a interface\n");
+        std::fprintf(stderr, "falta o modelo (-m <ggml-base-q5_1.bin>) ou --sintetico para testar a interface\n");
         usage(argv[0]);
         return 1;
     }
