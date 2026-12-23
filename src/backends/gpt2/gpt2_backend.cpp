@@ -234,13 +234,13 @@ void Gpt2Backend::forward(int32_t tid, int pos) {
     forward_impl(tid, pos, true);
 }
 
-void Gpt2Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
+void Gpt2Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits) {
     if (!tokens || n <= 0) return;
     // Só o último token do lote precisa de logits: a cabeça de projeção
     // (vocab x hidden) é o matmul mais caro do forward. Nos tokens
     // intermediários ela era calculada à toa.
     for (int i = 0; i < n; ++i)
-        forward_impl(tokens[i], start_pos + i, i + 1 == n);
+        forward_impl(tokens[i], start_pos + i, want_logits && i + 1 == n);
 }
 
 void Gpt2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {

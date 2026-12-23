@@ -375,12 +375,14 @@ void Qwen3Backend::forward(int32_t token, int pos) {
     forward_core(&token, 1, pos);
 }
 
-void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
+void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits) {
     if (!tokens || n <= 0) return;
     // Os buffers de trabalho têm MAX_BATCH linhas: lotes maiores são divididos aqui,
     // senão forward_core escreve fora deles (estouro de heap com LUNA_BATCH > 32).
-    for (int i = 0; i < n; i += MAX_BATCH)
-        forward_core(tokens + i, std::min(MAX_BATCH, n - i), start_pos + i);
+    for (int i = 0; i < n; i += MAX_BATCH) {
+        const int B = std::min(MAX_BATCH, n - i);
+        forward_core(tokens + i, B, start_pos + i, want_logits && i + B == n);
+    }
 }
 
 void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool want_logits) {

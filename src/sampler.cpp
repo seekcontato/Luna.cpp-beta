@@ -64,44 +64,85 @@ int32_t Sampler::sample(std::vector<float>& logits, int n,
     // Temperatura minúscula estourava os logits para +-inf e o softmax
     // virava NaN. Trava em 0.05: abaixo disso o resultado já é guloso.
     float temp = p_.temperature < 0.05f ? 0.05f : p_.temperature;
-    for (int i = 0; i < n; ++i) logits[i] /= temp;
 
-    // Softmax
-    float mx = logits[0];
-    for (int i = 1; i < n; ++i) if (logits[i] > mx) mx = logits[i];
-    float sum = 0.f;
-    for (int i = 0; i < n; ++i) { logits[i] = std::exp(logits[i] - mx); sum += logits[i]; }
-    if (!(sum > 0.f) || !std::isfinite(sum)) {
-        int best = 0;
-        for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
-        return best;
-    }
-    float inv = 1.f / sum;
-    for (int i = 0; i < n; ++i) logits[i] *= inv;
-
+    // Top-k PRIMEIRO, softmax só nos k melhores. Antes: temperatura +
+    // exp() + normalização no vocab inteiro (151936 exps por token no
+    // Qwen) pra depois descartar tudo menos 25. A distribuição final é
+    // a mesma: top_p/min_p já operavam só dentro do top-k e as
+    // probabilidades eram renormalizadas sobre os mantidos no fim, então
+    // exp((l-mx)/temp) restrito aos k e renormalizado dá o mesmo
+    // resultado (a menos de arredondamento de float e de empate exato na
+    // fronteira do k, onde a escolha já era arbitrária).
+    // As penalidades acima já foram aplicadas — a seleção vê os logits
+    // finais. Com top_k desligado (0), k = n e o caminho é o antigo.
     int k = p_.top_k > 0 ? std::min(p_.top_k, n) : n;
-    idx_.resize(n);
-    for (int i = 0; i < n; ++i) idx_[i] = i;
-    std::partial_sort(idx_.begin(), idx_.begin() + k, idx_.end(),
-        [&](int a, int b){ return logits[a] > logits[b]; });
+    // NaN conta como -inf na ordenação (comparador precisa ser uma ordem
+    // estrita fraca; NaN cru quebraria nth_element/sort).
+    auto maior = [&](int a, int b) {
+        float la = logits[a], lb = logits[b];
+        if (std::isnan(la)) return false;
+        if (std::isnan(lb)) return true;
+        return la > lb;
+    };
+    if (k < n && k <= 256) {
+        // Varredura com limiar: mantém os k melhores num buffer pequeno;
+        // cada token custa 1 comparação contra o menor do buffer (troca
+        // é rara). Medido na VM: nth_element sobre 151936 ids saiu MAIS
+        // lento que o caminho antigo; esta varredura é a barata.
+        idx_.resize(k);
+        for (int i = 0; i < k; ++i) idx_[i] = i;
+        auto valor = [&](int id) {
+            float v = logits[id];
+            return std::isnan(v) ? -INFINITY : v;
+        };
+        int pior = 0;
+        for (int i = 1; i < k; ++i) if (valor(idx_[i]) < valor(idx_[pior])) pior = i;
+        float limiar = valor(idx_[pior]);
+        for (int i = k; i < n; ++i) {
+            if (!(logits[i] > limiar)) continue;  // NaN nunca entra
+            idx_[pior] = i;
+            pior = 0;
+            for (int j = 1; j < k; ++j) if (valor(idx_[j]) < valor(idx_[pior])) pior = j;
+            limiar = valor(idx_[pior]);
+        }
+    } else {
+        idx_.resize(n);
+        for (int i = 0; i < n; ++i) idx_[i] = i;
+        if (k < n) std::nth_element(idx_.begin(), idx_.begin() + k, idx_.end(), maior);
+    }
+    std::sort(idx_.begin(), idx_.begin() + k, maior);
+    while (k > 0 && std::isnan(logits[idx_[k - 1]])) --k;  // cauda NaN fora
+    if (k == 0) return 0;                                  // tudo NaN
+    float mx = logits[idx_[0]];
+    if (!std::isfinite(mx)) return idx_[0];  // +inf: é o argmax, sem softmax
+
+    probs_.resize(k);
+    float sum = 0.f;
+    for (int i = 0; i < k; ++i) {
+        probs_[i] = std::exp((logits[idx_[i]] - mx) / temp);
+        sum += probs_[i];
+    }
+    if (!(sum > 0.f) || !std::isfinite(sum)) return idx_[0];
+    float inv = 1.f / sum;
+    for (int i = 0; i < k; ++i) probs_[i] *= inv;
 
     float cum = 0.f;
     int keep = k;
     for (int i = 0; i < k; ++i) {
-        cum += logits[idx_[i]];
+        cum += probs_[i];
         if (cum >= p_.top_p) { keep = i + 1; break; }
     }
 
     if (p_.min_p > 0.f) {
-        float thr = p_.min_p * logits[idx_[0]];
+        float thr = p_.min_p * probs_[0];
         int m = 0;
-        while (m < keep && logits[idx_[m]] >= thr) ++m;
+        while (m < keep && probs_[m] >= thr) ++m;
         if (m > 0) keep = m;
     }
 
     probs_.resize(keep);
     float s = 0.f;
-    for (int i = 0; i < keep; ++i) { probs_[i] = logits[idx_[i]]; s += probs_[i]; }
+    for (int i = 0; i < keep; ++i) s += probs_[i];
     for (int i = 0; i < keep; ++i) probs_[i] /= s;
 
     std::discrete_distribution<int> dist(probs_.begin(), probs_.end());

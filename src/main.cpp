@@ -39,8 +39,8 @@ static void usage(const char* p) {
         "             sem modelo: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s auto    [-m <modelo>] [--max N] [--temp F]  (escolhe o modelo e pergunta o que voce quer)\n"
         "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N]\n"
-        "  %s agente  -m <modelo> [--pasta <dir>] \"tarefa\"  (agente local: listar/ler/buscar/hora, so leitura)\n"
-        "  %s ferramenta listar|ler|buscar|hora [arg] [--pasta <dir>]  (testa a ferramenta sem modelo)\n"
+        "  %s agente  -m <modelo> [--pasta <dir>] \"tarefa\"  (agente local: listar/ler/buscar/hora/notas; lembrar/esquecer so com [s/N])\n"
+        "  %s ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer [arg] [--pasta <dir>]  (testa a ferramenta sem modelo)\n"
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
@@ -1220,12 +1220,19 @@ static int cmd_describe(int argc, char** argv) {
     }
     S.backend->reset();
     int pos = 0;
-    for (int32_t id : ids_pre) S.backend->forward(id, pos++);
+    // Prefill sem LM head: só os logits do último token (ids_pos) são
+    // amostrados. Se ids_pos estiver vazio, mantém o caminho antigo nos
+    // marcadores pra não ficar sem logits válidos.
+    for (int32_t id : ids_pre) S.backend->forward_no_logits(id, pos++);
     for (auto& it : img_feed) {
         if (it.emb) S.backend->forward_embd(it.emb, pos++);
+        else if (!ids_pos.empty()) S.backend->forward_no_logits(it.id, pos++);
         else S.backend->forward(it.id, pos++);
     }
-    for (int32_t id : ids_pos) S.backend->forward(id, pos++);
+    for (size_t i = 0; i < ids_pos.size(); ++i) {
+        if (i + 1 < ids_pos.size()) S.backend->forward_no_logits(ids_pos[i], pos++);
+        else S.backend->forward(ids_pos[i], pos++);
+    }
 
     // 6) Geração (mesma amostragem do chat, com streaming).
     Sampler sampler(S.sampling);
@@ -1486,12 +1493,35 @@ static int cmd_serve(int argc, char** argv) {
     return run_http_server(o.port, path, o.models_dir, o.ctx);
 }
 
-// ---------- agente (beta): modelo + ferramentas seguras, só leitura ----------
+// ---------- agente (beta): modelo + ferramentas seguras (sandbox) ----------
+// Escrita (lembrar/esquecer) so com confirmacao do usuario na tela [s/N];
+// qualquer resposta que nao seja "s"/"sim" — inclusive EOF — e Nao.
+static bool pedir_aprovacao(const std::string& pasta, const std::string& nome,
+                            const std::string& argumento) {
+    std::fprintf(stderr, "[aprovacao] %s\nAprovar? [s/N] ",
+                 descrever_proposta(pasta, nome, argumento).c_str());
+    std::fflush(stderr);
+    std::string linha;
+    if (!std::getline(std::cin, linha)) { std::fprintf(stderr, "\n"); return false; }
+    return resposta_aprovacao(linha);
+}
+static std::string executar_com_aprovacao(const std::string& pasta,
+                                          const std::string& nome,
+                                          const std::string& argumento) {
+    if (!ferramenta_precisa_aprovacao(nome))
+        return executar_ferramenta(pasta, nome, argumento);
+    bool aprovado = pedir_aprovacao(pasta, nome, argumento);
+    return executar_ferramenta_aprovada(pasta, nome, argumento, aprovado);
+}
 static int cmd_ferramenta(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora [arg] [--pasta <dir>]\n"); return 1; }
+    if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer [arg] [--pasta <dir>]\n"); return 1; }
     Opts o; parse_opts(argc, argv, 3, o);
-    std::string arg = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "";
-    std::printf("%s\n", executar_ferramenta(o.pasta, argv[2], arg).c_str());
+    // Argumento pode ter espacos sem aspas: junta tudo que nao e opcao.
+    std::string arg;
+    for (int i = 3; i < argc; ++i) { std::string a = argv[i];
+        if (a.rfind("-", 0) == 0) { if (a == "--pasta") i++; continue; }
+        if (!arg.empty()) arg += " "; arg += a; }
+    std::printf("%s\n", executar_com_aprovacao(o.pasta, argv[2], arg).c_str());
     return 0;
 }
 static int cmd_agente(int argc, char** argv) {
@@ -1506,13 +1536,18 @@ static int cmd_agente(int argc, char** argv) {
     ChatState S; apply_opts(S, o);
     if (!load_model_smart(S, path, false)) return 1;
     chat_init(S, false);
-    std::string msg = instrucoes_agente() + "\n\nTarefa: " + tarefa;
+    std::string msg = instrucoes_agente();
+    std::string memoria = memoria_para_contexto(o.pasta);
+    if (!memoria.empty()) msg += "\n\nNotas guardadas pelo usuario:\n" + memoria;
+    msg += "\n\nTarefa: " + tarefa;
     for (int passo = 0; passo < 4; ++passo) {
         std::string resp = chat_reply(S, msg, false, false);
         auto c = parse_ferramenta(resp);
         if (!c.achou) { std::printf("%s\n", resp.c_str()); return 0; }
         std::fprintf(stderr, "[ferramenta] %s:%s\n", c.nome.c_str(), c.argumento.c_str());
-        std::string resultado = executar_ferramenta(o.pasta, c.nome, c.argumento);
+        // lembrar/esquecer param aqui e pedem [s/N] ao usuario; sem o "s",
+        // nada e gravado e o modelo recebe a recusa como resultado.
+        std::string resultado = executar_com_aprovacao(o.pasta, c.nome, c.argumento);
         msg = "Resultado da ferramenta " + c.nome + ":\n" + resultado + "\n\nTarefa original: " + tarefa + "\nResponda agora em portugues, curto e direto, usando o resultado. Nao repita a tarefa.";
     }
     std::fprintf(stderr, "[agente] limite de 4 passos atingido\n");

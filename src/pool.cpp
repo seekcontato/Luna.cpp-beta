@@ -1,4 +1,5 @@
 #include "luna/pool.h"
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 #include <vector>
@@ -23,16 +24,32 @@ struct ThreadPool::Impl {
 };
 
 ThreadPool::ThreadPool(int n) : impl_(new Impl()) {
+    const int hw = (int)std::thread::hardware_concurrency();
     if (n <= 0) {
         // LUNA_THREADS deixa o usuário ajustar sem recompilar — útil tanto
         // num PC com muitos núcleos (teto de 4 é conservador demais) quanto
         // num Android fraco (às vezes vale usar MENOS que todos os núcleos
         // pra não jogar o aparelho inteiro pro throttle térmico).
         const char* env = std::getenv("LUNA_THREADS");
-        if (env && std::atoi(env) > 0) {
-            n = std::atoi(env);
+        char* fim = nullptr;
+        long v = env ? std::strtol(env, &fim, 10) : 0;
+        if (env && fim != env && *fim == '\0' && v > 0) {
+            // Teto de segurança: LUNA_THREADS=1000 criava 1000 threads
+            // (pilha + contenção) e deixava tudo mais lento, sem aviso.
+            // 2x os núcleos já cobre qualquer oversubscribe sensato.
+            const long teto = hw > 0 ? 2L * hw : 8;
+            if (v > teto) {
+                std::fprintf(stderr,
+                    "[pool] LUNA_THREADS=%ld acima do teto (%ld = 2x nucleos); usando %ld\n",
+                    v, teto, teto);
+                v = teto;
+            }
+            n = (int)v;
         } else {
-            n = (int)std::thread::hardware_concurrency();
+            if (env && *env)
+                std::fprintf(stderr,
+                    "[pool] LUNA_THREADS='%s' invalido; usando o padrao\n", env);
+            n = hw;
             if (n < 1) n = 1;
 #if defined(__aarch64__) || defined(__arm__)
             // Celulares são big.LITTLE (ex: Helio G80 = 2 rápidos + 6 lentos): dividir o
@@ -45,7 +62,11 @@ ThreadPool::ThreadPool(int n) : impl_(new Impl()) {
         }
     }
     n_ = n;
-    for (int i = 0; i < n_; ++i)
+    // Quem chama parallel_for também trabalha (work() no chamador), então
+    // são n_-1 workers: antes eram n_ workers + chamador = n_+1 threads
+    // disputando n_ núcleos — LUNA_THREADS=4 rodava 5, e =1 não era
+    // serial de verdade (2 threads). Agora size() = threads trabalhando.
+    for (int i = 0; i + 1 < n_; ++i)
         impl_->workers.emplace_back([this]{ loop(); });
 }
 
@@ -102,7 +123,7 @@ void ThreadPool::parallel_for(int total, const std::function<void(int)>& body) {
         impl_->total = total;
         impl_->grain = std::max(1, total / (n_ * 16));
         impl_->next.store(0);
-        impl_->remaining.store(n_ + 1);
+        impl_->remaining.store(n_);  // (n_-1) workers + o chamador
         ++impl_->gen;
     }
     impl_->cv.notify_all();

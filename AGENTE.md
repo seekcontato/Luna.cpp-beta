@@ -52,3 +52,32 @@ Repetir o bench com `LUNA_THREADS=2`, `3`, `4`, `6` pra achar o melhor no A32.
 1. Medir bench/threads no A32 contra a baseline 1.8.5.
 2. Agente: memória de notas com aprovação, escrita só com confirmação.
 3. Promoção pro original só com checklist + aprovação do Sergio.
+
+## Memória de notas/fatos com aprovação (frente 2, feita)
+- Ferramentas novas: `notas` (leitura), `lembrar:fato` e `esquecer:termo`
+  (escrita). Memória = `luna-notas.txt` dentro da pasta-base, uma linha
+  `- [data hora] fato` por fato; teto 500 bytes/fato e 256 KB no arquivo;
+  fato repetido não duplica; quebra de linha no fato vira espaço.
+- **Escrita só com confirmação:** `lembrar`/`esquecer` param e mostram a
+  proposta exata (fato/termo + arquivo) com `Aprovar? [s/N]`; só `s`/`sim`
+  grava — Enter, `n`, outra palavra ou EOF = recusado, nada toca o disco,
+  e o modelo recebe a recusa como resultado. O caminho sem aprovação
+  (`executar_ferramenta`) recusa escrita sempre.
+- Agente injeta as notas guardadas (cortadas em 1200 bytes) no contexto.
+- Sandbox endurecido: caminho absoluto recusado e symlink pra fora da
+  pasta não é seguido (ler/buscar/notas), inclusive `luna-notas.txt`
+  como link — mesmo aprovado, não grava fora.
+- Medido (VM): build Release OK; suíte **874 checks ok, 0 falhas**
+  (33 novos desta frente; a árvore também tinha outra frente em
+  andamento). Smoke de CLI: `n`/EOF/Enter não criam arquivo, `s` grava,
+  `notas` lê, `esquecer` só apaga com `sim`.
+- Testar sem modelo (um comando por bloco):
+```
+./build/luna ferramenta lembrar "meu gato se chama Breg" --pasta ~
+```
+```
+./build/luna ferramenta notas --pasta ~
+```
+```
+./build/luna ferramenta esquecer Breg --pasta ~
+```

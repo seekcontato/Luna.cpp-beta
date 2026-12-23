@@ -213,13 +213,18 @@ static void prefill(ChatState& S, const std::vector<int32_t>& toks, int start, i
     if (start >= end) return;
     const int batch = prefill_batch();
     int pos = start;
+    // Só os logits do ÚLTIMO token do prefill são lidos (pra amostrar o
+    // primeiro token da resposta). Nos demais, forward_no_logits pula o
+    // LM head — no LFM2/LFM3, que não têm prefill em lote, isso era o
+    // matmul mais caro de cada token do prompt, calculado e descartado.
     if (batch <= 1) {
-        for (int i = start; i < end; ++i) S.backend->forward(toks[i], pos++);
+        for (int i = start; i + 1 < end; ++i) S.backend->forward_no_logits(toks[i], pos++);
+        S.backend->forward(toks[end - 1], pos);
         return;
     }
     for (int i = start; i < end; i += batch) {
         const int n = std::min(batch, end - i);
-        S.backend->forward_batch(toks.data() + i, n, pos);
+        S.backend->forward_batch(toks.data() + i, n, pos, i + n == end);
         pos += n;
     }
 }

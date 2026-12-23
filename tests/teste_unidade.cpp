@@ -18,10 +18,13 @@
 #include "luna/quant.h"
 #include "luna/tokenizer.h"
 #include "luna/sampler.h"
+#include "luna/pool.h"
 #include "luna/embed.h"
 #include "luna/engine.h"
 #include "luna/httpserver.h"
 #include "luna/agente.h"
+#include "luna/fastmm.h"
+#include "luna/sdot.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -144,6 +147,81 @@ static void teste_sampler() {
     Sampler s3(p);
     std::vector<float> vazio;
     CHECA(s3.sample(vazio, 0, {}) == 0);
+
+    // Top-k primeiro (softmax só nos k): com temperatura alta, o token
+    // escolhido nunca sai do top-k, mesmo com vocab grande.
+    {
+        SamplingParams pk;
+        pk.temperature = 2.0f; pk.top_k = 3; pk.top_p = 1.0f;
+        pk.min_p = 0.f; pk.repeat_penalty = 1.0f;
+        std::vector<float> base(1000, -10.f);
+        base[7] = 3.f; base[500] = 2.f; base[999] = 1.f;
+        for (int seed = 0; seed < 200; ++seed) {
+            pk.seed = (uint64_t)seed;
+            Sampler sk(pk);
+            std::vector<float> lg2 = base;
+            int32_t r2 = sk.sample(lg2, 1000, {});
+            CHECA(r2 == 7 || r2 == 500 || r2 == 999);
+        }
+        // top_k=1 com temperatura = argmax sempre.
+        pk.top_k = 1;
+        for (int seed = 0; seed < 20; ++seed) {
+            pk.seed = (uint64_t)seed;
+            Sampler sk(pk);
+            std::vector<float> lg2 = base;
+            CHECA(sk.sample(lg2, 1000, {}) == 7);
+        }
+        // Penalidade de repetição entra ANTES da seleção do top-k:
+        // o argmax penalizado cai fora e não é escolhido.
+        pk.top_k = 1; pk.repeat_penalty = 4.0f; pk.repeat_last_n = 64;
+        Sampler sp(pk);
+        sp.set_special_ids(-1, -1);
+        std::vector<float> lg3 = base;
+        CHECA(sp.sample(lg3, 1000, {7}) == 500);  // 3/4=0.75 < 2
+        // NaN/inf não derrubam nem são escolhidos à toa.
+        pk.top_k = 25; pk.repeat_penalty = 1.0f;
+        Sampler sn(pk);
+        std::vector<float> lg4 = {NAN, 1.f, NAN, 0.f};
+        int32_t rn = sn.sample(lg4, 4, {});
+        CHECA(rn == 1 || rn == 3);
+        std::vector<float> lg5 = {0.f, INFINITY, 1.f};
+        CHECA(sn.sample(lg5, 3, {}) == 1);
+        std::vector<float> lg6 = {NAN, NAN};
+        CHECA(sn.sample(lg6, 2, {}) == 0);
+    }
+}
+
+static void teste_pool() {
+    // Soma paralela correta com vários tamanhos de pool (inclui 1=serial).
+    for (int n : {1, 2, 4}) {
+        ThreadPool pool(n);
+        CHECA(pool.size() == n);
+        std::vector<int> v(10000);
+        pool.parallel_for(10000, [&](int i) { v[i] = i; });
+        long soma = 0;
+        for (int x : v) soma += x;
+        CHECA(soma == 10000L * 9999 / 2);
+    }
+    // LUNA_THREADS absurdo é limitado ao teto (2x núcleos), não cria
+    // centenas de threads; valor inválido cai no padrão.
+    setenv("LUNA_THREADS", "1000", 1);
+    {
+        ThreadPool pool(0);
+        int hw = (int)std::thread::hardware_concurrency();
+        CHECA(pool.size() <= (hw > 0 ? 2 * hw : 8));
+        CHECA(pool.size() >= 1);
+    }
+    setenv("LUNA_THREADS", "abc", 1);
+    {
+        ThreadPool pool(0);
+        CHECA(pool.size() >= 1 && pool.size() <= 8);
+    }
+    setenv("LUNA_THREADS", "2", 1);
+    {
+        ThreadPool pool(0);
+        CHECA(pool.size() == 2);
+    }
+    unsetenv("LUNA_THREADS");
 }
 
 static void teste_familias() {
@@ -1987,7 +2065,7 @@ public:
         if (pronto_ && idx_ < roteiro_.size()) ++idx_;
         pronto_ = false;
     }
-    void forward_batch(const int32_t*, int, int) override {}  // prefill não consome o roteiro
+    void forward_batch(const int32_t*, int, int, bool = true) override {}  // prefill não consome o roteiro
     void reset() override { idx_ = 0; pronto_ = false; }
     const float* logits() const override {
         for (auto& x : logits_) x = 0.f;
@@ -2449,8 +2527,125 @@ static void teste_agente() {
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","listar","").find("nota.txt")!=std::string::npos);
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","apagar","nota.txt").find("erro")==0);
     CHECA(fs::exists("/tmp/luna-agente-teste/nota.txt"));
+
+    // ---- memoria de notas/fatos: escrita so com aprovacao [s/N] ----
+    const std::string base = "/tmp/luna-agente-memoria";
+    fs::remove_all(base, ec); fs::create_directories(base, ec);
+    const std::string arq = base + "/luna-notas.txt";
+    auto conta = [](const std::string& s, const std::string& sub) {
+        int n = 0; for (size_t p = 0; (p = s.find(sub, p)) != std::string::npos; p += sub.size()) n++;
+        return n;
+    };
+    // Parser conhece as ferramentas novas (tag e forma curta).
+    auto cl = parse_ferramenta("<ferramenta>lembrar:meu gato se chama Breg</ferramenta>");
+    CHECA(cl.achou && cl.nome=="lembrar" && cl.argumento=="meu gato se chama Breg");
+    CHECA(parse_ferramenta("notas:").nome=="notas");
+    CHECA(parse_ferramenta("esquecer:Breg").nome=="esquecer");
+    // Quem precisa de aprovacao e quem nao.
+    CHECA(ferramenta_precisa_aprovacao("lembrar") && ferramenta_precisa_aprovacao("esquecer"));
+    CHECA(!ferramenta_precisa_aprovacao("notas") && !ferramenta_precisa_aprovacao("ler"));
+    // [s/N]: so s/sim aprovam; vazio/outro = Nao.
+    CHECA(resposta_aprovacao("s") && resposta_aprovacao("S") && resposta_aprovacao(" sim "));
+    CHECA(!resposta_aprovacao("") && !resposta_aprovacao("n") && !resposta_aprovacao("nao"));
+    CHECA(!resposta_aprovacao("talvez") && !resposta_aprovacao("ss"));
+    // Proposta mostra o fato e o arquivo antes de aprovar.
+    std::string prop = descrever_proposta(base, "lembrar", "o gato se chama Breg");
+    CHECA(prop.find("o gato se chama Breg")!=std::string::npos && prop.find("luna-notas.txt")!=std::string::npos);
+    // Sem aprovacao NAO escreve: caminho comum e aprovado=false.
+    CHECA(executar_ferramenta(base,"notas","")=="(sem notas ainda)");
+    CHECA(executar_ferramenta(base,"lembrar","o gato se chama Breg").find("recusado")==0);
+    CHECA(!fs::exists(arq));
+    CHECA(executar_ferramenta_aprovada(base,"lembrar","o gato se chama Breg",false).find("recusado")==0);
+    CHECA(!fs::exists(arq));
+    // Com aprovacao grava; notas e contexto enxergam.
+    CHECA(executar_ferramenta_aprovada(base,"lembrar","o gato se chama Breg",true).find("guardado")==0);
+    CHECA(fs::exists(arq));
+    CHECA(executar_ferramenta(base,"notas","").find("o gato se chama Breg")!=std::string::npos);
+    CHECA(memoria_para_contexto(base).find("Breg")!=std::string::npos);
+    // Repetido nao duplica; vazio nao grava.
+    CHECA(executar_ferramenta_aprovada(base,"lembrar","o gato se chama Breg",true).find("ja estava")!=std::string::npos);
+    CHECA(conta(executar_ferramenta(base,"notas",""), "o gato se chama Breg")==1);
+    CHECA(executar_ferramenta_aprovada(base,"lembrar","   ",true).find("erro")==0);
+    // Quebra de linha no fato nao vira nota extra (uma linha so).
+    executar_ferramenta_aprovada(base,"lembrar","linha um\nlinha dois",true);
+    CHECA(conta(executar_ferramenta(base,"notas",""), "\n")==2);
+    // Esquecer sem aprovacao nao apaga; com aprovacao apaga so o que casa.
+    CHECA(executar_ferramenta(base,"esquecer","Breg").find("recusado")==0);
+    CHECA(executar_ferramenta(base,"notas","").find("Breg")!=std::string::npos);
+    CHECA(executar_ferramenta_aprovada(base,"esquecer","termo-que-nao-existe",true).find("nenhuma nota")!=std::string::npos);
+    CHECA(executar_ferramenta_aprovada(base,"esquecer","Breg",true).find("apaguei 1")!=std::string::npos);
+    CHECA(executar_ferramenta(base,"notas","").find("Breg")==std::string::npos);
+    CHECA(executar_ferramenta(base,"notas","").find("linha um")!=std::string::npos);
+    // Sandbox: caminho absoluto e link pra fora sao recusados.
+    CHECA(executar_ferramenta(base,"ler","/etc/hostname").find("erro")==0);
+    { std::ofstream o("/tmp/luna-agente-fora.txt"); o << "segredo fora da pasta\n"; }
+    fs::create_symlink("/tmp/luna-agente-fora.txt", base+"/atalho.txt", ec);
+    CHECA(!ec && executar_ferramenta(base,"ler","atalho.txt").find("erro")==0);
+    CHECA(executar_ferramenta(base,"buscar","segredo fora").find("atalho")==std::string::npos);
+    // Arquivo de notas como link pra fora: mesmo aprovado, nao grava fora.
+    fs::remove(arq, ec);
+    fs::create_symlink("/tmp/luna-agente-fora.txt", arq, ec);
+    CHECA(!ec && executar_ferramenta_aprovada(base,"lembrar","fato invasor",true).find("erro")==0);
+    { std::ifstream in("/tmp/luna-agente-fora.txt"); std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      CHECA(s.find("fato invasor")==std::string::npos); }
+    fs::remove_all(base, ec); fs::remove("/tmp/luna-agente-fora.txt", ec);
+}
+// row_dot_q8 (Q4_K/Q5_0/Q6_K/Q8_0) contra a referência exata:
+// dequant da linha · ativação já quantizada (qx*d_act). A única
+// diferença permitida é ordem de soma em float. No x86 isto exercita o
+// kernel portátil i8; num ARM com dotprod (A32) exercita o sdot NEON —
+// inclusive o unpack Q5_0 e o kernel Q6_K — com os mesmos bytes.
+static void teste_fastmm_q8() {
+    struct Caso { GgmlType ty; int n; size_t blk; size_t d_off; uint16_t d; };
+    const Caso casos[] = {
+        { GgmlType::Q5_0, 320, 22,  0,   0x3800 },  // d=0.5
+        { GgmlType::Q8_0, 320, 34,  0,   0x3800 },
+        { GgmlType::Q4_K, 512, 144, 0,   0x3400 },  // d=0.25, dmin abaixo
+        { GgmlType::Q6_K, 512, 210, 208, 0x3400 },
+    };
+    for (const auto& c : casos) {
+        CHECA(fastmm_supported(c.ty, c.n));
+        auto deq = get_dequant(c.ty);
+        CHECA(deq != nullptr);
+        uint32_t s = 12345 + (uint32_t)c.ty * 999;
+        auto rndb = [&]() { s = s * 1664525u + 1013904223u; return (uint8_t)(s >> 24); };
+        auto rndf = [&]() { s = s * 1664525u + 1013904223u;
+                            return (float)((s >> 8) & 0xFFFF) / 32767.5f - 1.0f; };
+        std::vector<float> x(c.n);
+        for (auto& v : x) v = rndf();
+        std::vector<int8_t> qx(c.n);
+        std::vector<float> d_act(c.n / 32);
+        std::vector<int> sum_qx(c.n / 32);
+        quantize_q8(x.data(), qx.data(), d_act.data(), sum_qx.data(), c.n);
+        double max_err = 0, max_rel = 0;
+        for (int row = 0; row < 16; ++row) {
+            std::vector<uint8_t> w((size_t)(c.n / (c.ty == GgmlType::Q5_0 || c.ty == GgmlType::Q8_0 ? 32 : 256)) * c.blk);
+            for (auto& v : w) v = rndb();
+            for (size_t off = 0; off < w.size(); off += c.blk) {
+                std::memcpy(w.data() + off + c.d_off, &c.d, 2);
+                if (c.ty == GgmlType::Q4_K) { uint16_t dm = 0x3000; std::memcpy(w.data() + off + 2, &dm, 2); }
+            }
+            float got = row_dot_q8(c.ty, w.data(), qx.data(), d_act.data(), sum_qx.data(), c.n);
+            std::vector<float> y(c.n);
+            deq(w.data(), y.data(), c.n);
+            double ref = 0, soma_abs = 0;
+            for (int i = 0; i < c.n; ++i) {
+                double t = (double)y[i] * (double)qx[i] * (double)d_act[i / 32];
+                ref += t; soma_abs += std::fabs(t);
+            }
+            double err = std::fabs((double)got - ref);
+            max_err = std::max(max_err, err);
+            max_rel = std::max(max_rel, err / (soma_abs + 1e-9));
+            CHECA(err < 1e-4 * soma_abs + 1e-3);
+        }
+        std::printf("fastmm %s: max_err=%.3g max_rel=%.3g (sdot=%s)\n",
+                    c.ty == GgmlType::Q6_K ? "Q6_K" : c.ty == GgmlType::Q5_0 ? "Q5_0" :
+                    c.ty == GgmlType::Q4_K ? "Q4_K" : "Q8_0",
+                    max_err, max_rel, has_dotprod() ? "SIM" : "NAO");
+    }
 }
 int main() {
+    teste_fastmm_q8();
     teste_gpu();
     teste_row_bytes();
     teste_dequant_cauda();
@@ -2459,6 +2654,7 @@ int main() {
     teste_tokenizer_char();
     teste_tokenizer_bpe_fallback();
     teste_sampler();
+    teste_pool();
     teste_familias();
     teste_scan_selecao();
     teste_mmproj();

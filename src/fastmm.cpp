@@ -169,7 +169,8 @@ float row_dot_q8(GgmlType t, const void* row, const int8_t* qx,
                                        : dot_q5_0_i8  (row, qx, d_act, sum_qx, n);
         case GgmlType::Q8_0: return dp ? dot_q8_0_sdot(row, qx, d_act, sum_qx, n)
                                        : dot_q8_0_i8  (row, qx, d_act, sum_qx, n);
-        case GgmlType::Q6_K: return dot_q6_K_i8(row, qx, d_act, sum_qx, n);
+        case GgmlType::Q6_K: return dp ? dot_q6_K_sdot(row, qx, d_act, sum_qx, n)
+                                       : dot_q6_K_i8  (row, qx, d_act, sum_qx, n);
         default: return 0.f;
     }
 }

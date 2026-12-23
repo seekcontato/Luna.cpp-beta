@@ -8,7 +8,7 @@ class Qwen3Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
-    void forward_batch(const int32_t* tokens, int n, int start_pos) override;
+    void forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits = true) override;
     void reset() override;
 
     const float* logits() const override { return logits_.data(); }

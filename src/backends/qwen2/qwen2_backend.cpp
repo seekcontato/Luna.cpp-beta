@@ -270,7 +270,7 @@ void Qwen2Backend::rope(float* q, float* k, int pos) {
 
 void Qwen2Backend::forward(int32_t tid, int pos) { forward_impl(tid, pos, true); }
 
-void Qwen2Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
+void Qwen2Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits) {
     if (!tokens || n <= 0) return;
     // LUNA_BATCH=1 volta ao modo antigo (1 token por vez), igual ao Qwen3.
     static const int cap = [] {
@@ -280,7 +280,7 @@ void Qwen2Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
     }();
     for (int i = 0; i < n; i += cap) {
         const int B = std::min(cap, n - i);
-        const bool last = (i + B == n);
+        const bool last = want_logits && (i + B == n);
         if (B == 1) forward_impl(tokens[i], start_pos + i, last);
         else        forward_chunk(tokens + i, B, start_pos + i, last);
     }

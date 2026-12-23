@@ -21,5 +21,12 @@ float dot_q5_0_sdot(const void* src, const int8_t* qx,
                      const float* d_act, const int* sum_qx, int n);
 float dot_q8_0_sdot(const void* src, const int8_t* qx,
                      const float* d_act, const int* sum_qx, int n);
+// Q6_K: valor = d * scales[i/16] * (q6 - 32), q6 de 6 bits (ql nibble +
+// 2 bits do qh). Escala do peso muda a cada 16, a da ativação a cada 32:
+// dois vdot de 16 por grupo de 32, somados com as duas escalas — mesma
+// fórmula (e mesma ordem de soma) do kernel portátil dot_q6_K_i8, então o
+// resultado é bit a bit igual ao dele; só o unpack/dot é NEON.
+float dot_q6_K_sdot(const void* src, const int8_t* qx,
+                     const float* d_act, const int* sum_qx, int n);
 
 }

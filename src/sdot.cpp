@@ -13,7 +13,7 @@
 // fabricante sintetizou o core), isso crasha com SIGILL na primeira vez que
 // o código tenta executar essa instrução.
 //
-// Aqui, as três funções que usam vdotq_s32 ficam marcadas com um atributo
+// Aqui, as funções que usam vdotq_s32 ficam marcadas com um atributo
 // de "target" — o compilador sabe gerar aquela instrução dentro delas sem
 // que o -march GLOBAL da build precise incluir dotprod. Isso é suportado
 // tanto pelo Clang (Termux usa Clang) quanto pelo GCC em ARM. O resultado:
@@ -43,6 +43,8 @@ namespace luna {
 struct block_q4_K { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; };
 struct block_q5_0 { uint16_t d; uint8_t qh[4]; uint8_t qs[16]; };
 struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+struct block_q6_K { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
+static_assert(sizeof(block_q6_K) == 210, "bloco Q6_K tem 210 bytes");
 
 static inline void gsm_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     if (j < 4) { *d = q[j] & 63; *m = q[j+4] & 63; }
@@ -150,15 +152,25 @@ float dot_q5_0_sdot(const void* src, const int8_t* qx,
         float d = fp16_to_fp32(B.d);
         uint32_t qh;
         std::memcpy(&qh, B.qh, 4);
-        int8_t vals[32];
-        for (int j = 0; j < 16; ++j) {
-            int lo = (B.qs[j] & 0x0F) | (((qh >> j) & 1) << 4);
-            int hi = (B.qs[j] >> 4)   | (((qh >> (j + 16)) & 1) << 4);
-            vals[j]      = (int8_t)(lo - 16);
-            vals[j + 16] = (int8_t)(hi - 16);
-        }
-        int8x16_t v0 = vld1q_s8(vals);
-        int8x16_t v1 = vld1q_s8(vals + 16);
+        // Unpack NEON (antes: loop escalar de 16 + ida/volta à stack).
+        // O 5º bit do valor j é o bit j do qh (j+16 pro hi). Pra cada
+        // lane: tbl pega o byte do qh que contém o bit (j/8, ou 2+j/8),
+        // o shift variável leva o bit (j%8) pra posição 4 e a máscara
+        // 0x10 isola. Resultado idêntico ao escalar, lane a lane.
+        static const uint8_t idx_lo[16] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1};
+        static const uint8_t idx_hi[16] = {2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3};
+        static const int8_t  sh_bit[16] = {4,3,2,1,0,-1,-2,-3,4,3,2,1,0,-1,-2,-3};
+        uint8x16_t qhb = vreinterpretq_u8_u32(vdupq_n_u32(qh));
+        int8x16_t sh = vld1q_s8(sh_bit);
+        uint8x16_t bit_lo = vandq_u8(vshlq_u8(vqtbl1q_u8(qhb, vld1q_u8(idx_lo)), sh),
+                                     vdupq_n_u8(0x10));
+        uint8x16_t bit_hi = vandq_u8(vshlq_u8(vqtbl1q_u8(qhb, vld1q_u8(idx_hi)), sh),
+                                     vdupq_n_u8(0x10));
+        uint8x16_t qs = vld1q_u8(B.qs);
+        int8x16_t v0 = vsubq_s8(vreinterpretq_s8_u8(
+            vorrq_u8(vandq_u8(qs, vdupq_n_u8(0x0F)), bit_lo)), vdupq_n_s8(16));
+        int8x16_t v1 = vsubq_s8(vreinterpretq_s8_u8(
+            vorrq_u8(vshrq_n_u8(qs, 4), bit_hi)), vdupq_n_s8(16));
         int8x16_t x0 = vld1q_s8(qx + b*32);
         int8x16_t x1 = vld1q_s8(qx + b*32 + 16);
         int32x4_t a = vdotq_s32(vdupq_n_s32(0), v0, x0);
@@ -188,6 +200,61 @@ float dot_q8_0_sdot(const void* src, const int8_t* qx,
     return acc;
 }
 
+LUNA_DOTPROD_TARGET
+float dot_q6_K_sdot(const void* src, const int8_t* qx,
+                     const float* d_act, const int* sum_qx, int n) {
+    (void)sum_qx;  // o -32 entra no valor int8, não precisa de correção
+    const auto* blk = (const block_q6_K*)src;
+    int nb = n / 256;
+    float acc = 0.f;
+    const uint8x16_t m0F = vdupq_n_u8(0x0F);
+    const uint8x16_t m30 = vdupq_n_u8(0x30);
+    const int8x16_t  c32 = vdupq_n_s8(32);
+    for (int b = 0; b < nb; ++b) {
+        const auto& B = blk[b];
+        const float d = fp16_to_fp32(B.d);
+        const uint8_t* ql = B.ql;
+        const uint8_t* qh = B.qh;
+        const int8_t*  sc = B.scales;
+        const int8_t*  x  = qx + b * 256;
+        const float*   da = d_act + b * 8;
+        for (int half = 0; half < 2; ++half) {
+            // 128 valores: ql[0..63] (nibbles), qh[0..31] (2 bits altos
+            // de cada um dos 4 grupos de 32). Grupo g, posição l:
+            //   g0: (ql[l]    &0xF) | ((qh[l]>>0 &3)<<4)
+            //   g1: (ql[l+32] &0xF) | ((qh[l]>>2 &3)<<4)
+            //   g2: (ql[l]    >>4 ) | ((qh[l]>>4 &3)<<4)
+            //   g3: (ql[l+32] >>4 ) | ((qh[l]>>6 &3)<<4)
+            // Os 2 bits altos viram máscara 0x30 com um shift só:
+            // ((qh>>0)&3)<<4 == (qh<<4)&0x30, ((qh>>2)&3)<<4 == (qh<<2)&0x30,
+            // ((qh>>4)&3)<<4 == qh&0x30,       ((qh>>6)&3)<<4 == (qh>>2)&0x30.
+            uint8x16_t ql0 = vld1q_u8(ql),      ql1 = vld1q_u8(ql + 16);
+            uint8x16_t ql2 = vld1q_u8(ql + 32), ql3 = vld1q_u8(ql + 48);
+            uint8x16_t qh0 = vld1q_u8(qh),      qh1 = vld1q_u8(qh + 16);
+            // v[g][metade de 16], já com o -32 (faixa -32..31 cabe em int8)
+            int8x16_t v[4][2];
+            v[0][0] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m0F), vandq_u8(vshlq_n_u8(qh0, 4), m30))), c32);
+            v[0][1] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m0F), vandq_u8(vshlq_n_u8(qh1, 4), m30))), c32);
+            v[1][0] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql2, m0F), vandq_u8(vshlq_n_u8(qh0, 2), m30))), c32);
+            v[1][1] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql3, m0F), vandq_u8(vshlq_n_u8(qh1, 2), m30))), c32);
+            v[2][0] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(qh0, m30))), c32);
+            v[2][1] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qh1, m30))), c32);
+            v[3][0] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql2, 4), vandq_u8(vshrq_n_u8(qh0, 2), m30))), c32);
+            v[3][1] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql3, 4), vandq_u8(vshrq_n_u8(qh1, 2), m30))), c32);
+            for (int g = 0; g < 4; ++g) {
+                const int8_t* xg = x + g * 32;
+                int p0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), v[g][0], vld1q_s8(xg)));
+                int p1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), v[g][1], vld1q_s8(xg + 16)));
+                // Mesma fórmula/ordem do dot_q6_K_i8 portátil.
+                acc += d * da[half * 4 + g] *
+                       ((float)sc[g * 2] * (float)p0 + (float)sc[g * 2 + 1] * (float)p1);
+            }
+            ql += 64; qh += 32; sc += 8; x += 128;
+        }
+    }
+    return acc;
+}
+
 bool has_dotprod() {
     static int cached = -1;
     if (cached < 0) {
@@ -209,6 +276,7 @@ bool has_dotprod() {
 float dot_q4_K_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
 float dot_q5_0_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
 float dot_q8_0_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
+float dot_q6_K_sdot(const void*, const int8_t*, const float*, const int*, int) { return 0.f; }
 
 bool has_dotprod() { return false; }
 

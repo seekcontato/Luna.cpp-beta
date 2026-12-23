@@ -25,15 +25,25 @@ public:
 
     // Processa n tokens de uma vez, começando na posição start_pos.
     //
-    // O padrão é o loop ingênuo (um forward por token) — igual ao comportamento
-    // antigo. Backends que implementam prefill em lote (hoje só o Qwen3)
-    // sobrescrevem isto: com lote, os pesos do modelo são lidos da RAM uma
-    // vez só em vez de uma vez por token, e a cabeça de projeção (151936
-    // linhas!) é calculada só para o último token do lote. É a diferença entre
-    // "contexto pronto" em 46s e em poucos segundos.
-    virtual void forward_batch(const int32_t* tokens, int n, int start_pos) {
+    // Backends com prefill em lote de verdade (qwen2/qwen3/gpt2) sobrescrevem
+    // isto: os pesos são lidos da RAM uma vez por lote em vez de uma vez por
+    // token. O padrão (lfm2/lfm3, que não têm lote) é um token por vez, mas
+    // SEM o LM head nos tokens intermediários: durante o prefill ninguém lê
+    // os logits deles — só os do último token importam pra amostrar o
+    // próximo. O LM head é o matmul mais caro (vocab × hidden; no LFM2.5
+    // são 65536 linhas), então calculá-lo em cada token do prompt era pagar
+    // a parte mais cara do forward pra jogar fora. forward_no_logits()
+    // mantém KV cache e estado do conv idênticos; só pula a projeção final.
+    // want_logits=false: nem o último token calcula o LM head (chunk
+    // intermediário de um prefill maior — os logits seriam descartados).
+    virtual void forward_batch(const int32_t* tokens, int n, int start_pos,
+                               bool want_logits = true) {
         int p = start_pos;
-        for (int i = 0; i < n; ++i) forward(tokens[i], p++);
+        for (int i = 0; i + 1 < n; ++i) forward_no_logits(tokens[i], p++);
+        if (n > 0) {
+            if (want_logits) forward(tokens[n - 1], p);
+            else             forward_no_logits(tokens[n - 1], p);
+        }
     }
 
     virtual void reset() = 0;
