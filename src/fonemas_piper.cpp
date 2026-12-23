@@ -118,6 +118,28 @@ const std::map<std::string, std::string>& excecoes() {
         {"um", "ũn"}, {"com", "kõn"}, {"do", "dʊ"}, {"da", "dɐ"},
         {"no", "nʊ"}, {"na", "nɐ"}, {"ao", "aʊ"}, {"mas", "mas"},
         {"dois", "dˈoɪz"}, {"muito", "mˈũɪ̃tʊ"},
+        // Nomes proprios (medido: "Sergio" saia sˈeɾʒiʊ e o Whisper
+        // ouviu "Sejo"; a forma falada e proparoxitona com glide).
+        {"sergio", "sˈɛɾʒiʊ"}, {"sérgio", "sˈɛɾʒiʊ"},
+        {"luna", "lˈunɐ"}, {"belo", "bˈɛlʊ"}, {"mateus", "mɐtˈews"},
+        {"rafaely", "xɐfɐˈɛli"}, {"murilo", "muɾˈilʊ"},
+        {"breg", "bɾˈɛɡ"}, {"joão", "ʒwˈɐ̃ʊ̃"}, {"ana", "ˈɐnɐ"},
+        {"pedro", "pˈɛdɾʊ"}, {"maria", "mɐɾˈiɐ"}, {"josé", "ʒozˈɛ"},
+        {"gabriel", "ɡɐbɾiˈɛw"}, {"rafael", "xɐfɐˈɛw"},
+        {"beatriz", "biɐtɾˈis"}, {"lucas", "lˈukɐs"},
+        {"thiago", "tʃiˈaɡʊ"}, {"felipe", "felˈipi"},
+        {"rodrigo", "xodɾˈiɡʊ"}, {"fernanda", "feɾnˈɐ̃ndɐ"},
+        {"camila", "kɐmˈilɐ"}, {"juliana", "ʒuliˈɐnɐ"},
+        {"termux", "tˈɛɾmuks"}, {"pix", "pˈiks"}, {"shopee", "ʃopˈi"},
+        // Hiato tonico em -io/-ia: NAO viram glide (regra nova abaixo).
+        {"desafio", "dezɐfˈiʊ"}, {"vazio", "vɐzˈiʊ"},
+        {"navio", "nɐvˈiʊ"}, {"arrepio", "ɐxepˈiʊ"},
+        {"elogio", "eloʒˈiʊ"}, {"alegria", "ɐleɡɾˈiɐ"},
+        {"poesia", "poezˈiɐ"}, {"melancia", "melɐ̃nsˈiɐ"},
+        // Dificeis frequentes.
+        {"exame", "ezˈɐmi"}, {"parabéns", "pɐɾɐbˈẽɪ̃s"},
+        {"próxima", "pɾˈɔsimɐ"}, {"internet", "ĩnteɾnˈɛtʃi"},
+        {"wifi", "wɐjfˈaj"}, {"vídeo", "vˈidʒjʊ"}, {"video", "vˈidʒjʊ"},
     };
     return m;
 }
@@ -135,7 +157,13 @@ const std::map<std::string, std::string>& abreviaturas() {
         {"sr", "senhor"}, {"sra", "senhora"}, {"dr", "doutor"},
         {"dra", "doutora"}, {"etc", "etcétera"}, {"vc", "você"},
         {"tb", "também"}, {"pq", "porque"}, {"hj", "hoje"},
-        {"obs", "observação"}};
+        {"obs", "observação"}, {"av", "avenida"},
+        {"prof", "professor"}, {"pág", "página"}, {"cap", "capítulo"},
+        {"msg", "mensagem"}, {"obg", "obrigado"}, {"pfv", "por favor"},
+        {"blz", "beleza"}, {"vlw", "valeu"}, {"tmj", "tamo junto"},
+        {"qto", "quanto"}, {"qdo", "quando"}, {"tbm", "também"},
+        {"vcê", "você"}, {"tô", "estou"}, {"tá", "está"},
+        {"né", "não é"}};
     return m;
 }
 
@@ -177,44 +205,199 @@ std::string numero_extenso(long long n) {
 }
 
 // Digitos/simbolos -> palavras; pontuacao fica p/ virar fonema de pausa.
+// Ordem importa: dinheiro/hora/data/ordinal/telefone ANTES do numero
+// generico (antes, "R$ 11,12" virava "reais onze virgula um dois").
 std::string expandir(const std::string& texto) {
+    static const char* kDigito[] = {"zero", "um", "dois", "três",
+        "quatro", "cinco", "seis", "sete", "oito", "nove"};
+    static const char* kMes[] = {"janeiro", "fevereiro", "março",
+        "abril", "maio", "junho", "julho", "agosto", "setembro",
+        "outubro", "novembro", "dezembro"};
+    auto digito = [&](size_t i) {
+        return i < texto.size() && texto[i] >= '0' && texto[i] <= '9';
+    };
+    // Le inteiro (com separador de milhar) a partir de i; devolve fim.
+    auto ler_inteiro = [&](size_t i, std::string& digitos, size_t& fim) {
+        digitos.clear();
+        size_t j = i;
+        while (j < texto.size()) {
+            if (digito(j)) { digitos += texto[j]; ++j; }
+            else if (texto[j] == '.' && digito(j + 1) && digito(j + 2) &&
+                     digito(j + 3) && !digito(j + 4)) ++j;
+            else break;
+        }
+        fim = j;
+    };
+    auto valor_de = [](const std::string& d) {
+        long long v = 0;
+        for (char c : d) v = v * 10 + (c - '0');
+        return v;
+    };
+    auto soletrar_digitos = [&](const std::string& d) {
+        std::string r;
+        for (char c : d) {
+            if (!r.empty()) r += ' ';
+            r += kDigito[c - '0'];
+        }
+        return r;
+    };
+
     std::string out;
     for (size_t i = 0; i < texto.size();) {
-        unsigned char c = static_cast<unsigned char>(texto[i]);
-        if (c >= '0' && c <= '9') {
-            size_t j = i;
-            std::string inteiro;
-            while (j < texto.size()) {
-                unsigned char d = static_cast<unsigned char>(texto[j]);
-                if (d >= '0' && d <= '9') { inteiro += texto[j]; ++j; }
-                else if (d == '.' && j + 3 < texto.size() + 1 &&
-                         j + 3 <= texto.size() &&
-                         texto[j + 1] >= '0' && texto[j + 1] <= '9' &&
-                         texto[j + 2] >= '0' && texto[j + 2] <= '9' &&
-                         texto[j + 3] >= '0' && texto[j + 3] <= '9' &&
-                         (j + 4 >= texto.size() ||
-                          !(texto[j + 4] >= '0' && texto[j + 4] <= '9'))) {
-                    j += 1;  // separador de milhar: pula o ponto
-                } else break;
+        // Dinheiro: R$ 11,12 -> onze reais e doze centavos
+        if (texto.compare(i, 2, "R$") == 0) {
+            size_t j = i + 2;
+            while (j < texto.size() && texto[j] == ' ') ++j;
+            if (digito(j)) {
+                std::string inteiro; size_t fim;
+                ler_inteiro(j, inteiro, fim);
+                long long reais = valor_de(inteiro);
+                long long centavos = -1;
+                if (fim + 1 < texto.size() && texto[fim] == ',' &&
+                    digito(fim + 1)) {
+                    size_t k = fim + 1;
+                    std::string dec;
+                    while (digito(k) && dec.size() < 2) dec += texto[k++];
+                    centavos = valor_de(dec) * (dec.size() == 1 ? 10 : 1);
+                    fim = k;
+                }
+                if (reais > 0 || centavos <= 0)
+                    out += numero_extenso(reais) +
+                           (reais == 1 ? " real" : " reais");
+                if (centavos > 0) {
+                    if (reais > 0) out += " e ";
+                    out += numero_extenso(centavos) +
+                           (centavos == 1 ? " centavo" : " centavos");
+                }
+                i = fim;
+                continue;
             }
+        }
+        if (digito(i)) {
+            std::string inteiro; size_t fim;
+            ler_inteiro(i, inteiro, fim);
+            long long valor = valor_de(inteiro);
+            // Telefone/codigo: 7+ digitos seguidos, ou grupos com hifen
+            // somando 8+ (99999-8888) -> digito a digito.
+            if (inteiro.size() >= 7) {
+                out += soletrar_digitos(inteiro);
+                i = fim;
+                continue;
+            }
+            if (fim < texto.size() && texto[fim] == '-' && digito(fim + 1)) {
+                std::string todos = inteiro;
+                size_t j = fim;
+                while (j < texto.size() && texto[j] == '-' && digito(j + 1)) {
+                    ++j;
+                    while (digito(j)) todos += texto[j++];
+                }
+                if (todos.size() >= 8) {
+                    out += soletrar_digitos(todos);
+                    i = j;
+                    continue;
+                }
+            }
+            // Hora: 14:30 / 14h30 / 14h
+            if (fim < texto.size() &&
+                (texto[fim] == ':' || texto[fim] == 'h') &&
+                valor <= 23 &&
+                (texto[fim] == 'h' || digito(fim + 1)) &&
+                !(texto[fim] == 'h' && fim + 1 < texto.size() &&
+                  ((texto[fim + 1] >= 'a' && texto[fim + 1] <= 'z') ||
+                   (texto[fim + 1] >= 'A' && texto[fim + 1] <= 'Z')))) {
+                long long minutos = 0;
+                size_t j = fim + 1;
+                if (digito(j)) {
+                    std::string m; size_t mfim;
+                    ler_inteiro(j, m, mfim);
+                    if (m.size() <= 2 && valor_de(m) <= 59) {
+                        minutos = valor_de(m);
+                        j = mfim;
+                    } else j = fim;  // nao era hora
+                }
+                if (j != fim) {
+                    out += numero_extenso(valor) +
+                           (valor == 1 ? " hora" : " horas");
+                    if (minutos > 0)
+                        out += " e " + numero_extenso(minutos) +
+                               (minutos == 1 ? " minuto" : " minutos");
+                    i = j;
+                    continue;
+                }
+            }
+            // Data d/m[/ano] (dia>12 ou com ano) ou fracao n/d.
+            if (fim < texto.size() && texto[fim] == '/' && digito(fim + 1)) {
+                std::string d2; size_t fim2;
+                ler_inteiro(fim + 1, d2, fim2);
+                long long v2 = valor_de(d2);
+                long long ano = -1;
+                size_t j = fim2;
+                if (fim2 < texto.size() && texto[fim2] == '/' &&
+                    digito(fim2 + 1)) {
+                    std::string a; size_t afim;
+                    ler_inteiro(fim2 + 1, a, afim);
+                    ano = valor_de(a);
+                    j = afim;
+                }
+                if (v2 >= 1 && v2 <= 12 && valor >= 1 && valor <= 31 &&
+                    (valor > 12 || ano >= 0)) {
+                    out += (valor == 1 ? "primeiro" : numero_extenso(valor));
+                    out += " de ";
+                    out += kMes[v2 - 1];
+                    if (ano >= 0) out += " de " + numero_extenso(ano);
+                    i = j;
+                    continue;
+                }
+                static const char* kFrac[] = {"", "", "meio", "terço",
+                    "quarto", "quinto", "sexto", "sétimo", "oitavo",
+                    "nono", "décimo"};
+                if (ano < 0 && v2 >= 2 && v2 <= 10 && valor >= 1 &&
+                    valor < v2) {
+                    out += numero_extenso(valor) + " " + kFrac[v2] +
+                           (valor > 1 ? "s" : "");
+                    i = fim2;
+                    continue;
+                }
+            }
+            // Ordinal: 1º / 1ª (UTF-8 C2 BA / C2 AA)
+            if (fim + 1 < texto.size() &&
+                static_cast<unsigned char>(texto[fim]) == 0xC2 &&
+                (static_cast<unsigned char>(texto[fim + 1]) == 0xBA ||
+                 static_cast<unsigned char>(texto[fim + 1]) == 0xAA)) {
+                bool masc =
+                    static_cast<unsigned char>(texto[fim + 1]) == 0xBA;
+                static const char* kOrdM[] = {"", "primeiro", "segundo",
+                    "terceiro", "quarto", "quinto", "sexto", "sétimo",
+                    "oitavo", "nono", "décimo"};
+                static const char* kOrdF[] = {"", "primeira", "segunda",
+                    "terceira", "quarta", "quinta", "sexta", "sétima",
+                    "oitava", "nona", "décima"};
+                if (valor >= 1 && valor <= 10)
+                    out += masc ? kOrdM[valor] : kOrdF[valor];
+                else
+                    out += numero_extenso(valor) + (masc ? "º" : "ª");
+                i = fim + 2;
+                continue;
+            }
+            // Numero generico com decimal por virgula.
             std::string decimal;
-            if (j + 1 < texto.size() && texto[j] == ',' &&
-                texto[j + 1] >= '0' && texto[j + 1] <= '9') {
+            size_t j = fim;
+            if (j + 1 < texto.size() && texto[j] == ',' && digito(j + 1)) {
                 ++j;
-                while (j < texto.size() && texto[j] >= '0' &&
-                       texto[j] <= '9')
-                    decimal += texto[j++];
+                while (digito(j)) decimal += texto[j++];
             }
-            long long valor = 0;
-            for (char d : inteiro) valor = valor * 10 + (d - '0');
             out += numero_extenso(valor);
             if (!decimal.empty()) {
-                static const char* kUn[] = {"zero", "um", "dois", "três",
-                    "quatro", "cinco", "seis", "sete", "oito", "nove"};
                 out += " vírgula";
-                for (char d : decimal) out += std::string(" ") + kUn[d - '0'];
+                for (char d : decimal)
+                    out += std::string(" ") + kDigito[d - '0'];
             }
             i = j;
+        } else if (texto[i] == '-' && digito(i + 1) &&
+                   (out.empty() || out.back() == ' ' ||
+                    out.back() == '(' || out.back() == ',')) {
+            out += "menos ";
+            ++i;
         } else {
             out += texto[i++];
         }
@@ -342,6 +525,7 @@ std::vector<std::string> palavra_para_tokens(const std::string& palavra_utf8) {
         uint32_t b = base(i), b1 = base(i + 1), b2 = base(i + 2);
         uint32_t ch = letras[i];
         if (b == 'c' && b1 == 'h') { add("ʃ", i); i += 2; continue; }
+        if (b == 's' && b1 == 'h') { add("ʃ", i); i += 2; continue; }  // show/shopee
         if (b == 'l' && b1 == 'h') { add("ʎ", i); i += 2; continue; }
         if (b == 'n' && b1 == 'h') { add("ɲ", i); i += 2; continue; }
         if (b == 'r' && b1 == 'r') { add("x", i); i += 2; continue; }
@@ -431,6 +615,28 @@ std::vector<std::string> palavra_para_tokens(const std::string& palavra_utf8) {
             else if (b == 'i') v = "i";
             else if (b == 'o') v = (ultima && n > 1) ? "ʊ" : "o";
             else v = "u";
+            // Glide: i/u atono entre consoante e vogal final vira j/w
+            // (historia, serie, farmacia, sergio, radio, video) em vez
+            // de vogal cheia, que embolava a silaba. Condicoes p/ nao
+            // quebrar hiato tonico (dia, tio, rua, maria, alegria):
+            // exige vogal anterior na palavra e, em -ia/-ua, acento
+            // anterior; hiatos frequentes estao nas excecoes.
+            if ((b == 'i' || b == 'u') && ac == 0 && i > 0 &&
+                !eh_vogal_base(base(i - 1)) &&
+                (b1 == 'a' || b1 == 'e' || b1 == 'o') &&
+                (i + 1 == n - 1 ||
+                 (i + 2 == n - 1 && base(i + 2) == 's'))) {
+                bool vogal_antes = false, acento_antes = false;
+                for (int k = 0; k < i; ++k) {
+                    if (eh_vogal_base(bases[k])) vogal_antes = true;
+                    if (acento_de(letras[k]) == 1) acento_antes = true;
+                }
+                if (vogal_antes && (b1 != 'a' || acento_antes)) {
+                    add(b == 'i' ? "j" : "w", i);
+                    ++i;
+                    continue;
+                }
+            }
             add(v, i);
             if (b1 == 'i' || b1 == 'u' ||
                 (ac == 2 && (b1 == 'o' || b1 == 'e'))) {
@@ -468,6 +674,41 @@ std::vector<std::string> palavra_para_tokens(const std::string& palavra_utf8) {
     return toks;
 }
 
+// Siglas soletradas letra a letra (antes: "CPF" virava kpf sem vogal,
+// "IA" virava iɐ). Nome da letra em IPA estilo espeak.
+const std::map<uint32_t, std::string>& nome_letra() {
+    static const std::map<uint32_t, std::string> m = {
+        {'a', "ˈa"}, {'b', "bˈe"}, {'c', "sˈe"}, {'d', "dˈe"},
+        {'e', "ˈe"}, {'f', "ˈɛfi"}, {'g', "ʒˈe"}, {'h', "ɐɡˈa"},
+        {'i', "ˈi"}, {'j', "ʒˈɔtɐ"}, {'k', "kˈa"}, {'l', "ˈɛli"},
+        {'m', "ˈɛmi"}, {'n', "ˈɛni"}, {'o', "ˈo"}, {'p', "pˈe"},
+        {'q', "kˈe"}, {'r', "ˈɛxi"}, {'s', "ˈɛsi"}, {'t', "tˈe"},
+        {'u', "ˈu"}, {'v', "vˈe"}, {'w', "dˈabliʊ"}, {'x', "ʃˈis"},
+        {'y', "ˈipsilõ"}, {'z', "zˈe"}};
+    return m;
+}
+
+// Siglas conhecidas soletradas em qualquer caixa (tecnicas/documento).
+const std::set<std::string>& siglas_soletradas() {
+    static const std::set<std::string> s = {
+        "ia", "cpf", "rg", "tv", "pc", "usb", "gguf", "cpp", "api",
+        "onnx", "html", "css", "gps", "wav", "cnpj", "cep", "ddd",
+        "led", "hd", "ssd", "ram", "cpu", "gpu"};
+    return s;
+}
+
+// Extensoes apos ponto: "luna.cpp" -> "luna ponto ce-pe-pe".
+const std::set<std::string>& extensoes() {
+    static const std::set<std::string> s = {
+        "cpp", "h", "py", "gguf", "onnx", "wav", "mp3", "txt", "md",
+        "json", "zip", "bin", "exe", "apk", "html", "css", "js"};
+    return s;
+}
+
+bool eh_maiuscula(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7);
+}
+
 }  // namespace
 
 std::string texto_para_ipa_piper(const std::string& texto) {
@@ -483,8 +724,27 @@ std::string texto_para_ipa_piper(const std::string& texto) {
             ++i;
         } else if (cp == '.' || cp == ',' || cp == '?' || cp == '!' ||
                    cp == ';' || cp == ':') {
+            // "luna.cpp": ponto vira palavra, extensao soletra abaixo.
+            if (cp == '.') {
+                std::string prox;
+                for (size_t k = i + 1; k < cps.size() && base_de(cps[k]);
+                     ++k)
+                    prox += codificar(minuscula(cps[k]));
+                if (extensoes().count(prox) && !toks.empty()) {
+                    espaco();
+                    auto pt = palavra_para_tokens("ponto");
+                    toks.insert(toks.end(), pt.begin(), pt.end());
+                    ++i;
+                    continue;
+                }
+            }
             if (!toks.empty() && toks.back() == " ") toks.pop_back();
-            toks.push_back(codificar(cp));
+            // Colapsa "...", "!!", "?!" numa pausa so (a 1a manda).
+            if (toks.empty() ||
+                (toks.back() != "." && toks.back() != "," &&
+                 toks.back() != "?" && toks.back() != "!" &&
+                 toks.back() != ";" && toks.back() != ":"))
+                toks.push_back(codificar(cp));
             toks.push_back(" ");
             ++i;
         } else if (base_de(cp) != 0) {
@@ -494,6 +754,32 @@ std::string texto_para_ipa_piper(const std::string& texto) {
             std::string baixa;
             for (uint32_t c : decodificar(palavra))
                 baixa += codificar(minuscula(c));
+            // Sigla: conhecida, ou toda em maiusculas sem vogal
+            // (CPF, TV, GGUF). Maiuscula com vogal fora da lista e
+            // palavra gritada (NAO, LUNA): fonemiza normal.
+            {
+                auto cps_palavra = decodificar(palavra);
+                bool todas_maiusc = cps_palavra.size() >= 2;
+                bool tem_vogal = false;
+                for (uint32_t c : cps_palavra) {
+                    if (!eh_maiuscula(c)) todas_maiusc = false;
+                    uint32_t b = base_de(c);
+                    if (b == 'a' || b == 'e' || b == 'i' || b == 'o' ||
+                        b == 'u')
+                        tem_vogal = true;
+                }
+                if (siglas_soletradas().count(baixa) ||
+                    (todas_maiusc && !tem_vogal)) {
+                    for (uint32_t c : decodificar(baixa)) {
+                        auto itl = nome_letra().find(base_de(c));
+                        if (itl == nome_letra().end()) continue;
+                        espaco();
+                        auto pt = quebrar_excecao(itl->second);
+                        toks.insert(toks.end(), pt.begin(), pt.end());
+                    }
+                    continue;
+                }
+            }
             auto it = abreviaturas().find(baixa);
             std::string expandida = it != abreviaturas().end() ? it->second
                                                                : palavra;

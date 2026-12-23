@@ -2,6 +2,7 @@
 #include "luna/quant.h"
 #include <cstdio>
 #include <stdexcept>
+#include <climits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -32,7 +33,7 @@ GgufValue GgufFile::read_value(GgufType t, const uint8_t*& p, const uint8_t* end
         case GgufType::U32:  { need(4); uint32_t v; std::memcpy(&v,p,4); p+=4; return v; }
         case GgufType::I32:  { need(4); int32_t  v; std::memcpy(&v,p,4); p+=4; return v; }
         case GgufType::F32:  { need(4); float    v; std::memcpy(&v,p,4); p+=4; return v; }
-        case GgufType::Bool: { need(1); bool     v; std::memcpy(&v,p,1); p+=1; return v; }
+        case GgufType::Bool: { need(1); uint8_t  v; std::memcpy(&v,p,1); p+=1; return v != 0; }  // byte != 0/1 em bool cru e UB
         case GgufType::U64:  { need(8); uint64_t v; std::memcpy(&v,p,8); p+=8; return v; }
         case GgufType::I64:  { need(8); int64_t  v; std::memcpy(&v,p,8); p+=8; return v; }
         case GgufType::F64:  { need(8); double   v; std::memcpy(&v,p,8); p+=8; return v; }
@@ -147,7 +148,16 @@ bool GgufFile::load(const std::string& path) {
             // recusava tensores 1-D legítimos, como os biases).
             size_t rows = 1;
             for (uint32_t d = 1; d < nd; ++d) rows *= (size_t)ti.dims[d];
-            ti.n_bytes = ggml_row_bytes(ti.type, (int)ti.dims[0]) * rows;
+            // dims[0] > INT_MAX truncava no cast p/ int e o produto
+            // row_bytes*rows podia transbordar size_t (ex.: dims
+            // [2^61,2] F32 -> n_bytes=0): o load aceitava tensor
+            // absurdo e o backend lia fora do mmap.
+            if (ti.dims[0] > (uint64_t)INT32_MAX)
+                throw std::runtime_error("gguf: tensor '" + ti.name + "' com dimensao grande demais");
+            size_t row = ggml_row_bytes(ti.type, (int)ti.dims[0]);
+            if (row != 0 && rows > (size_t)-1 / row)
+                throw std::runtime_error("gguf: tensor '" + ti.name + "' grande demais (overflow)");
+            ti.n_bytes = row * rows;
             if (ti.offset > mmap_size_)
                 throw std::runtime_error("gguf: offset de tensor fora do arquivo (arquivo truncado?)");
         }

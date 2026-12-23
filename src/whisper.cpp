@@ -16,7 +16,10 @@
 #include "luna/simd.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <random>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -62,6 +65,24 @@ int lang_token(const std::string& lang) {
     return -1;
 }
 
+
+bool whisper_debug() {
+    static int v = -1;
+    if (v < 0) v = std::getenv("LUNA_WHISPER_DEBUG") ? 1 : 0;
+    return v != 0;
+}
+double env_double(const char* nome, double padrao) {
+    const char* v = std::getenv(nome);
+    return v ? std::atof(v) : padrao;
+}
+double logsumexp(const std::vector<float>& logits) {
+    float mx = -1e30f;
+    for (float v : logits) mx = std::max(mx, v);
+    double soma = 0.0;
+    for (float v : logits) soma += std::exp((double)v - mx);
+    return mx + std::log(soma);
+}
+
 float gelu(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865475f)); }
 
 class WhisperBackend : public ITranscriptionBackend {
@@ -69,7 +90,7 @@ public:
     const char* name() const override { return "whisper"; }
     const char* arch() const override { return "whisper"; }
     bool supports_language(const std::string& lang) const override {
-        if (lang.empty()) return true;  // detectar: ver decode (força pt se incerto)
+        if (lang.empty()) return true;  // detectar: logits do <|sot|> em decode_janela
         if (!multilingual_) return lang == "en";
         return lang_token(lang) >= 0;
     }
@@ -229,10 +250,36 @@ public:
         return true;
     }
 
+    // K/V de cross-attention por camada, computados 1x por janela e
+    // reusados entre tentativas do fallback de temperatura (sao a
+    // parte cara do decoder: Tc x d x d por camada, x2, x6 camadas).
+    struct CrossKV {
+        std::vector<std::vector<float>> k, v;
+        int tc = 0;
+    };
+    // Diagnostico de uma janela (p/ fallback, CLI e debug).
+    struct JanelaInfo {
+        float no_speech_prob = 0.0f;
+        float language_prob = 0.0f;
+        std::string language;
+        float avg_logprob = 0.0f;
+        float compression_ratio = 0.0f;
+        bool pulada_no_speech = false;
+        int tokens_gerados = 0;
+        double decode_ms = 0.0;
+    };
+
     bool decode(const EncodedAudio& enc, const TranscribeOptions& opts,
                 TranscribeResult& out, std::string& err,
                 const std::function<void(int32_t)>& on_token = nullptr) override {
-        return decode_janela(enc, opts, 0.0, out, err, on_token);
+        CrossKV cross;
+        if (!preparar_cross(enc, cross, err)) return false;
+        JanelaInfo info;
+        if (!decode_janela(enc, cross, opts, 0.0, 0.0, out, info, err, on_token))
+            return false;
+        out.language_prob = info.language_prob;
+        out.no_speech_prob = info.no_speech_prob;
+        return true;
     }
 
     // Pipeline completo com janelas de 30 s (o encoder só vê 30 s).
@@ -240,10 +287,9 @@ public:
                     TranscribeResult& out, std::string& err,
                     const std::function<void(int32_t)>& on_token = nullptr) override {
         if (std::string bad = validar_opcoes(opts); !bad.empty()) { err = bad; return false; }
-        if (opts.beam_size > 1 || opts.temperature > 0.0f || !opts.prompt.empty()) {
-            err = "este backend roda greedy (beam 1, temperatura 0, sem prompt); "
-                  "beam/temperature/prompt ainda nao implementados — nao vou "
-                  "ignorar a opcao em silencio";
+        if (!opts.prompt.empty()) {
+            err = "prompt inicial ainda nao implementado neste backend — "
+                  "nao vou ignorar a opcao em silencio";
             return false;
         }
         if (!supports_language(opts.language)) {
@@ -256,20 +302,101 @@ public:
         AudioBuffer a = audio;
         if (!reamostrar(a, 16000, err)) return false;
         out = TranscribeResult{};
-        out.language = opts.language.empty() ? "pt" : opts.language;
+        out.language = opts.language;  // "" ate detectar na 1a janela com fala
+        TranscribeOptions opts_janela = opts;
         const size_t janela = 16000 * 30;
         for (size_t ini = 0; ini < a.samples.size(); ini += janela) {
             size_t fim = std::min(a.samples.size(), ini + janela);
             AudioBuffer trecho;
             trecho.sample_rate = 16000;
             trecho.samples.assign(a.samples.begin() + ini, a.samples.begin() + fim);
+            // Portao de energia: so silencia digital (mic mudo). Fala
+            // fraca NAO cai aqui (limiar -75/-65 dBFS; ver transcricao.h).
+            AudioEnergy energia = energia_audio(trecho);
+            if (energia.rms_db < opts.vad_rms_db &&
+                energia.peak_db < opts.vad_peak_db) {
+                if (whisper_debug())
+                    std::fprintf(stderr,
+                        "[whisper] janela %.1fs pulada por energia "
+                        "(rms %.1f dBFS, pico %.1f dBFS)\n",
+                        ini / 16000.0, energia.rms_db, energia.peak_db);
+                if (fim == a.samples.size()) break;
+                continue;
+            }
+            auto t_enc0 = std::chrono::steady_clock::now();
             MelSpectrogram mel;
             if (!mel_do_audio(trecho, mel, err)) return false;
             EncodedAudio enc;
             if (!encode(mel, enc, err)) return false;
-            TranscribeResult parcial;
-            if (!decode_janela(enc, opts, (double)ini / 16000.0, parcial, err, on_token))
-                return false;
+            CrossKV cross;
+            if (!preparar_cross(enc, cross, err)) return false;
+            double encode_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_enc0).count();
+            // Tentativas: greedy; se a qualidade ficar abaixo do
+            // limiar (avg_logprob/compressao, os criterios do Whisper
+            // original), repete amostrando com temperatura crescente.
+            // Beam ou temperatura explicita = tentativa unica.
+            std::vector<float> temperaturas = {opts.temperature};
+            if (opts.temperature_fallback && opts.temperature == 0.0f &&
+                opts.beam_size == 1)
+                temperaturas = {0.0f, 0.2f, 0.4f};  // 0.6 medido: sempre pior
+            TranscribeResult parcial, melhor;
+            JanelaInfo info, melhor_info;
+            bool tem_melhor = false;
+            for (float temp : temperaturas) {
+                TranscribeOptions tentativa = opts_janela;
+                tentativa.temperature = temp;
+                if (!decode_janela(enc, cross, tentativa,
+                                   (double)ini / 16000.0, trecho.duracao_s(),
+                                   parcial, info, err, on_token))
+                    return false;
+                if (whisper_debug())
+                    std::fprintf(stderr,
+                        "[whisper] janela %.1fs encode+cross %.0f ms, "
+                        "decode %.0f ms, temp %.1f, tokens %d, "
+                        "avg_logprob %.3f, compressao %.2f, "
+                        "p_no_speech %.4f, idioma %s (%.3f)%s\n",
+                        ini / 16000.0, encode_ms, info.decode_ms, temp,
+                        info.tokens_gerados, info.avg_logprob,
+                        info.compression_ratio, info.no_speech_prob,
+                        info.language.c_str(), info.language_prob,
+                        info.pulada_no_speech ? " [pulada: no_speech]" : "");
+                if (info.pulada_no_speech) { melhor = parcial; melhor_info = info; tem_melhor = true; break; }
+                bool qualidade_ok =
+                    info.avg_logprob >= opts.logprob_threshold &&
+                    info.compression_ratio <= opts.compression_ratio_threshold;
+                // Escolha entre tentativas: compressao acima do teto
+                // (loop) perde sempre, mesmo com avg_logprob maior —
+                // medido: T0.4 em SNR-10 fez loop "[Mai] [Mai]..."
+                // com lp -0.425 e ganharia do greedy lp -2.0.
+                auto melhor_que = [&](const JanelaInfo& a, const JanelaInfo& b) {
+                    bool a_loop = a.compression_ratio > opts.compression_ratio_threshold;
+                    bool b_loop = b.compression_ratio > opts.compression_ratio_threshold;
+                    if (a_loop != b_loop) return !a_loop;
+                    if (a_loop) return a.compression_ratio < b.compression_ratio;
+                    return a.avg_logprob > b.avg_logprob;
+                };
+                if (!tem_melhor || melhor_que(info, melhor_info)) {
+                    melhor = parcial; melhor_info = info; tem_melhor = true;
+                }
+                if (qualidade_ok) break;
+            }
+            parcial = melhor;
+            info = melhor_info;
+            out.no_speech_prob = std::max(out.no_speech_prob, info.no_speech_prob);
+            // Idioma detectado na 1a janela COM fala vale pras demais
+            // (nao troca de idioma no meio do audio).
+            if (opts_janela.language.empty() && !info.pulada_no_speech) {
+                opts_janela.language = info.language;
+                out.language = info.language;
+                out.language_prob = info.language_prob;
+            } else if (out.language.empty()) {
+                out.language = info.language;
+                out.language_prob = info.language_prob;
+            } else if (out.language_prob == 0.0f) {
+                // idioma fixo pelo usuario: prob. do modelo p/ ele
+                out.language_prob = info.language_prob;
+            }
             if (!parcial.text.empty()) {
                 if (!out.text.empty() && out.text.back() != ' ' &&
                     parcial.text.front() != ' ')
@@ -282,6 +409,7 @@ public:
                               parcial.tokens.end());
             if (fim == a.samples.size()) break;
         }
+        if (out.language.empty()) out.language = multilingual_ ? "pt" : "en";
         // apara espaços das pontas
         size_t b = out.text.find_first_not_of(' ');
         size_t e = out.text.find_last_not_of(' ');
@@ -320,8 +448,13 @@ private:
             if (!i32(hp[i])) { err = "cabecalho truncado"; return false; }
         hp_ = {hp[0], hp[1], hp[2], hp[3], hp[4], hp[5],
                hp[6], hp[7], hp[8], hp[9], hp[10]};
-        if (hp_.n_vocab <= 0 || hp_.n_audio_state <= 0 || hp_.n_mels <= 0 ||
-            hp_.n_audio_layer <= 0 || hp_.n_text_layer <= 0 ||
+        // Todos os campos entram em divisao/alocacao depois: zero ou
+        // negativo em qualquer um e arquivo corrompido (n_audio_head=0
+        // derrubava com SIGFPE no modulo abaixo).
+        if (hp_.n_vocab <= 0 || hp_.n_audio_ctx <= 0 || hp_.n_audio_state <= 0 ||
+            hp_.n_audio_head <= 0 || hp_.n_audio_layer <= 0 ||
+            hp_.n_text_ctx <= 0 || hp_.n_text_state <= 0 ||
+            hp_.n_text_head <= 0 || hp_.n_text_layer <= 0 || hp_.n_mels <= 0 ||
             hp_.n_audio_state % hp_.n_audio_head != 0 ||
             hp_.n_text_state % hp_.n_text_head != 0) {
             err = "hparams do Whisper fora do esperado (arquivo corrompido?)";
@@ -341,6 +474,13 @@ private:
         int32_t n_vocab_file = 0;
         if (!i32(n_vocab_file) || n_vocab_file <= 0 || n_vocab_file > hp_.n_vocab) {
             err = "vocabulario inesperado no arquivo";
+            return false;
+        }
+        // Cada token ocupa ao menos 4 bytes (o len) no arquivo: contagem
+        // maior que isso e impossivel e o reserve() alocava dezenas de GB
+        // com um arquivo de poucos bytes.
+        if ((uint64_t)n_vocab_file > (data_.size() - o) / 4 + 1) {
+            err = "vocabulario maior que o arquivo (corrompido?)";
             return false;
         }
         vocab_.reserve(n_vocab_file);
@@ -374,6 +514,13 @@ private:
             if (!get_dequant(t.type)) {
                 err = "tensor '" + nome + "' com tipo " + ggml_type_name(t.type) +
                       " sem dequant neste build";
+                return false;
+            }
+            // t.n() pode passar de INT_MAX (dims hostis): o cast p/ int
+            // truncava e bytes virava 0/pequeno, aceitando tensor sem
+            // dados no arquivo (leitura fora do buffer no dequant).
+            if (t.n() <= 0 || t.n() > INT32_MAX) {
+                err = "tensor '" + nome + "' grande demais (corrompido?)";
                 return false;
             }
             size_t bytes = ggml_row_bytes(t.type, (int)t.n());
@@ -575,65 +722,71 @@ private:
         return true;
     }
 
-    // Decoder greedy de uma janela (<=30 s) com KV cache do
-    // self-attention e K/V de cross pré-computados por camada.
-    bool decode_janela(const EncodedAudio& enc, const TranscribeOptions& opts,
-                       double offset_s, TranscribeResult& out, std::string& err,
+    bool preparar_cross(const EncodedAudio& enc, CrossKV& cross, std::string& err) {
+        const int d = hp_.n_text_state, L = hp_.n_text_layer;
+        cross.tc = enc.n_frames;
+        cross.k.assign(L, {});
+        cross.v.assign(L, {});
+        for (int l = 0; l < L; ++l) {
+            std::string p = "decoder.blocks." + std::to_string(l) + ".";
+            if (!linear(enc.data, cross.tc, d, p + "cross_attn.key.weight", "",
+                        cross.k[l], err) ||
+                !linear(enc.data, cross.tc, d, p + "cross_attn.value.weight",
+                        p + "cross_attn.value.bias", cross.v[l], err))
+                return false;
+        }
+        return true;
+    }
+
+    // Estado do decoder token-a-token (KV cache do self-attention).
+    // Copiavel: e o que o beam search duplica por hipotese.
+    struct EstadoDecoder {
+        std::vector<std::vector<float>> kv_k, kv_v;  // por camada [pos x d]
+        int posicao = 0;
+    };
+
+    // Decoder de uma janela (<=30 s): greedy, amostragem com
+    // temperatura ou beam pequeno, conforme opts. O primeiro passo
+    // (so o <|sot|>) da de graca duas coisas que o Whisper original
+    // le dos mesmos logits: a distribuicao de idioma (deteccao de
+    // verdade no --idioma auto) e p(<|nospeech|>) (silencio nao vira
+    // "[MUSICA DE FUNDO]").
+    bool decode_janela(const EncodedAudio& enc, const CrossKV& cross,
+                       const TranscribeOptions& opts,
+                       double offset_s, double duracao_s,
+                       TranscribeResult& out, JanelaInfo& info,
+                       std::string& err,
                        const std::function<void(int32_t)>& on_token) {
         if (data_.empty()) { err = "modelo nao carregado"; return false; }
+        auto t0 = std::chrono::steady_clock::now();
+        info = JanelaInfo{};
         const int d = hp_.n_text_state, heads = hp_.n_text_head;
-        const int L = hp_.n_text_layer, Tc = enc.n_frames;
+        const int L = hp_.n_text_layer, Tc = cross.tc;
         const int eot = 50257, sot = 50258;
         const int translate_tok = multilingual_ ? 50358 : -1;
         const int transcribe_tok = multilingual_ ? 50359 : -1;
+        // <|nospeech|>: logo antes do <|notimestamps|> no multilíngue.
+        const int no_speech_tok = multilingual_ ? 50362 : -1;
         const int no_timestamps = multilingual_ ? 50363 : 50362;
         const int timestamp_begin = no_timestamps + 1;
+        const float limiar_no_speech = (float)env_double(
+            "LUNA_WHISPER_NOSPEECH_THOLD", opts.no_speech_threshold);
 
-        std::vector<int32_t> prompt;
-        prompt.push_back(sot);
-        std::string lang = opts.language.empty() ? "pt" : opts.language;
-        if (multilingual_) {
-            int lt = lang_token(lang);
-            if (lt < 0) { err = "idioma nao suportado: " + lang; return false; }
-            prompt.push_back(lt);
-            prompt.push_back(opts.translate ? translate_tok : transcribe_tok);
-        }
-        if (!opts.timestamps) prompt.push_back(no_timestamps);
-
-        // K/V de cross por camada.
-        std::vector<std::vector<float>> cross_k(L), cross_v(L);
-        for (int l = 0; l < L; ++l) {
-            std::string p = "decoder.blocks." + std::to_string(l) + ".";
-            if (!linear(enc.data, Tc, d, p + "cross_attn.key.weight", "",
-                        cross_k[l], err) ||
-                !linear(enc.data, Tc, d, p + "cross_attn.value.weight",
-                        p + "cross_attn.value.bias", cross_v[l], err))
-                return false;
-        }
-        // Embedding de token (tied) desquantizada linha a linha no uso;
-        // posicional f32 inteira (448x512, pequena).
         const Tensor* emb = tensor("decoder.token_embedding.weight");
         const Tensor* pos = tensor("decoder.positional_embedding");
         std::vector<float> posf = dequant_all(*pos);
         const size_t emb_row = ggml_row_bytes(emb->type, d);
         DequantFn emb_dq = get_dequant(emb->type);
 
-        // KV cache do self-attention por camada: [pos x d]
-        std::vector<std::vector<float>> kv_k(L), kv_v(L);
-        std::vector<int32_t> gerados;
-        std::vector<float> logprobs;
-        int max_tokens = std::min(opts.max_tokens, hp_.n_text_ctx - (int)prompt.size());
-        if (max_tokens <= 0) { err = "max_tokens pequeno demais pro prompt"; return false; }
-
-        auto passo = [&](int32_t token, int posicao,
+        auto passo = [&](int32_t token, EstadoDecoder& est,
                          std::vector<float>& logits) -> bool {
+            const int posicao = est.posicao++;
             std::vector<float> x(d);
             emb_dq(data_.data() + emb->offset + (size_t)token * emb_row,
                    x.data(), d);
             for (int i = 0; i < d; ++i) x[i] += posf[(size_t)posicao * d + i];
             for (int l = 0; l < L; ++l) {
                 std::string p = "decoder.blocks." + std::to_string(l) + ".";
-                // self-attention com KV cache
                 std::vector<float> h = x;
                 if (!layernorm(h, 1, d, p + "attn_ln", err)) return false;
                 std::vector<float> q, k1, v1, att, proj;
@@ -641,25 +794,23 @@ private:
                     !linear(h, 1, d, p + "attn.key.weight", "", k1, err) ||
                     !linear(h, 1, d, p + "attn.value.weight", p + "attn.value.bias", v1, err))
                     return false;
-                kv_k[l].insert(kv_k[l].end(), k1.begin(), k1.end());
-                kv_v[l].insert(kv_v[l].end(), v1.begin(), v1.end());
-                int Tk = (int)(kv_k[l].size() / (size_t)d);
-                atencao(q, 1, kv_k[l], kv_v[l], Tk, d, heads, false, att);
+                est.kv_k[l].insert(est.kv_k[l].end(), k1.begin(), k1.end());
+                est.kv_v[l].insert(est.kv_v[l].end(), v1.begin(), v1.end());
+                int Tk = (int)(est.kv_k[l].size() / (size_t)d);
+                atencao(q, 1, est.kv_k[l], est.kv_v[l], Tk, d, heads, false, att);
                 if (!linear(att, 1, d, p + "attn.out.weight", p + "attn.out.bias", proj, err))
                     return false;
                 for (int i = 0; i < d; ++i) x[i] += proj[i];
-                // cross-attention
                 h = x;
                 if (!layernorm(h, 1, d, p + "cross_attn_ln", err)) return false;
                 if (!linear(h, 1, d, p + "cross_attn.query.weight",
                             p + "cross_attn.query.bias", q, err))
                     return false;
-                atencao(q, 1, cross_k[l], cross_v[l], Tc, d, heads, false, att);
+                atencao(q, 1, cross.k[l], cross.v[l], Tc, d, heads, false, att);
                 if (!linear(att, 1, d, p + "cross_attn.out.weight",
                             p + "cross_attn.out.bias", proj, err))
                     return false;
                 for (int i = 0; i < d; ++i) x[i] += proj[i];
-                // MLP
                 h = x;
                 if (!layernorm(h, 1, d, p + "mlp_ln", err)) return false;
                 std::vector<float> m1, m2;
@@ -672,7 +823,6 @@ private:
                 for (int i = 0; i < d; ++i) x[i] += m2[i];
             }
             if (!layernorm(x, 1, d, "decoder.ln", err)) return false;
-            // logits = embedding amarrada x h
             logits.assign(hp_.n_vocab, 0.0f);
             global_pool().parallel_for(hp_.n_vocab, [&](int t) {
                 thread_local std::vector<float> linha;
@@ -684,21 +834,105 @@ private:
             return true;
         };
 
+        // ---- passo do <|sot|>: idioma + no_speech dos mesmos logits ----
+        EstadoDecoder estado;
+        estado.kv_k.assign(L, {});
+        estado.kv_v.assign(L, {});
         std::vector<float> logits;
-        int posicao = 0;
-        for (int32_t tok : prompt) {
-            if (!passo(tok, posicao++, logits)) return false;
+        if (!passo(sot, estado, logits)) return false;
+        std::string lang = opts.language;
+        if (multilingual_) {
+            // softmax restrito aos tokens de idioma (como o original)
+            float mx = -1e30f;
+            for (int i = 0; i < kNumLangs; ++i)
+                mx = std::max(mx, logits[50259 + i]);
+            double soma = 0.0;
+            for (int i = 0; i < kNumLangs; ++i)
+                soma += std::exp((double)logits[50259 + i] - mx);
+            double lse_lang = mx + std::log(soma);
+            int melhor_lang = 0;
+            for (int i = 1; i < kNumLangs; ++i)
+                if (logits[50259 + i] > logits[50259 + melhor_lang])
+                    melhor_lang = i;
+            if (lang.empty()) lang = kLangs[melhor_lang];
+            int lt = lang_token(lang);
+            if (lt < 0) { err = "idioma nao suportado: " + lang; return false; }
+            info.language_prob =
+                (float)std::exp((double)logits[lt] - lse_lang);
+            if (whisper_debug()) {
+                int top[3] = {0, 1, 2};
+                for (int i = 0; i < kNumLangs; ++i) {
+                    if (logits[50259 + i] > logits[50259 + top[0]]) {
+                        top[2] = top[1]; top[1] = top[0]; top[0] = i;
+                    } else if (i != top[0] &&
+                               logits[50259 + i] > logits[50259 + top[1]]) {
+                        top[2] = top[1]; top[1] = i;
+                    } else if (i != top[0] && i != top[1] &&
+                               logits[50259 + i] > logits[50259 + top[2]]) {
+                        top[2] = i;
+                    }
+                }
+                std::fprintf(stderr,
+                    "[whisper] idiomas: %s %.3f, %s %.3f, %s %.3f\n",
+                    kLangs[top[0]],
+                    std::exp((double)logits[50259 + top[0]] - lse_lang),
+                    kLangs[top[1]],
+                    std::exp((double)logits[50259 + top[1]] - lse_lang),
+                    kLangs[top[2]],
+                    std::exp((double)logits[50259 + top[2]] - lse_lang));
+            }
+            info.no_speech_prob = (float)std::exp(
+                (double)logits[no_speech_tok] - logsumexp(logits));
+        } else {
+            lang = "en";
+            info.language_prob = 1.0f;
         }
-        for (int passo_i = 0; passo_i < max_tokens; ++passo_i) {
-            // suprime especiais (exceto EOT e timestamps se pedidos)
+        info.language = lang;
+        out = TranscribeResult{};
+        out.language = lang;
+        out.language_prob = info.language_prob;
+        out.no_speech_prob = info.no_speech_prob;
+        // Acima do limiar: nem gera texto. Alem de economizar o
+        // decode, evita o pior caso medido: ruido com idioma auto
+        // detectado errado entrou em loop de 445 tokens (72 s de
+        // decode na VM) pra no fim ser descartado pelo mesmo limiar.
+        if (limiar_no_speech < 1.0f &&
+            info.no_speech_prob > limiar_no_speech) {
+            info.pulada_no_speech = true;
+            info.decode_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            return true;
+        }
+        // ---- resto do prompt ----
+        int prompt_len = 1;
+        if (multilingual_) {
+            if (!passo(lang_token(lang), estado, logits)) return false;
+            if (!passo(opts.translate ? translate_tok : transcribe_tok,
+                       estado, logits))
+                return false;
+            prompt_len += 2;
+        }
+        if (!opts.timestamps) {
+            if (!passo(no_timestamps, estado, logits)) return false;
+            ++prompt_len;
+        }
+        int max_tokens = std::min(opts.max_tokens,
+                                  hp_.n_text_ctx - prompt_len);
+        // Teto fisico por duracao: fala real nao passa de ~14
+        // tokens/s; sem isto um loop amostrado gerou 161 tokens pra
+        // 2,2 s de audio (21 s de decode na VM). 0 = sem teto extra.
+        if (duracao_s > 0.0)
+            max_tokens = std::min(max_tokens, 32 + (int)(14.0 * duracao_s));
+        if (max_tokens <= 0) { err = "max_tokens pequeno demais pro prompt"; return false; }
+
+        // Prepara logits p/ escolha: suprime especiais (exceto EOT e
+        // timestamps pedidos) e bloqueia fechar 8-grama repetido.
+        auto preparar = [&](std::vector<float>& lg,
+                            const std::vector<int32_t>& gerados) {
             for (int t = eot + 1; t < hp_.n_vocab; ++t) {
                 if (opts.timestamps && t >= timestamp_begin) continue;
-                logits[t] = -1e30f;
+                lg[t] = -1e30f;
             }
-            // Bloqueio de n-grama repetido (8 tokens): sem timestamps o
-            // greedy pode entrar em loop repetindo a última frase
-            // (medido no jfk.wav). Token que fecharia um 8-grama já
-            // gerado é suprimido nesta posição.
             if (gerados.size() >= 8) {
                 const int N = 8;
                 for (size_t ini = 0; ini + N <= gerados.size(); ++ini) {
@@ -709,34 +943,150 @@ private:
                             igual = false;
                             break;
                         }
-                    if (igual) logits[gerados[ini + N - 1]] = -1e30f;
+                    if (igual) lg[gerados[ini + N - 1]] = -1e30f;
                 }
             }
-            int melhor = 0;
-            for (int t = 1; t < hp_.n_vocab; ++t)
-                if (logits[t] > logits[melhor]) melhor = t;
-            // logprob do escolhido (softmax)
-            float mx = logits[melhor];
-            double soma = 0;
-            for (float v : logits) soma += std::exp((double)v - mx);
-            logprobs.push_back((float)-std::log(soma));  // log p(melhor)
-            if (melhor == eot) break;
-            gerados.push_back(melhor);
-            if (on_token) on_token(melhor);
-            if (posicao >= hp_.n_text_ctx) break;
-            if (!passo(melhor, posicao++, logits)) return false;
+        };
+
+        struct Hipotese {
+            EstadoDecoder est;
+            std::vector<int32_t> gerados;
+            std::vector<float> logprobs;
+            double soma_lp = 0.0;
+            std::vector<float> logits;  // logits do proximo token
+        };
+        std::vector<int32_t> gerados;
+        std::vector<float> logprobs;
+
+        if (opts.beam_size <= 1) {
+            // greedy (temp 0) ou amostragem (temp > 0, semente fixa
+            // p/ ser reproduzivel; LUNA_WHISPER_SEED muda)
+            std::mt19937 rng((uint32_t)env_double("LUNA_WHISPER_SEED", 1234));
+            Hipotese h;
+            h.est = std::move(estado);
+            h.logits = logits;
+            for (int passo_i = 0; passo_i < max_tokens; ++passo_i) {
+                preparar(h.logits, h.gerados);
+                double lse = logsumexp(h.logits);
+                int escolhido = 0;
+                if (opts.temperature > 0.0f) {
+                    float mx = -1e30f;
+                    for (float v : h.logits) mx = std::max(mx, v);
+                    double soma = 0.0;
+                    for (float v : h.logits)
+                        soma += std::exp(((double)v - mx) / opts.temperature);
+                    std::uniform_real_distribution<double> uni(0.0, soma);
+                    double alvo = uni(rng), acc = 0.0;
+                    escolhido = hp_.n_vocab - 1;
+                    for (int t = 0; t < hp_.n_vocab; ++t) {
+                        acc += std::exp(((double)h.logits[t] - mx) /
+                                        opts.temperature);
+                        if (acc >= alvo) { escolhido = t; break; }
+                    }
+                } else {
+                    for (int t = 1; t < hp_.n_vocab; ++t)
+                        if (h.logits[t] > h.logits[escolhido]) escolhido = t;
+                }
+                float lp = (float)((double)h.logits[escolhido] - lse);
+                if (escolhido == eot) break;
+                h.gerados.push_back(escolhido);
+                h.logprobs.push_back(lp);
+                if (on_token) on_token(escolhido);
+                if (h.est.posicao >= hp_.n_text_ctx) break;
+                if (!passo(escolhido, h.est, h.logits)) return false;
+            }
+            gerados = h.gerados;
+            logprobs = h.logprobs;
+        } else {
+            // Beam pequeno: cada hipotese carrega seu KV cache
+            // (copia barata: 6 camadas x pos x 512 floats) e paga um
+            // passo de decoder por token — custo ~beam x o greedy.
+            // Score com penalidade de comprimento alpha=0.6.
+            const int beam = opts.beam_size;
+            auto score = [](const Hipotese& h) {
+                double n = std::max<size_t>(1, h.gerados.size());
+                return h.soma_lp / std::pow(n, 0.6);
+            };
+            std::vector<Hipotese> ativas, terminadas;
+            Hipotese inicial;
+            inicial.est = std::move(estado);
+            inicial.logits = logits;
+            ativas.push_back(std::move(inicial));
+            for (int passo_i = 0; passo_i < max_tokens && !ativas.empty();
+                 ++passo_i) {
+                struct Cand { double score; int hip; int32_t tok; float lp; };
+                std::vector<Cand> cands;
+                for (int hi = 0; hi < (int)ativas.size(); ++hi) {
+                    std::vector<float> lg = ativas[hi].logits;
+                    preparar(lg, ativas[hi].gerados);
+                    double lse = logsumexp(lg);
+                    std::vector<char> usado(hp_.n_vocab, 0);
+                    for (int b = 0; b < beam; ++b) {
+                        int melhor = -1;
+                        for (int t = 0; t < hp_.n_vocab; ++t)
+                            if (!usado[t] &&
+                                (melhor < 0 || lg[t] > lg[melhor]))
+                                melhor = t;
+                        usado[melhor] = 1;
+                        float lp = (float)((double)lg[melhor] - lse);
+                        double n = (double)ativas[hi].gerados.size() + 1.0;
+                        cands.push_back({(ativas[hi].soma_lp + lp) /
+                                             std::pow(n, 0.6),
+                                         hi, melhor, lp});
+                    }
+                }
+                std::sort(cands.begin(), cands.end(),
+                          [](const Cand& a, const Cand& b) {
+                              return a.score > b.score;
+                          });
+                std::vector<Hipotese> proximas;
+                for (const Cand& c : cands) {
+                    if ((int)proximas.size() >= beam) break;
+                    Hipotese h = ativas[c.hip];  // copia KV cache
+                    h.soma_lp += c.lp;
+                    if (c.tok == eot) {
+                        terminadas.push_back(std::move(h));
+                        continue;
+                    }
+                    h.gerados.push_back(c.tok);
+                    h.logprobs.push_back(c.lp);
+                    if (h.est.posicao < hp_.n_text_ctx) {
+                        if (!passo(c.tok, h.est, h.logits)) return false;
+                        proximas.push_back(std::move(h));
+                    } else {
+                        terminadas.push_back(std::move(h));
+                    }
+                }
+                ativas = std::move(proximas);
+                if ((int)terminadas.size() >= beam) break;
+            }
+            const std::vector<Hipotese>& fonte =
+                terminadas.empty() ? ativas : terminadas;
+            if (!fonte.empty()) {
+                const Hipotese* melhor = &fonte[0];
+                for (const Hipotese& h : fonte)
+                    if (score(h) > score(*melhor)) melhor = &h;
+                gerados = melhor->gerados;
+                logprobs = melhor->logprobs;
+            }
         }
 
-        out = TranscribeResult{};
-        out.language = lang;
+        info.tokens_gerados = (int)gerados.size();
         out.tokens = gerados;
         // Monta texto/segmentos: timestamp token = 0.02 s por unidade.
         Segment seg;
         seg.t0_s = offset_s;
         seg.t1_s = offset_s + Tc * 0.02;
         bool seg_aberto = false;
-        double soma_lp = 0;
-        int n_lp = 0;
+        double soma_lp_seg = 0.0, soma_lp_total = 0.0;
+        int n_lp_seg = 0, n_lp_total = 0;
+        auto fechar_seg = [&]() {
+            if (n_lp_seg) seg.avg_logprob = (float)(soma_lp_seg / n_lp_seg);
+            seg.no_speech_prob = info.no_speech_prob;
+            out.segments.push_back(seg);
+            soma_lp_seg = 0.0;
+            n_lp_seg = 0;
+        };
         for (size_t i = 0; i < gerados.size(); ++i) {
             int32_t tok = gerados[i];
             if (tok >= timestamp_begin) {
@@ -747,7 +1097,7 @@ private:
                     seg_aberto = true;
                 } else {
                     seg.t1_s = tempo;
-                    if (!seg.text.empty()) out.segments.push_back(seg);
+                    if (!seg.text.empty()) fechar_seg();
                     seg = Segment{};
                     seg.t0_s = tempo;
                     seg_aberto = true;
@@ -757,20 +1107,37 @@ private:
             if (tok >= 0 && tok < (int32_t)vocab_.size()) {
                 seg.text += vocab_[tok];
                 seg.tokens.push_back(tok);
-                if (i < logprobs.size()) { soma_lp += logprobs[i]; ++n_lp; }
+                if (i < logprobs.size()) {
+                    soma_lp_seg += logprobs[i]; ++n_lp_seg;
+                    soma_lp_total += logprobs[i]; ++n_lp_total;
+                }
             }
         }
         if (seg_aberto && !seg.text.empty()) {
             if (seg.t1_s <= seg.t0_s) seg.t1_s = offset_s + Tc * 0.02;
-            out.segments.push_back(seg);
+            fechar_seg();
         }
-        if (out.segments.empty() && !seg.text.empty()) out.segments.push_back(seg);
-        for (auto& s : out.segments) {
-            out.text += s.text;
-            if (n_lp) s.avg_logprob = (float)(soma_lp / n_lp);
+        if (out.segments.empty() && !seg.text.empty()) fechar_seg();
+        for (auto& sg : out.segments) out.text += sg.text;
+        info.avg_logprob = n_lp_total ? (float)(soma_lp_total / n_lp_total) : 0.0f;
+        info.compression_ratio = razao_compressao(out.text);
+        for (auto& sg : out.segments)
+            sg.compression_ratio = info.compression_ratio;
+        // Rede de seguranca (o corte principal e antes do decode):
+        // se mesmo assim decodificou acima do limiar, descarta.
+        if (limiar_no_speech < 1.0f &&
+            info.no_speech_prob > limiar_no_speech) {
+            info.pulada_no_speech = true;
+            out.text.clear();
+            out.segments.clear();
+            out.tokens.clear();
         }
+        info.decode_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        (void)enc;
         return true;
     }
+
 };
 
 }  // namespace

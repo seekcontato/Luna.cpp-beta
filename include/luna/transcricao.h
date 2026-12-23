@@ -135,6 +135,25 @@ struct TranscribeOptions {
     float temperature = 0.0f;      // 0 = greedy determinístico
     int threads = 0;               // 0 = padrão do backend
     std::string prompt;            // prompt inicial opcional (contexto/vocabulário)
+    // Janela com prob. de não-fala (token <|nospeech|> do Whisper)
+    // acima disto é descartada como silêncio/ruído em vez de virar
+    // "[MÚSICA DE FUNDO]" inventado. 1.0 = desligado. Padrão 0.6,
+    // o mesmo do Whisper original.
+    float no_speech_threshold = 0.6f;
+    // Qualidade mínima aceita sem retry: abaixo disto (logprob médio
+    // dos tokens) ou com compressão acima do teto, o backend pode
+    // repetir a janela com temperatura maior (fallback), se ligado.
+    float logprob_threshold = -1.0f;
+    float compression_ratio_threshold = 2.4f;
+    bool temperature_fallback = true;  // retry 0.2/0.4/0.6 se qualidade ruim
+    // Portão de energia: janela com RMS E pico abaixo destes dBFS é
+    // silêncio digital (mic mudo/arquivo vazio) e nem roda o encoder.
+    // Limiar bem baixo de propósito: o frontend mel do Whisper é
+    // relativo ao máximo, então fala limpa a -68 dBFS ainda
+    // transcreve (medido) — energia NÃO separa fala fraca de ruído;
+    // quem separa é o no_speech. -200 = desligado.
+    float vad_rms_db = -75.0f;
+    float vad_peak_db = -65.0f;
 };
 
 // Valida as opções antes de qualquer backend rodar. Devolve "" se
@@ -148,15 +167,32 @@ struct Segment {
     std::vector<int32_t> tokens;   // tokens do decoder que geraram o texto
     float avg_logprob = 0.0f;      // confiança média (0 = backend não informa)
     float no_speech_prob = 0.0f;   // prob. de não ser fala (0 = não informa)
+    float compression_ratio = 0.0f;  // repetição do texto (0 = não informa)
 };
 
 struct TranscribeResult {
     std::string text;              // transcrição completa
     std::string language;          // idioma usado/detectado ("pt", ...)
+    float language_prob = 0.0f;    // prob. do idioma (0 = não informado/fixo)
+    float no_speech_prob = 0.0f;   // maior prob. de não-fala entre as janelas
     std::vector<Segment> segments;
     std::vector<int32_t> tokens;   // todos os tokens gerados, em ordem
     bool synthetic = false;        // true SÓ no backend sintético de teste
 };
+
+// Energia do áudio em dBFS (0 = fundo de escala). Vazio/silêncio
+// digital devolve -200. Usado pelo portão de silêncio e p/ diagnóstico.
+struct AudioEnergy {
+    double rms_db = -200.0;
+    double peak_db = -200.0;
+};
+AudioEnergy energia_audio(const AudioBuffer& a);
+
+// Razão de compressão do texto (bytes / bytes comprimidos, estimativa
+// LZ77 própria, sem zlib): texto repetitivo/loop do decoder passa de
+// ~2.4, texto normal fica bem abaixo. É o sinal que o Whisper
+// original usa pra disparar o fallback de temperatura.
+float razao_compressao(const std::string& texto);
 
 // Saída do encoder: a fronteira encoder -> decoder. Um backend pode
 // expor só transcribe(), mas a interface pede as duas metades

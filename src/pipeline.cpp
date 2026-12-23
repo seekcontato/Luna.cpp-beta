@@ -161,13 +161,31 @@ CabecalhoImagem ler_cabecalho_imagem(const std::string& caminho) {
             if (sof && seg >= 7) {
                 c.altura = ((int)b[i + 5] << 8) | b[i + 6];
                 c.largura = ((int)b[i + 7] << 8) | b[i + 8];
+                if (m == 0xC2) {  // SOF2 = progressivo: decoder recusa
+                    c.formato = "JPEG progressivo";
+                    c.aviso = "foto em JPEG progressivo: a visao nao decodifica; "
+                              "converta pra PNG ou JPEG baseline antes";
+                }
                 break;
             }
             if (seg < 2) break;
             i += 2 + seg;
         }
+        if (c.largura == 0 && c.aviso.empty())
+            c.aviso = "JPEG sem dimensoes legiveis no cabecalho (corrompido?): "
+                      "converta pra PNG ou JPEG baseline antes";
         return c;
     }
+    // WebP: RIFF....WEBP — reconhecido p/ avisar, nao decodificado.
+    if (b.size() >= 12 && std::memcmp(b.data(), "RIFF", 4) == 0 &&
+        std::memcmp(b.data() + 8, "WEBP", 4) == 0) {
+        c.formato = "WebP";
+        c.aviso = "foto em WebP: a visao nao decodifica; converta pra PNG "
+                  "ou JPEG baseline antes";
+        return c;
+    }
+    c.aviso = "formato de imagem nao reconhecido (corrompido ou nao "
+              "suportado): use PNG, JPEG baseline, BMP ou PPM";
     return c;  // formato desconhecido, dimensões 0 — honesto, sem chutar
 }
 

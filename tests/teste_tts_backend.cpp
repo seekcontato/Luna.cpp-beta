@@ -4,6 +4,7 @@
 #include "luna/tts_neural.h"
 #include "luna/fonemas_piper.h"
 #include "luna/tts_pos.h"
+#include "luna/trechos_fala.h"
 
 #include <cmath>
 #include <cstdio>
@@ -101,8 +102,23 @@ int main() {
     CHECA(texto_para_ipa_piper("Oi, mundo!") == "ˈoɪ, mˈũndʊ!",
           "fonemas piper: oi mundo (ancora espeak)");
     CHECA(texto_para_ipa_piper("Olá Sergio, eu sou a Luna.") ==
-              "olˈa sˈeɾʒiʊ, ˈeʊ sˈoʊ ɐ lˈunɐ.",
-          "fonemas piper: frase de prova 1 igual ao Python");
+              "olˈa sˈɛɾʒiʊ, ˈeʊ sˈoʊ ɐ lˈunɐ.",
+          "fonemas piper: frase de prova 1 (Sergio com e aberto, medido)");
+    // Chunking: frases curtas juntam, abreviatura/decimal nao cortam.
+    CHECA(luna::tts::dividir_em_trechos("Oi. Tudo bem?").size() == 1,
+          "trechos: frases curtas vizinhas juntam");
+    CHECA(luna::tts::dividir_em_trechos(
+              "O Sr. Silva chegou às 14:30, trouxeram o relatório etc. e foram embora.")
+                  .size() == 1,
+          "trechos: abreviatura nao corta");
+    {
+        auto tr = luna::tts::dividir_em_trechos(
+            "Olá Sergio, eu sou a Luna. Hoje está fazendo um dia muito bonito e eu "
+            "queria te contar uma coisa importante sobre o projeto. Você quer ouvir "
+            "agora ou depois do café?");
+        CHECA(tr.size() >= 2 && tr[0].pausa_ms_depois > 0,
+              "trechos: paragrafo quebra com pausa entre frases");
+    }
     CHECA(texto_para_ipa_piper("Hoje está fazendo um dia muito bonito.") ==
               "ˈoʒi estˈa fɐzˈẽndʊ ũn dʒˈiɐ mˈũɪ̃tʊ bonˈitʊ.",
           "fonemas piper: frase de prova 2 igual ao Python");

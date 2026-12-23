@@ -3,7 +3,7 @@
 // Lê o formato oficial ggml-base-q5_1.bin (magic "ggml", NÃO GGUF):
 // header/hparams, filtros mel do próprio arquivo, vocabulário BPE e
 // tensores (f32/f16/q5_1 e demais tipos com dequant no quant.cpp).
-// Encoder conv+transformer, decoder greedy com cross-attention e
+// Encoder conv+transformer, decoder greedy/beam com cross-attention e
 // KV cache do self-attention. Sem dependência externa.
 #include "luna/transcricao.h"
 #include <memory>

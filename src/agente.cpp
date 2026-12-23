@@ -26,8 +26,17 @@ static bool componente_sensivel(const std::string& nome_bruto){
   std::string nome;
   for(unsigned char ch:nome_bruto) nome+=(char)std::tolower(ch);
   if(nome.size()>1 && nome[0]=='.') return true; // oculto (.ssh, .env, .git)
-  for(const char* p:{"token","secret","segredo","password","senha","credential","id_rsa","id_ed25519",".pem",".key"})
+  for(const char* p:{"token","secret","segredo","password","passwd","senha",
+                     "credential","credencia","chave","api_key","apikey",
+                     "cookie","bearer","privad","id_rsa","id_ed25519",
+                     ".pem",".key",".p12",".pfx"})
     if(nome.find(p)!=std::string::npos) return true;
+  // "auth" como palavra/componente (auth.json, meu-auth.txt), sem
+  // bloquear "author.txt" por substring.
+  if(nome=="auth" || nome.rfind("auth.",0)==0 || nome.rfind("auth_",0)==0 ||
+     nome.rfind("auth-",0)==0 || nome.find("_auth")!=std::string::npos ||
+     nome.find("-auth")!=std::string::npos || nome.find(".auth")!=std::string::npos)
+    return true;
   return false;
 }
 static bool caminho_sensivel(const fs::path& base,const fs::path& alvo){
@@ -69,18 +78,91 @@ bool resposta_aprovacao(const std::string& linha){
   return r=="s" || r=="sim" || r=="y" || r=="yes";
 }
 
+static bool nome_ferramenta_conhecido(const std::string& n){
+  for(const char* k:{"listar","ler","buscar","hora","notas","lembrar","esquecer"})
+    if(n==k) return true;
+  return false;
+}
+// Limpa argumento de arquivo/termo: aspas/backticks em volta e ./ inicial
+// sao enfeite do modelo pequeno, nao parte do caminho.
+static std::string limpar_argumento(std::string a){
+  a=trim(a);
+  while(a.size()>=2 && ((a.front()=='"'&&a.back()=='"') ||
+        (a.front()=='\''&&a.back()=='\'') || (a.front()=='`'&&a.back()=='`')))
+    a=trim(a.substr(1,a.size()-2));
+  if(a.rfind("./",0)==0) a=a.substr(2);
+  return a;
+}
+// "nome:arg" ou "nome arg" ou nome puro (so listar/hora/notas, que nao
+// precisam de argumento) -> chamada, SE o nome for conhecido. Nome
+// inventado vira "nao achou" (o loop pode tentar de novo) em vez de
+// erro de executor que o modelo pequeno nao sabe corrigir. A sandbox
+// continua recusando o que escapar, parse tolerante nao afrouxa isso.
+static bool interpretar_chamada(const std::string& dentro_bruto,ChamadaFerramenta& c,bool estrito=false){
+  std::string dentro=trim(dentro_bruto);
+  // markdown em volta: **ler:nota.txt**
+  while(dentro.size()>2 && dentro.front()=='*' && dentro.back()=='*')
+    dentro=trim(dentro.substr(1,dentro.size()-2));
+  if(dentro.empty()) return false;
+  auto p=dentro.find(':');
+  std::string nome,arg;
+  if(p!=std::string::npos){ nome=minusculas(trim(dentro.substr(0,p))); arg=trim(dentro.substr(p+1)); }
+  else {
+    size_t sp=dentro.find_first_of(" \t");
+    if(sp==std::string::npos){ nome=minusculas(dentro); }
+    else { nome=minusculas(trim(dentro.substr(0,sp))); arg=trim(dentro.substr(sp+1)); }
+  }
+  if(!nome_ferramenta_conhecido(nome)) return false;
+  // Forma curta sem tag e sem ':': so nome puro sem argumento ou
+  // ler/buscar + um token — "hora de dormir" e conversa, nao chamada.
+  if(estrito && p==std::string::npos && !arg.empty() &&
+     !((nome=="ler"||nome=="buscar") &&
+       arg.find_first_of(" \t")==std::string::npos))
+    return false;
+  if(arg.empty() && nome!="listar" && nome!="hora" && nome!="notas" && p==std::string::npos)
+    return false;  // "ler" puro sem arquivo nao e chamada
+  c.achou=true; c.nome=nome; c.argumento=limpar_argumento(arg);
+  return true;
+}
+
 ChamadaFerramenta parse_ferramenta(const std::string& t){
-  ChamadaFerramenta c; auto i=t.find("<ferramenta>");
-  if(i==std::string::npos){ // modelo pequeno as vezes responde so "ler:nota.txt"
+  ChamadaFerramenta c;
+  std::string baixo=minusculas(t);
+  // Tag completa ou com espacos: <ferramenta>...</ferramenta>,
+  // < ferramenta >... ; sem fechar (corte por max_tokens) aceita ate o
+  // fim da linha em vez de descartar tudo.
+  for(const char* abre:{"<ferramenta>","< ferramenta >","<ferramenta >","< ferramenta>"}){
+    auto i=baixo.find(abre);
+    if(i==std::string::npos) continue;
+    size_t ini=i+std::string(abre).size();
+    auto j=baixo.find("</ferramenta>",ini);
+    if(j==std::string::npos) j=baixo.find("</ ferramenta >",ini);
+    std::string dentro;
+    if(j!=std::string::npos) dentro=t.substr(ini,j-ini);
+    else {
+      size_t fim_linha=t.find('\n',ini);
+      dentro=t.substr(ini,(fim_linha==std::string::npos?t.size():fim_linha)-ini);
+    }
+    if(interpretar_chamada(dentro,c)) return c;
+    return ChamadaFerramenta{};
+  }
+  // Tag sem o '<' inicial, saida real do 0.5B: "ferramenta:listar:</ferramenta>"
+  {
     std::string linha=trim(t.substr(0,t.find('\n')));
-    for(const char* n:{"listar","ler","buscar","hora","notas","lembrar","esquecer"}){ std::string pre=std::string(n)+":";
-      if(linha.rfind(pre,0)==0){ c.achou=true; c.nome=n; c.argumento=trim(linha.substr(pre.size())); return c; } }
-    return c; }
-  auto j=t.find("</ferramenta>",i); if(j==std::string::npos) return c;
-  std::string dentro=trim(t.substr(i+12,j-(i+12))); auto p=dentro.find(':');
-  c.nome=minusculas(trim(p==std::string::npos?dentro:dentro.substr(0,p)));
-  c.argumento=p==std::string::npos?"":trim(dentro.substr(p+1));
-  c.achou=!c.nome.empty(); return c;
+    std::string lb=minusculas(linha);
+    if(lb.rfind("ferramenta:",0)==0){
+      std::string dentro=linha.substr(11);
+      auto j=minusculas(dentro).find("</ferramenta>");
+      if(j!=std::string::npos) dentro=dentro.substr(0,j);
+      if(interpretar_chamada(dentro,c)) return c;
+      return ChamadaFerramenta{};
+    }
+  }
+  // Forma curta na 1a linha, case-insensitive: "Ler:nota.txt", e nome
+  // puro sem ':' p/ quem nao precisa de argumento: "listar", "hora".
+  std::string linha=trim(t.substr(0,t.find('\n')));
+  interpretar_chamada(linha,c,true);
+  return c;
 }
 
 // Resolve symlinks do trecho que existe (o resto, ainda inexistente, entra
@@ -283,6 +365,10 @@ std::string executar_ferramenta_aprovada(const std::string& pasta_base,const std
     fs::path f=caminho_seguro(base,arg);
     if(f.empty()) return "erro: caminho fora da pasta permitida";
     if(caminho_sensivel(base,f)) return "erro: arquivo oculto/sensivel recusado";
+    // Hardlink dentro da base p/ inode de fora nao e symlink e passava:
+    // ler/buscar entregavam o conteudo externo (notas ja recusavam).
+    if(fs::exists(fs::symlink_status(f,ec)) && fs::hard_link_count(f,ec)>1)
+      return "erro: arquivo com mais de um nome (hardlink) recusado";
     // So o comeco (64 KB) e so arquivo comum: .gguf gigante nao estoura
     // a memoria e FIFO/dispositivo nao trava o agente.
     std::string conteudo,erro; bool truncado=false;
@@ -304,6 +390,7 @@ std::string executar_ferramenta_aprovada(const std::string& pasta_base,const std
         continue;
       }
       if(it->is_symlink(ec)) continue; // link nao e seguido (sandbox)
+      if(fs::hard_link_count(it->path(),ec)>1) continue; // hardlink p/ fora
       if(!it->is_regular_file(ec)) continue;
       if(++visitados>2000){ teto=true; break; }
       if(it->file_size(ec)>512*1024) continue;
@@ -378,8 +465,21 @@ std::string erro_pasta_agente(const std::string& pasta){
   fs::path canon=resolver(expandida);
   if(canon==resolver("/"))
     return "pasta-base do agente nao pode ser a raiz do sistema; use uma pasta dedicada";
-  if(const char* home=std::getenv("HOME"); home && *home && canon==resolver(home))
-    return "pasta-base do agente nao pode ser a home inteira; use uma pasta dedicada (ex: ~/luna-agente)";
+  std::string cs=canon.string();
+  for(const char* sys:{"/etc","/proc","/sys","/dev"})
+    if(cs==sys || cs.rfind(std::string(sys)+"/",0)==0)
+      return "pasta-base do agente nao pode ser pasta do sistema ("+cs+"); use uma pasta dedicada (ex: ~/luna-agente)";
+  if(const char* home=std::getenv("HOME"); home && *home){
+    std::string hs=resolver(home).string();
+    if(canon==resolver(home))
+      return "pasta-base do agente nao pode ser a home inteira; use uma pasta dedicada (ex: ~/luna-agente)";
+    // Ancestral da home (/home, /data, ...) expoe a casa inteira.
+    if(hs.size()>cs.size() && hs.compare(0,cs.size(),cs)==0 && hs[cs.size()]=='/')
+      return "pasta-base do agente nao pode ser ancestral da home ("+cs+"); use uma pasta dedicada (ex: ~/luna-agente)";
+  }
+  for(const auto& parte:canon){ std::string comp=parte.string();
+    if(comp!="/" && componente_sensivel(comp))
+      return "pasta-base do agente e pasta oculta/sensivel ("+cs+"); use uma pasta dedicada (ex: ~/luna-agente)"; }
   return "";
 }
 std::string expandir_home(const std::string& pasta){

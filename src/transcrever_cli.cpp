@@ -8,7 +8,7 @@
 //   0  transcreveu (hoje: só com --sintetico, marcado como tal)
 //   1  erro de uso (argumentos)
 //   2  arquivo inválido (áudio/modelo não lê, formato errado)
-//   3  arquitetura reconhecida mas SEM backend (ex.: whisper hoje)
+//   3  arquitetura reconhecida mas SEM backend (whisper ggml TEM backend)
 //      ou arquitetura que não é de transcrição — recusa com motivo,
 //      nunca inventa texto.
 //   4  opções inválidas / backend recusou a carga
@@ -16,6 +16,7 @@
 #include "luna/models.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -36,6 +37,9 @@ void usage(const char* p) {
         "  --sem-tempos         nao pedir timestamps por segmento\n"
         "  --max-tokens N       teto de tokens do decoder (padrao 448)\n"
         "  --beam N             largura do beam (padrao 1 = greedy, o certo p/ A32)\n"
+        "  --temperatura F      amostragem (padrao 0 = greedy; sem fallback se > 0)\n"
+        "  --sem-fallback       nao repetir com temperatura se a qualidade ficar ruim\n"
+        "  --limiar-silencio F  prob. de nao-fala p/ descartar a janela (padrao 0.6; 1 = desligado)\n"
         "  --json               saida em JSON (texto, idioma, segmentos com tempos)\n"
         "  --inspecionar        so sonda o modelo e mostra o diagnostico (nao transcreve)\n"
         "  --sintetico          backend sintetico de teste (sem modelo; saida marcada)\n"
@@ -43,7 +47,8 @@ void usage(const char* p) {
         "Audio: WAV PCM/float, qualquer taxa/canais (vira mono 16 kHz aqui).\n"
         "mp3/ogg/m4a ainda nao: converta antes (ffmpeg -i in -ar 16000 -ac 1 out.wav).\n"
         "Backend Whisper real: le o .bin oficial do whisper.cpp e transcreve\n"
-        "com encoder+decoder greedy (janelas de 30 s). GGUF de terceiros: recusado.\n",
+        "com encoder+decoder (greedy/beam/amostragem, janelas de 30 s, deteccao\n"
+        "de idioma e de silencio). GGUF de terceiros: recusado.\n",
         p, p);
 }
 
@@ -66,13 +71,18 @@ std::string json_escape(const std::string& s) {
 
 void imprimir_resultado(const TranscribeResult& r, bool json, bool tempos) {
     if (json) {
-        std::printf("{\"texto\":\"%s\",\"idioma\":\"%s\",\"sintetico\":%s,\"segmentos\":[",
+        std::printf("{\"texto\":\"%s\",\"idioma\":\"%s\",\"idioma_prob\":%.3f,"
+                    "\"no_speech_prob\":%.4f,\"sintetico\":%s,\"segmentos\":[",
                     json_escape(r.text).c_str(), json_escape(r.language).c_str(),
+                    r.language_prob, r.no_speech_prob,
                     r.synthetic ? "true" : "false");
         for (size_t i = 0; i < r.segments.size(); ++i) {
             const Segment& s = r.segments[i];
-            std::printf("%s{\"inicio_s\":%.2f,\"fim_s\":%.2f,\"texto\":\"%s\"}",
-                        i ? "," : "", s.t0_s, s.t1_s, json_escape(s.text).c_str());
+            std::printf("%s{\"inicio_s\":%.2f,\"fim_s\":%.2f,\"texto\":\"%s\","
+                        "\"avg_logprob\":%.3f,\"no_speech_prob\":%.4f,"
+                        "\"compressao\":%.2f}",
+                        i ? "," : "", s.t0_s, s.t1_s, json_escape(s.text).c_str(),
+                        s.avg_logprob, s.no_speech_prob, s.compression_ratio);
         }
         std::printf("]}\n");
         return;
@@ -157,6 +167,9 @@ int cmd_transcrever(int argc, char** argv) {
         else if (a == "--sem-tempos") opts.timestamps = false;
         else if (a == "--max-tokens") { std::string v = precisa_valor("--max-tokens"); if (v.empty()) return 1; opts.max_tokens = std::atoi(v.c_str()); }
         else if (a == "--beam") { std::string v = precisa_valor("--beam"); if (v.empty()) return 1; opts.beam_size = std::atoi(v.c_str()); }
+        else if (a == "--temperatura") { std::string v = precisa_valor("--temperatura"); if (v.empty()) return 1; opts.temperature = (float)std::atof(v.c_str()); }
+        else if (a == "--sem-fallback") opts.temperature_fallback = false;
+        else if (a == "--limiar-silencio") { std::string v = precisa_valor("--limiar-silencio"); if (v.empty()) return 1; opts.no_speech_threshold = (float)std::atof(v.c_str()); }
         else if (a == "--json") json = true;
         else if (a == "--inspecionar") inspecionar_flag = true;
         else if (a == "--sintetico") sintetico = true;

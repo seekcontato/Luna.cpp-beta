@@ -341,7 +341,61 @@ std::string validar_opcoes(const TranscribeOptions& o) {
         return "beam_size > 1 com temperature > 0 nao faz sentido (escolha um dos dois)";
     if (o.threads < 0 || o.threads > 64)
         return "threads fora do intervalo (0..64)";
+    if (o.no_speech_threshold < 0.0f || o.no_speech_threshold > 1.0f)
+        return "no_speech_threshold fora do intervalo (0..1); 1 = desligado";
+    if (o.logprob_threshold < -10.0f || o.logprob_threshold > 0.0f)
+        return "logprob_threshold fora do intervalo (-10..0)";
+    if (o.compression_ratio_threshold < 1.0f ||
+        o.compression_ratio_threshold > 10.0f)
+        return "compression_ratio_threshold fora do intervalo (1..10)";
+    if (o.vad_rms_db < -200.0f || o.vad_rms_db > 0.0f ||
+        o.vad_peak_db < -200.0f || o.vad_peak_db > 0.0f)
+        return "limiares de energia (vad) fora do intervalo (-200..0 dBFS)";
     return std::string();
+}
+
+AudioEnergy energia_audio(const AudioBuffer& a) {
+    AudioEnergy e;
+    if (a.samples.empty()) return e;
+    double soma = 0.0, pico = 0.0;
+    for (float s : a.samples) {
+        soma += (double)s * s;
+        pico = std::max(pico, (double)std::fabs(s));
+    }
+    double rms = std::sqrt(soma / (double)a.samples.size());
+    if (rms > 0.0) e.rms_db = 20.0 * std::log10(rms);
+    if (pico > 0.0) e.peak_db = 20.0 * std::log10(pico);
+    return e;
+}
+
+float razao_compressao(const std::string& texto) {
+    // Estimativa LZ77 gulosa do tamanho comprimido: literal custa
+    // 1 byte; casamento (offset,comprimento) custa 2 bytes e cobre
+    // >= 3 bytes. Não é gzip, mas separa loop repetitivo de texto
+    // normal na mesma escala prática do limiar 2.4 do Whisper.
+    const size_t n = texto.size();
+    if (n < 8) return 1.0f;
+    size_t comprimido = 0, i = 0;
+    while (i < n) {
+        size_t melhor = 0;
+        size_t ini_busca = i > 4096 ? i - 4096 : 0;
+        for (size_t j = ini_busca; j < i; ++j) {
+            size_t len = 0;
+            while (i + len < n && len < 258 &&
+                   texto[j + len] == texto[i + len])
+                ++len;
+            if (len > melhor) melhor = len;
+            if (melhor >= 258) break;
+        }
+        if (melhor >= 3) {
+            comprimido += 2;
+            i += melhor;
+        } else {
+            comprimido += 1;
+            ++i;
+        }
+    }
+    return comprimido ? (float)n / (float)comprimido : 1.0f;
 }
 
 // ====================== registro de arquiteturas ===========================

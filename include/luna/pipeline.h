@@ -45,13 +45,17 @@ struct Etapa {
     std::string detalhe;  // pt-BR, honesto sobre limites
     uint64_t bytes_saida = 0;
     std::string fnv1a64;  // hash não-criptográfico da saída (hex), "" se não há
+    std::string modelo;   // modelo/binário que rodou nesta etapa ("" = nenhum)
 };
 
 struct CabecalhoImagem {
     bool existe = false;
     uint64_t bytes = 0;
-    std::string formato = "desconhecido";  // PPM/PNG/JPEG/BMP/desconhecido
+    std::string formato = "desconhecido";  // PPM/PNG/JPEG/BMP/WebP/desconhecido
     int largura = 0, altura = 0;           // 0 = não deu pra ler do cabeçalho
+    // Aviso pt-BR quando a visao nao decodifica (JPEG progressivo, WebP,
+    // corrompido): avisar na entrada, nao depois de carregar o modelo.
+    std::string aviso;
 };
 
 // Só o cabeçalho (não decodifica pixels, não descreve conteúdo).

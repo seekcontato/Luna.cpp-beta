@@ -3306,6 +3306,27 @@ static void teste_httpserver() {
     CHECA(fs::exists("outputs/evil.txt"));
     CHECA(!fs::exists("../evil.txt"));
     fs::remove("outputs/evil.txt");
+    // Seguranca das rotas legadas: sem CORS *, save cross-site (Origin
+    // de outro site) e save text/plain (simple request) recusados.
+    {
+        std::string payload = "{\"text\":\"pwned\",\"filename\":\"pwned.txt\"}";
+        std::string req = "POST /api/save HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Origin: https://evil.example\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(payload.size()) + "\r\n\r\n" + payload;
+        std::string resp, headers, b;
+        CHECA(http_raw(req, porta, resp, 5000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("403") != std::string::npos);
+        CHECA(headers.find("Access-Control-Allow-Origin") == std::string::npos);
+        CHECA(!fs::exists("outputs/pwned.txt"));
+        req = "POST /api/save HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: " + std::to_string(payload.size()) + "\r\n\r\n" + payload;
+        CHECA(http_raw(req, porta, resp, 5000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("415") != std::string::npos);
+        CHECA(!fs::exists("outputs/pwned.txt"));
+    }
 #endif
 }
 
@@ -3313,7 +3334,18 @@ static void teste_agente() {
     auto c = parse_ferramenta("ok <ferramenta>ler:nota.txt</ferramenta> fim");
     CHECA(c.achou && c.nome=="ler" && c.argumento=="nota.txt");
     CHECA(!parse_ferramenta("sem ferramenta").achou);
-    CHECA(!parse_ferramenta("<ferramenta>ler:x").achou);
+    // Parser tolerante (saidas reais do 0.5B): tag sem fechar, tag sem
+    // '<', espacos na tag, forma curta com maiuscula, nome puro.
+    CHECA(parse_ferramenta("<ferramenta>ler:x").nome=="ler");
+    CHECA(parse_ferramenta("ferramenta:listar:</ferramenta>").nome=="listar");
+    CHECA(parse_ferramenta("< ferramenta >ler:nota.txt</ ferramenta >").argumento=="nota.txt");
+    CHECA(parse_ferramenta("Ler:nota.txt").nome=="ler");
+    CHECA(parse_ferramenta("listar").nome=="listar");
+    CHECA(parse_ferramenta("hora").nome=="hora");
+    CHECA(parse_ferramenta("<ferramenta>ler \"nota.txt\"</ferramenta>").argumento=="nota.txt");
+    CHECA(!parse_ferramenta("<ferramenta>apagar:nota.txt</ferramenta>").achou);
+    CHECA(!parse_ferramenta("hora de dormir").achou);
+    CHECA(!parse_ferramenta("oi, tudo bem?").achou);
     std::error_code ec; fs::create_directories("/tmp/luna-agente-teste", ec);
     { std::ofstream o("/tmp/luna-agente-teste/nota.txt"); o << "o gato Breg dorme no telhado\n"; }
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler","nota.txt").find("Breg")!=std::string::npos);
@@ -3322,6 +3354,29 @@ static void teste_agente() {
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","listar","").find("nota.txt")!=std::string::npos);
     CHECA(executar_ferramenta("/tmp/luna-agente-teste","apagar","nota.txt").find("erro")==0);
     CHECA(fs::exists("/tmp/luna-agente-teste/nota.txt"));
+    // Denylist ampliada + hardlink: segredo nao le, nao lista, nao busca.
+    for (const char* nome : {"api_key.txt","chave-privada.txt","auth.json",
+                             "cookies.txt","bearer.txt","cert.p12","cert.pfx",
+                             "credenciais.txt"}) {
+        { std::ofstream o(std::string("/tmp/luna-agente-teste/")+nome); o << "SEGREDO-TESTE\n"; }
+        CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler",nome).find("erro")==0);
+        CHECA(executar_ferramenta("/tmp/luna-agente-teste","listar","").find(nome)==std::string::npos);
+    }
+    CHECA(executar_ferramenta("/tmp/luna-agente-teste","buscar","SEGREDO-TESTE").find(":1: SEGREDO")==std::string::npos);
+    { std::ofstream o("/tmp/luna-fora-hardlink.txt"); o << "FORA-HARDLINK\n"; }
+    fs::remove("/tmp/luna-agente-teste/hardlink.txt", ec);
+    fs::create_hard_link("/tmp/luna-fora-hardlink.txt","/tmp/luna-agente-teste/hardlink.txt",ec);
+    if (!ec) {
+        CHECA(executar_ferramenta("/tmp/luna-agente-teste","ler","hardlink.txt").find("erro")==0);
+        CHECA(executar_ferramenta("/tmp/luna-agente-teste","buscar","FORA-HARDLINK").find(":1: FORA")==std::string::npos);
+    }
+    // Pasta-base do agente no serve: sistema/ancestral/sensivel recusados.
+    CHECA(!erro_pasta_agente("/etc").empty());
+    CHECA(!erro_pasta_agente("/proc").empty());
+    CHECA(!erro_pasta_agente("/sys").empty());
+    CHECA(!erro_pasta_agente("/dev").empty());
+    CHECA(!erro_pasta_agente("/home").empty() || std::string(std::getenv("HOME")?std::getenv("HOME"):"").rfind("/home/",0)!=0);
+    CHECA(erro_pasta_agente("/tmp/luna-agente-teste").empty());
 
     // ---- memoria de notas/fatos: escrita so com aprovacao [s/N] ----
     const std::string base = "/tmp/luna-agente-memoria";

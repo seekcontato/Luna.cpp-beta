@@ -277,8 +277,32 @@ function addMsg(role, rawText) {
   return div;
 }
 
+// Rotas /api/* exigem a chave quando LUNA_SERVE_API_KEY esta definida
+// (ou agente ligado): a pagina guarda a chave no navegador e pede uma
+// vez se o servidor responder 401.
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const k = localStorage.getItem('luna_api_key');
+  if (k) h['Authorization'] = 'Bearer ' + k;
+  return h;
+}
+async function fetchApi(url, opts) {
+  opts = opts || {};
+  opts.headers = authHeaders(opts.headers);
+  let r = await fetch(url, opts);
+  if (r.status === 401) {
+    const k = prompt('Chave de API do serve (LUNA_SERVE_API_KEY):');
+    if (k) {
+      localStorage.setItem('luna_api_key', k);
+      opts.headers = authHeaders(opts.headers);
+      r = await fetch(url, opts);
+    }
+  }
+  return r;
+}
+
 function refreshIdentity() {
-  fetch('/api/identity').then(r => r.json()).then(d => {
+  fetchApi('/api/identity').then(r => r.json()).then(d => {
     const el = document.getElementById('modelName');
     if (!d.loaded) { el.textContent = '(nenhum modelo)'; return; }
     el.textContent = d.name + ' | ' + d.arch + ' ~' + fmtParams(d.params) + ' ' + d.quant +
@@ -288,7 +312,7 @@ function refreshIdentity() {
 }
 
 function loadModels() {
-  fetch('/api/models').then(r => r.json()).then(d => {
+  fetchApi('/api/models').then(r => r.json()).then(d => {
     const sel = document.getElementById('modelSelect');
     sel.innerHTML = '';
     const runnable = (d.models || []).filter(m => m.runnable !== false && m.ok !== false);
@@ -311,7 +335,7 @@ function loadModels() {
 }
 
 function loadHistory() {
-  fetch('/api/history').then(r => r.json()).then(d => {
+  fetchApi('/api/history').then(r => r.json()).then(d => {
     (d.turns || []).forEach(t => {
       addMsg('user', t.u);
       const div = addMsg('ai', t.a);
@@ -335,7 +359,7 @@ function setGenerating(on) {
 
 function clearChat() {
   if (generating) return;
-  fetch('/api/reset', {method: 'POST'}).then(r => r.json()).then(d => {
+  fetchApi('/api/reset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).then(r => r.json()).then(d => {
     if (d.ok) { document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = ''; }
     else showStatus(d.error || 'não consegui limpar', true);
   }).catch(() => showStatus('erro de rede ao limpar', true));
@@ -349,7 +373,7 @@ async function switchModel() {
   sel.disabled = true;
   showStatus('trocando de modelo para ' + name + '... (a conversa atual é limpa)');
   try {
-    const r = await fetch('/api/model', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    const r = await fetchApi('/api/model', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({model: name})});
     const d = await r.json();
     if (d.ok) {
@@ -368,7 +392,7 @@ async function saveLast() {
   if (!lastReply) { showStatus('nada pra salvar ainda', true); return; }
   const name = prompt('salvar como (dentro de outputs/):', 'resposta.txt');
   if (!name) return;
-  const r = await fetch('/api/save', {
+  const r = await fetchApi('/api/save', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text: lastReply, filename: name})
   });
@@ -423,7 +447,7 @@ async function send(promptOverride, skipUserBubble) {
   let aborted = false;
 
   try {
-    const resp = await fetch('/api/generate', {
+    const resp = await fetchApi('/api/generate', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({prompt: text, temp: temp, max_tokens: maxTok}),
       signal: abortCtrl.signal
@@ -559,7 +583,7 @@ static bool json_get_bool(const std::string& body, const std::string& key, bool&
 // -----------------------------------------------------------------------------
 struct HttpRequest {
     std::string method, path, body;
-    std::string authorization, content_type, host;
+    std::string authorization, content_type, host, origin;
 };
 
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
@@ -621,6 +645,7 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         if (lower.rfind("authorization:", 0) == 0) req.authorization = valor_header(14);
         else if (lower.rfind("content-type:", 0) == 0) req.content_type = valor_header(13);
         else if (lower.rfind("host:", 0) == 0) req.host = valor_header(5);
+        else if (lower.rfind("origin:", 0) == 0) req.origin = valor_header(7);
         else if (lower.rfind("content-length:", 0) == 0) {
             long long v = std::atoll(line.c_str() + 15);
             if (v < 0) return false;
@@ -639,7 +664,7 @@ static bool read_request(sock_t fd, HttpRequest& req) {
 
 static void send_response(sock_t fd, int status, const char* status_text,
                            const std::string& content_type, const std::string& body,
-                           bool cors = true) {
+                           bool cors = false) {  // sem CORS *: pagina e mesma origem
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + status_text + "\r\n";
     resp += "Content-Type: " + content_type + "\r\n";
     resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -701,7 +726,6 @@ static void send_chunked_headers(sock_t fd) {
         "Transfer-Encoding: chunked\r\n"
         "Cache-Control: no-cache\r\n"
         "X-Accel-Buffering: no\r\n" // desliga buffering se tiver um proxy tipo nginx na frente
-        "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n"
         "\r\n";
     send_raw(fd, head);
@@ -774,6 +798,64 @@ static openai::Erro erro_auth() {
     openai::Erro e; e.status = 401; e.type = "authentication_error";
     e.message = "chave de API ausente ou errada (Authorization: Bearer <chave>)";
     e.code = "invalid_api_key"; return e;
+}
+
+// Rotas legadas /api/* (models/identity/history/generate/model/reset/
+// save) eram abertas com CORS *: qualquer site aberto no navegador
+// conseguia ler o historico e POSTar save/reset/generate sem preflight
+// (text/plain). Agora:
+//  - com chave configurada OU agente ligado: auth_ok + Host permitido
+//    obrigatorios (save/model/reset/generate/history nunca sem chave);
+//  - sem chave (uso local): escrita exige Content-Type application/json
+//    (forca preflight, que sem CORS falha) e Origin, quando presente,
+//    tem que ser a mesma origem com host literal/localhost (mata CSRF
+//    e DNS rebinding sem quebrar a pagina na rede local por IP).
+static bool origem_ok(const HttpRequest& req) {
+    if (req.origin.empty()) return true;  // curl/cliente sem Origin
+    std::string o = req.origin;
+    size_t ini = o.find("://");
+    if (ini == std::string::npos) return false;
+    std::string host_origem = o.substr(ini + 3);
+    size_t barra = host_origem.find('/');
+    if (barra != std::string::npos) host_origem = host_origem.substr(0, barra);
+    if (host_origem != req.host) return false;  // cross-site
+    std::string sem_porta = host_origem;
+    if (!sem_porta.empty() && sem_porta[0] == '[') {
+        size_t fecha = sem_porta.find(']');
+        if (fecha == std::string::npos) return false;
+        sem_porta = sem_porta.substr(1, fecha - 1);
+    } else {
+        size_t dois = sem_porta.rfind(':');
+        if (dois != std::string::npos) sem_porta = sem_porta.substr(0, dois);
+    }
+    std::string baixo = sem_porta;
+    for (auto& c : baixo) c = (char)std::tolower((unsigned char)c);
+    if (baixo == "localhost" || baixo == "::1") return true;
+    // IP literal (v4 ou v6) sim; nome de dominio nao (rebinding).
+    bool so_ip = !baixo.empty();
+    for (char c : baixo)
+        if (!std::isdigit((unsigned char)c) && c != '.' && c != ':') so_ip = false;
+    return so_ip;
+}
+static bool legado_ok(const HttpRequest& req, sock_t fd, bool escrita) {
+    if (!g_api_key.empty() || g_opts.agente) {
+        if (!auth_ok(req)) { send_erro_openai(fd, erro_auth()); return false; }
+        if (!openai::host_permitido(req.host, g_host_ligado, g_opts.port)) {
+            openai::Erro e; e.status = 403;
+            e.message = "Host nao permitido"; e.param = "Host";
+            send_erro_openai(fd, e); return false;
+        }
+    } else if (!origem_ok(req)) {
+        send_response(fd, 403, "Forbidden", "application/json",
+                      "{\"error\":\"origem nao permitida (CSRF/rebinding)\"}");
+        return false;
+    }
+    if (escrita && req.content_type.rfind("application/json", 0) != 0) {
+        send_response(fd, 415, "Unsupported Media Type", "application/json",
+                      "{\"error\":\"Content-Type deve ser application/json\"}");
+        return false;
+    }
+    return true;
 }
 
 // Resposta é um stream de linhas JSON (newline-delimited JSON, "ndjson"):
@@ -1205,19 +1287,19 @@ static void handle_connection(sock_t fd) {
         if (req.method == "GET" && path == "/") {
             send_response(fd, 200, "OK", "text/html; charset=utf-8", HTML_PAGE);
         } else if (req.method == "GET" && path == "/api/models") {
-            handle_models(fd);
+            if (legado_ok(req, fd, false)) handle_models(fd);
         } else if (req.method == "GET" && path == "/api/identity") {
-            handle_identity(fd);
+            if (legado_ok(req, fd, false)) handle_identity(fd);
         } else if (req.method == "GET" && path == "/api/history") {
-            handle_history(fd);
+            if (legado_ok(req, fd, false)) handle_history(fd);
         } else if (req.method == "POST" && path == "/api/generate") {
-            handle_generate(req, fd);
+            if (legado_ok(req, fd, true)) handle_generate(req, fd);
         } else if (req.method == "POST" && path == "/api/model") {
-            handle_model(req, fd);
+            if (legado_ok(req, fd, true)) handle_model(req, fd);
         } else if (req.method == "POST" && path == "/api/reset") {
-            handle_reset(fd);
+            if (legado_ok(req, fd, true)) handle_reset(fd);
         } else if (req.method == "POST" && path == "/api/save") {
-            handle_save(req, fd);
+            if (legado_ok(req, fd, true)) handle_save(req, fd);
         } else if (req.method == "GET" && path == "/v1/models") {
             handle_v1_models(req, fd);
         } else if (req.method == "POST" && path == "/v1/chat/completions") {

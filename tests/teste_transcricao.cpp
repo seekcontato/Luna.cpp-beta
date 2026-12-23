@@ -137,6 +137,37 @@ int main() {
     CHECK(!validar_opcoes(bad).empty(), "idioma por extenso recusado");
     bad = ok; bad.beam_size = 5; bad.temperature = 0.5f;
     CHECK(!validar_opcoes(bad).empty(), "beam+temperature recusado");
+    bad = ok; bad.no_speech_threshold = 1.5f;
+    CHECK(!validar_opcoes(bad).empty(), "no_speech_threshold > 1 recusado");
+    bad = ok; bad.no_speech_threshold = 1.0f;
+    CHECK(validar_opcoes(bad).empty(), "no_speech desligado (1.0) valido");
+    bad = ok; bad.compression_ratio_threshold = 0.5f;
+    CHECK(!validar_opcoes(bad).empty(), "compressao < 1 recusada");
+    bad = ok; bad.vad_rms_db = 10.0f;
+    CHECK(!validar_opcoes(bad).empty(), "vad positivo recusado");
+    CHECK(ok.language == "pt" && ok.no_speech_threshold == 0.6f &&
+          ok.temperature_fallback,
+          "padrao: pt, no_speech 0.6, fallback ligado");
+
+    // ---- energia + compressao (portao de silencio / fallback) ----
+    AudioBuffer silencio_digital;
+    silencio_digital.sample_rate = 16000;
+    silencio_digital.samples.assign(16000, 0.0f);
+    AudioEnergy e_sil = energia_audio(silencio_digital);
+    CHECK(e_sil.rms_db < -75.0 && e_sil.peak_db < -65.0,
+          "silencio digital cai no portao de energia");
+    AudioBuffer fala_fraca = silencio_digital;
+    for (size_t i = 0; i < fala_fraca.samples.size(); ++i)
+        fala_fraca.samples[i] = 0.001f * ((i % 2) ? 1.0f : -1.0f);
+    AudioEnergy e_fraca = energia_audio(fala_fraca);
+    CHECK(e_fraca.rms_db > -75.0,
+          "sinal a -60 dBFS NAO cai no portao (fala fraca transcreve)");
+    CHECK(razao_compressao("Hoje esta fazendo um dia muito bonito.") < 2.4f,
+          "texto normal abaixo do limiar de compressao");
+    std::string loop;
+    for (int i = 0; i < 40; ++i) loop += "frania de ";
+    CHECK(razao_compressao(loop) > 2.4f,
+          "loop repetitivo acima do limiar de compressao");
 
     // ---- sonda GGUF ----
     std::string p_whisper = tmp + "whisper.gguf";

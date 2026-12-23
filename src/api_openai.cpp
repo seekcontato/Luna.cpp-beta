@@ -32,6 +32,9 @@ struct Json {
 
 struct Parser {
     const std::string& s; size_t p = 0; bool falhou = false;
+    size_t nos = 0;  // teto de nos: 300k chaves num corpo de 4 MB viravam
+                     // amplificacao de CPU/memoria (medido: 4,6 s na VM)
+    static constexpr size_t kMaxNos = 65536;
     explicit Parser(const std::string& in) : s(in) {}
     void espacos() { while (p < s.size() && (s[p]==' '||s[p]=='\t'||s[p]=='\n'||s[p]=='\r')) ++p; }
     bool espera(char c) { espacos(); if (p < s.size() && s[p] == c) { ++p; return true; } falhou = true; return false; }
@@ -65,6 +68,7 @@ struct Parser {
     }
     Json valor(int prof) {
         Json j;
+        if (++nos > kMaxNos) { falhou = true; return j; }
         if (prof > 32) { falhou = true; return j; }
         espacos();
         if (p >= s.size()) { falhou = true; return j; }
@@ -78,6 +82,7 @@ struct Parser {
                 if (!espera(':')) return j;
                 Json v = valor(prof + 1); if (falhou) return j;
                 j.obj.emplace_back(k, std::move(v));
+                if (j.obj.size() > 4096) { falhou = true; return j; }
                 espacos();
                 if (p < s.size() && s[p] == ',') { ++p; continue; }
                 if (p < s.size() && s[p] == '}') { ++p; return j; }

@@ -5,6 +5,7 @@
 #include "luna/tts_neural.h"
 
 #include "luna/fonemas_piper.h"
+#include "luna/trechos_fala.h"
 #include "luna/tts_pos.h"
 
 #include <cmath>
@@ -348,51 +349,56 @@ AudioFala SintetizadorNeural::sintetizar(const std::string& texto,
             sessao_ort_ = new Ort::Session(env, info_.caminho_onnx.c_str(), so);
         }
         auto* sessao = static_cast<Ort::Session*>(sessao_ort_);
-        std::string ipa = texto_para_ipa_piper(texto);
-        int desconhecidos = 0;
-        std::vector<int64_t> ids =
-            fonemas_para_ids(info_.config, ipa, &desconhecidos);
-        if (ids.size() < 4) {
-            ultimo_erro_ = "texto sem fonemas aproveitáveis p/ a voz Piper";
-            return AudioFala{};
-        }
+        // Texto longo vai em trechos (frase a frase, com pausa): uma
+        // sequencia so degrada a prosodia do VITS. pos_processar roda
+        // UMA vez no audio inteiro (loudness consistente entre trechos).
         float velocidade = opcoes.velocidade > 0.1f ? opcoes.velocidade : 1.0f;
         std::vector<float> scales = {
             static_cast<float>(info_.config.noise_scale),
             static_cast<float>(info_.config.length_scale / velocidade),
             static_cast<float>(info_.config.noise_w)};
-        int64_t n_ids = static_cast<int64_t>(ids.size());
-        std::vector<int64_t> forma_ids = {1, n_ids};
-        std::vector<int64_t> forma_len = {1};
-        std::vector<int64_t> forma_scales = {3};
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(
             OrtArenaAllocator, OrtMemTypeDefault);
-        std::vector<Ort::Value> entradas;
-        entradas.push_back(Ort::Value::CreateTensor<int64_t>(
-            mem, ids.data(), ids.size(), forma_ids.data(), forma_ids.size()));
-        entradas.push_back(Ort::Value::CreateTensor<int64_t>(
-            mem, &n_ids, 1, forma_len.data(), forma_len.size()));
-        entradas.push_back(Ort::Value::CreateTensor<float>(
-            mem, scales.data(), scales.size(), forma_scales.data(),
-            forma_scales.size()));
-        const char* nomes_in[] = {"input", "input_lengths", "scales"};
-        const char* nomes_out[] = {"output"};
-        auto saidas = sessao->Run(Ort::RunOptions{nullptr}, nomes_in,
-                                  entradas.data(), entradas.size(),
-                                  nomes_out, 1);
-        auto info_saida = saidas[0].GetTensorTypeAndShapeInfo();
-        size_t total = info_saida.GetElementCount();
-        const float* dados = saidas[0].GetTensorData<float>();
         AudioFala audio;
         audio.taxa_amostragem = info_.config.taxa_amostragem;
-        audio.amostras.reserve(total);
-        for (size_t k = 0; k < total; ++k) {
-            float v = std::clamp(dados[k], -1.0f, 1.0f);
-            audio.amostras.push_back(
-                static_cast<int16_t>(std::lround(v * 32767.0f)));
+        for (const auto& trecho : dividir_em_trechos(texto)) {
+            std::string ipa = texto_para_ipa_piper(trecho.texto);
+            int desconhecidos = 0;
+            std::vector<int64_t> ids =
+                fonemas_para_ids(info_.config, ipa, &desconhecidos);
+            if (ids.size() < 4) continue;  // trecho so de pontuacao
+            int64_t n_ids = static_cast<int64_t>(ids.size());
+            std::vector<int64_t> forma_ids = {1, n_ids};
+            std::vector<int64_t> forma_len = {1};
+            std::vector<int64_t> forma_scales = {3};
+            std::vector<Ort::Value> entradas;
+            entradas.push_back(Ort::Value::CreateTensor<int64_t>(
+                mem, ids.data(), ids.size(), forma_ids.data(), forma_ids.size()));
+            entradas.push_back(Ort::Value::CreateTensor<int64_t>(
+                mem, &n_ids, 1, forma_len.data(), forma_len.size()));
+            entradas.push_back(Ort::Value::CreateTensor<float>(
+                mem, scales.data(), scales.size(), forma_scales.data(),
+                forma_scales.size()));
+            const char* nomes_in[] = {"input", "input_lengths", "scales"};
+            const char* nomes_out[] = {"output"};
+            auto saidas = sessao->Run(Ort::RunOptions{nullptr}, nomes_in,
+                                      entradas.data(), entradas.size(),
+                                      nomes_out, 1);
+            auto info_saida = saidas[0].GetTensorTypeAndShapeInfo();
+            size_t total = info_saida.GetElementCount();
+            const float* dados = saidas[0].GetTensorData<float>();
+            for (size_t k = 0; k < total; ++k) {
+                float v = std::clamp(dados[k], -1.0f, 1.0f);
+                audio.amostras.push_back(
+                    static_cast<int16_t>(std::lround(v * 32767.0f)));
+            }
+            // Pausa natural entre frases (silencio curto).
+            size_t pausa = (size_t)audio.taxa_amostragem *
+                           (size_t)std::max(0, trecho.pausa_ms_depois) / 1000;
+            audio.amostras.insert(audio.amostras.end(), pausa, 0);
         }
         if (audio.amostras.empty()) {
-            ultimo_erro_ = "grafo ONNX devolveu áudio vazio";
+            ultimo_erro_ = "texto sem fonemas aproveitáveis p/ a voz Piper";
             return AudioFala{};
         }
         // Mesmo pós-processamento do formante: DC-block + loudness

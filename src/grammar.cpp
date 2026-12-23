@@ -233,6 +233,9 @@ struct GrammarParser {
     }
 
     std::vector<Simbolo> primario(int prof) {
+        // Parenteses aninhados recursam aqui sem teto: 5 mil '(' ja
+        // estouravam a pilha (grammar vem da rede/CLI, nao confiavel).
+        if (prof > 128) falha("gramatica aninhada demais (teto de 128 parenteses)");
         char c = espiar();
         if (c == '"') return le_literal();
         if (c == '[') return le_classe();

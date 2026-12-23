@@ -8,6 +8,7 @@
 #include "luna/tts.h"
 
 #include <chrono>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -59,7 +60,8 @@ void uso(const char* prog) {
         "  --tts-bin <binário>                  rota externa: bin <texto.txt> <saida.wav>\n"
         "  --tts-fallback-stub                  se o TTS falhar, usa o stub rotulado\n"
         "  --stub-tons                          tons por palavra — NÃO é voz nem fala\n"
-        "  (com --stub e sem --tts-*: o áudio também é stub de tons)\n"
+        "  (com --stub total e sem --tts-*: o áudio também é stub de tons;\n"
+        "   com modelo/manual na resposta, --stub não contamina o áudio)\n"
         "Geral:\n"
         "  --luna <binário>   luna dos subprocessos (padrão: este mesmo binário)\n"
         "  --saida <arq.wav>  padrão: resposta.wav\n"
@@ -109,6 +111,7 @@ bool gravar_manifesto(const Opcoes& o, const std::vector<Etapa>& etapas,
              json_escapar(e.rota) + "\", \"ok\": " + (e.ok ? "true" : "false") +
              ", \"ms\": " + ms + ", \"bytes_saida\": " +
              std::to_string(e.bytes_saida) + ", \"fnv1a64\": \"" + e.fnv1a64 +
+             "\", \"modelo\": \"" + json_escapar(e.modelo) +
              "\", \"detalhe\": \"" + json_escapar(e.detalhe) + "\"}" +
              (i + 1 < etapas.size() ? ",\n" : "\n");
     }
@@ -170,6 +173,21 @@ int cmd_pipeline(int argc, char** argv) {
         o.pergunta = "o que aparece nesta imagem?";
     if (o.modelo_texto.empty()) o.modelo_texto = o.modelo_vl;
 
+    // --dir e criado ja no inicio: sem isso o manifesto (inclusive o de
+    // erro, que e quando ele mais importa) se perdia em silencio.
+    {
+        std::error_code ec;
+        if (!o.dir.empty() && o.dir != ".")
+            std::filesystem::create_directories(o.dir, ec);
+        std::string man = o.manifesto.empty() ? juntar(o.dir, "manifesto.json")
+                                              : o.manifesto;
+        std::filesystem::path pai = std::filesystem::path(man).parent_path();
+        if (!pai.empty()) std::filesystem::create_directories(pai, ec);
+        std::filesystem::path pai_saida =
+            std::filesystem::path(o.saida).parent_path();
+        if (!pai_saida.empty()) std::filesystem::create_directories(pai_saida, ec);
+    }
+
     std::vector<Etapa> etapas;
     std::string descricao, resposta;
     auto falhar = [&](int codigo) {
@@ -196,13 +214,27 @@ int cmd_pipeline(int argc, char** argv) {
             registrar(etapas, e0);
             return falhar(3);
         }
-        e0.ok = true;
         e0.bytes_saida = cab.bytes;
+        { std::string bytes_img;
+          if (ler_arquivo_texto(o.imagem, bytes_img))
+              e0.fnv1a64 = fnv1a64_hex(bytes_img); }
         e0.detalhe = cab.formato + " " +
                      (cab.largura > 0 ? std::to_string(cab.largura) + "x" +
                                             std::to_string(cab.altura)
                                       : std::string("dimensões não lidas do cabeçalho")) +
-                     ", " + std::to_string(cab.bytes) + " bytes (só cabeçalho, sem pixels)";
+                     ", " + std::to_string(cab.bytes) + " bytes (só cabeçalho, sem pixels)" +
+                     (cab.aviso.empty() ? "" : " | AVISO: " + cab.aviso);
+        // Rota real de visao + imagem que ela nao decodifica: para na
+        // entrada, antes de carregar modelo (falha tarde era o furo).
+        if (!cab.aviso.empty() && !o.modelo_vl.empty() && !o.mmproj.empty()) {
+            e0.ok = false;
+            registrar(etapas, e0);
+            std::fprintf(stderr, "[pipeline] %s\n", cab.aviso.c_str());
+            return falhar(3);
+        }
+        e0.ok = true;
+        if (!cab.aviso.empty())
+            std::fprintf(stderr, "[pipeline] aviso: %s\n", cab.aviso.c_str());
         registrar(etapas, e0);
 
         // ---- etapa 1: descrição imagem -> texto ----
@@ -235,6 +267,7 @@ int cmd_pipeline(int argc, char** argv) {
                 return falhar(4);
             }
             e1.ok = true;
+            e1.modelo = o.modelo_vl + " + mmproj " + o.mmproj;
             e1.detalhe = "modelo VL via SigLIP2+LFM (qualidade depende dos pesos reais)";
         } else if (!o.descricao_manual.empty() || !o.descricao_arquivo.empty()) {
             e1.rota = "manual";
@@ -327,6 +360,7 @@ int cmd_pipeline(int argc, char** argv) {
             }
             resposta = aparar(resposta);
             e2.ok = true;
+            e2.modelo = o.modelo_texto;
             e2.detalhe = "modelo de linguagem via luna run --out (qualidade depende dos pesos)";
         } else if (o.stub) {
             e2.rota = "stub-template";
@@ -360,7 +394,7 @@ int cmd_pipeline(int argc, char** argv) {
     escrever_arquivo_texto(arq_texto, resposta + "\n");
     bool audio_ok = false;
     if (!o.tts_bin.empty()) {
-        e3.rota = "tts-externo";
+        e3.rota = "tts-externo"; e3.modelo = o.tts_bin;
         ResultadoProcesso rp = executar_sem_shell({o.tts_bin, arq_texto, o.saida},
                                                   o.timeout_seg);
         InfoWav info = validar_wav(o.saida);
@@ -391,10 +425,14 @@ int cmd_pipeline(int argc, char** argv) {
     // Rota padrão integrada (frente C): TTS formante interno, sem modelo.
     // Com --stub (descrição/resposta stub) o áudio continua stub de tons,
     // a menos que --tts-formante peça a voz robótica explicitamente.
+    // --stub vale p/ descricao/resposta; se a resposta veio de modelo
+    // real ou manual, o audio NAO vira tons so por causa do --stub.
+    bool resposta_real = !o.modelo_texto.empty() || !o.resposta_manual.empty() ||
+                         o.sem_resposta || direto;
     bool quer_formante = o.tts_bin.empty() && !o.stub_tons &&
-                         (o.tts_formante || !o.stub);
+                         (o.tts_formante || !o.stub || resposta_real);
     if (!audio_ok && quer_formante) {
-        e3.rota = "tts-formante-interno";
+        e3.rota = "tts-formante-interno"; e3.modelo = "formante interno (sem modelo)";
         luna::tts::SintetizadorFormante motor;
         auto audio = motor.sintetizar(resposta, luna::tts::OpcoesFala{});
         std::string erro;

@@ -54,8 +54,68 @@ static inline void gsm_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     }
 }
 
-// Quantização de ativação pra int8 — pura escalar, portátil, sem NEON.
+// Quantização de ativação pra int8.
+// No decode do Qwen2.5-0.5B são 182.144 elementos/token (97 chamadas:
+// 4/camada + LM head), TODOS seriais na thread principal antes de cada
+// matvec. A versão escalar faz 1 chamada lroundf() por elemento (o
+// compilador não inlineia: verificado no binário x86 e esperado no
+// bionic). A versão NEON abaixo é BIT A BIT igual à escalar:
+//  - amax: max é exato, ordem não importa (sem NaN na ativação);
+//  - d/id: mesmas contas escalares;
+//  - arredondamento: lround = "metade pra longe de zero". Aqui:
+//    trunc(v + copysign(0.5, v)), exato para |v| < 2^22 (a soma não
+//    perde bits nessa faixa) e aqui |v| <= ~127 por construção;
+//    empates k+0.5 vão pra longe de zero, igual ao lround;
+//  - clamp [-128,127] e soma inteira: idênticos.
+// Só usa NEON base (ARMv8.0: vmaxvq/vcvtq truncante), sem dotprod e
+// sem instrução de arredondamento v8.2 — roda em qualquer aarch64.
+#if defined(__aarch64__)
+static void quantize_q8_neon(const float* x, int8_t* qx, float* d_act,
+                             int* sum_qx, int n) {
+    const int nb = n / 32;
+    const uint32x4_t sinal = vdupq_n_u32(0x80000000u);
+    const uint32x4_t meio  = vdupq_n_u32(0x3F000000u);  // bits de 0.5f
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float32x4_t v[8];
+        for (int i = 0; i < 8; ++i) v[i] = vld1q_f32(xb + i * 4);
+        float32x4_t a = vabsq_f32(v[0]);
+        for (int i = 1; i < 8; ++i) a = vmaxq_f32(a, vabsq_f32(v[i]));
+        const float amax = vmaxvq_f32(a);
+        const float d = amax / 127.f;
+        const float id = d > 1e-20f ? 1.f / d : 0.f;
+        d_act[b] = d;
+        const float32x4_t vid = vdupq_n_f32(id);
+        int32x4_t iv[8];
+        int32x4_t soma = vdupq_n_s32(0);
+        for (int i = 0; i < 8; ++i) {
+            float32x4_t t = vmulq_f32(v[i], vid);
+            float32x4_t hs = vreinterpretq_f32_u32(vorrq_u32(
+                vandq_u32(vreinterpretq_u32_f32(t), sinal), meio));
+            iv[i] = vcvtq_s32_f32(vaddq_f32(t, hs));  // trunca p/ zero
+            iv[i] = vmaxq_s32(iv[i], vdupq_n_s32(-128));
+            iv[i] = vminq_s32(iv[i], vdupq_n_s32(127));
+            soma = vaddq_s32(soma, iv[i]);
+        }
+        sum_qx[b] = vaddvq_s32(soma);
+        // empacota 8x int32x4 -> 2x int8x16, ordem original preservada
+        int16x8_t p0 = vcombine_s16(vmovn_s32(iv[0]), vmovn_s32(iv[1]));  // 0..7
+        int16x8_t p1 = vcombine_s16(vmovn_s32(iv[2]), vmovn_s32(iv[3]));  // 8..15
+        int16x8_t p2 = vcombine_s16(vmovn_s32(iv[4]), vmovn_s32(iv[5]));  // 16..23
+        int16x8_t p3 = vcombine_s16(vmovn_s32(iv[6]), vmovn_s32(iv[7]));  // 24..31
+        vst1q_s8(qx + b * 32,
+                 vcombine_s8(vmovn_s16(p0), vmovn_s16(p1)));
+        vst1q_s8(qx + b * 32 + 16,
+                 vcombine_s8(vmovn_s16(p2), vmovn_s16(p3)));
+    }
+}
+#endif
+
 void quantize_q8(const float* x, int8_t* qx, float* d_act, int* sum_qx, int n) {
+#if defined(__aarch64__)
+    quantize_q8_neon(x, qx, d_act, sum_qx, n);
+    return;
+#endif
     int nb = n / 32;
     for (int b = 0; b < nb; ++b) {
         const float* xb = x + b * 32;

@@ -12,7 +12,13 @@
 //    (vento = vˈẽntʊ), l de coda mantido antes de consoante.
 // HONESTO: nao e o espeak-ng. Regra grafema->fonema + tabelinha de
 // excecoes; erra em x lexical, e/o abertos sem acento, hiato x ditongo e
-// nomes proprios/estrangeiros (ex.: "Sergio" sai sˈeɾʒiʊ).
+// nomes estrangeiros fora da tabelinha.
+// Frente tts-qualidade (2026-12-23, proposta nao integrada): nomes
+// proprios na tabelinha (Sergio = sˈɛɾʒiʊ), glide i/u atono antes de
+// vogal final (historia/serie/radio), siglas soletradas (IA/CPF/GGUF),
+// dinheiro/hora/data/ordinal/telefone expandidos na ordem certa,
+// girias de chat (vc/tbm/obg), pontuacao repetida colapsada e
+// "luna.cpp" falado "luna ponto ce-pe-pe".
 #pragma once
 
 #include <string>
