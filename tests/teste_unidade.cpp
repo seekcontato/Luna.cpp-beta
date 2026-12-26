@@ -2135,6 +2135,13 @@ static void teste_visao() {
     // --- decodificação: PPM, BMP, PNG (pixels de verdade) ---
     ImagePixels px;
     std::string err;
+    // Assinatura PNG truncada após três bytes não pode ler bytes[3].
+    {
+        std::ofstream f(base + "/png_truncado_3_bytes", std::ios::binary);
+        const unsigned char prefixo[3] = {0x89, 'P', 'N'};
+        f.write(reinterpret_cast<const char*>(prefixo), sizeof(prefixo));
+    }
+    CHECA(!decode_image(base + "/png_truncado_3_bytes", px, err));
     // PPM 2x2: vermelho, verde / azul, branco.
     {
         std::ofstream f(base + "/img.ppm", std::ios::binary);

@@ -454,7 +454,9 @@ bool decode_image(const std::string& path, ImagePixels& out, std::string& err) {
     if (!f) { err = "nao consegui abrir a imagem '" + path + "'."; return false; }
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (bytes.size() < 3) { err = "imagem muito pequena ou vazia."; return false; }
-    if (bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G')
+    static constexpr uint8_t png_signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (bytes.size() >= sizeof(png_signature) &&
+        std::memcmp(bytes.data(), png_signature, sizeof(png_signature)) == 0)
         return decode_png(bytes, out, err);
     if (bytes[0] == 'B' && bytes[1] == 'M')
         return decode_bmp(bytes, out, err);
