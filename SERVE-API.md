@@ -8,7 +8,7 @@ Promoção só depois do checklist + aprovação do Sergio.
 
 ### `GET /v1/models` e `POST /v1/chat/completions`
 - Histórico completo a cada pedido (stateless): `system`/`developer` do
-  cliente manda; sem system, entra o universal da Luna. Pedido `/v1` não
+  cliente manda; sem system, entra o padrão do Luna (modelo pelo próprio nome, rodando no Luna). Pedido `/v1` não
   lê nem grava o histórico/ramificações da conversa web (só o KV é
   reusado e a janela web recompõe no turno seguinte).
 - `model` preenchido e diferente do carregado → 404 `model_not_found`

@@ -1,7 +1,7 @@
 # luna-lite
 
-> Versão 1.8.5 — prompt de sistema universal: um só para todos os modelos,
-> sem menção ao luna e sem o nome do modelo (ver [MELHORIAS.md](MELHORIAS.md) §26).
+> Versão 1.8.5 — prompt de sistema com identidade do modelo: cada modelo
+> se apresenta pelo próprio nome, rodando no Luna (motor/projeto).
 > A 1.8.4 continua documentada lá (§25): ramificações — quando a conversa enche a janela de
 > contexto, o luna abre sozinho uma nova ramificação que herda um resumo
 > de tudo o que veio antes + os últimos turnos inteiros, em vez de
@@ -620,15 +620,19 @@ modelo soltar um `<|im_end|>` no meio do pensamento, o luna ignora e
 continua gerando até o `</think>` fechar (ver MELHORIAS.md §24).
 
 **Prompt do sistema:** o prompt inicial é reprocessado a cada início de
-conversa, então cada token dele é latência. Desde a 1.8.5 o padrão é UM SÓ
-para todos os modelos, sem menção ao luna e sem o nome do modelo:
+conversa, então cada token dele é latência. Luna é o motor/projeto, não
+o nome do modelo: cada modelo se apresenta pelo próprio nome dos
+metadados (Qwen é Qwen, LFM é LFM), rodando no Luna, com os papéis
+explícitos (modelo pequeno já descreveu a pessoa como se fosse o
+assistente). Exemplo com o Qwen2.5 0.5B carregado:
 
-> Você é um assistente pessoal rodando localmente neste aparelho. Responda em português, de forma breve e direta, chamando o usuário de Senhor.
+> Você é Qwen2.5 0.5B Instruct, assistente de IA rodando no Luna (motor/projeto, não seu nome). Quem fala é pessoa humana, nunca IA/assistente. Nome dito agora vence o guardado. Português, breve e direto.
 
-As variantes:
+Sem nome utilizável nos metadados, o padrão cai no genérico honesto
+("um assistente de IA rodando no Luna"), sem inventar nome. As variantes:
 
 ```bash
-LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # universal + detalhes do modelo (nome, arquitetura, tamanho, quantização)
+LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # padrão + detalhes do modelo (arquitetura, tamanho, quantização)
 LUNA_SYS_PROMPT="Você é um assistente útil." ./build/luna chat -m modelo   # prompt próprio
 ```
 

@@ -1,4 +1,5 @@
 #include "luna/agente.h"
+#include "luna/identidade_modelo.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -416,8 +417,14 @@ std::string memoria_para_contexto(const std::string& pasta_base){
   if(notas=="(sem notas ainda)" || notas.rfind("erro",0)==0) return "";
   return corta(notas,1200); // ctx do A32 e pequeno: memoria entra cortada
 }
-std::string instrucoes_agente(){
-  return "Voce e um agente local com ferramentas. REGRA: se a tarefa pede conteudo de arquivo, lista de arquivos, busca ou memoria, sua PRIMEIRA resposta deve ser SOMENTE a linha da ferramenta, sem nenhuma outra palavra.\n"
+static std::string identidade_agente(const std::string& nome_modelo){
+  std::string c = clausula_identidade_modelo(nome_modelo);
+  c[0] = 'V';
+  return c + " (motor/projeto, nao seu nome). ";
+}
+std::string instrucoes_agente(const std::string& nome_modelo){
+  return identidade_agente(nome_modelo) +
+         "Voce e um agente local com ferramentas. REGRA: se a tarefa pede conteudo de arquivo, lista de arquivos, busca ou memoria, sua PRIMEIRA resposta deve ser SOMENTE a linha da ferramenta, sem nenhuma outra palavra.\n"
          "Exemplos:\nTarefa: leia nota.txt\nResposta: <ferramenta>ler:nota.txt</ferramenta>\n"
          "Tarefa: quais arquivos tem aqui?\nResposta: <ferramenta>listar:</ferramenta>\n"
          "Tarefa: procure a palavra gato\nResposta: <ferramenta>buscar:gato</ferramenta>\n"
@@ -438,8 +445,9 @@ std::string executar_ferramenta_leitura(const std::string& pasta_base,
            "listar, ler, buscar, hora, notas; escrita nao entra por rede)";
   return executar_ferramenta(pasta_base,nome,argumento);
 }
-std::string instrucoes_agente_leitura(){
-  return "Voce e um agente local com ferramentas SO DE LEITURA. REGRA: se a tarefa pede "
+std::string instrucoes_agente_leitura(const std::string& nome_modelo){
+  return identidade_agente(nome_modelo) +
+         "Voce e um agente local com ferramentas SO DE LEITURA. REGRA: se a tarefa pede "
          "conteudo de arquivo, lista de arquivos, busca ou memoria, sua PRIMEIRA resposta "
          "deve ser SOMENTE a linha da ferramenta, sem nenhuma outra palavra.\n"
          "Exemplos:\nTarefa: leia nota.txt\nResposta: <ferramenta>ler:nota.txt</ferramenta>\n"

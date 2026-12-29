@@ -46,7 +46,7 @@ std::string executar_ferramenta_aprovada(const std::string& pasta_base,
 // Notas guardadas, cortadas p/ caber no contexto do agente ("" se nao ha).
 std::string memoria_para_contexto(const std::string& pasta_base);
 
-std::string instrucoes_agente();
+std::string instrucoes_agente(const std::string& nome_modelo = "");
 
 // ---- fatia serve: agente por rede, SO LEITURA ----
 // Allowlist fechada listar/ler/buscar/hora/notas. lembrar/esquecer e
@@ -56,7 +56,7 @@ std::string instrucoes_agente();
 std::string executar_ferramenta_leitura(const std::string& pasta_base,
                                         const std::string& nome,
                                         const std::string& argumento);
-std::string instrucoes_agente_leitura();
+std::string instrucoes_agente_leitura(const std::string& nome_modelo = "");
 
 // Pasta-base do agente no serve tem que ser dedicada e explicita:
 // "" (sem --pasta), ".", "~", "/", a home e pasta inexistente sao

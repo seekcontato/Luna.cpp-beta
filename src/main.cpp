@@ -16,6 +16,7 @@
 #include "luna/pipeline.h"
 #include "luna/audio.h"
 #include "luna/memoria_notas.h"
+#include "luna/identidade_modelo.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -523,7 +524,7 @@ struct Opts {
     std::string models_dir = "models";
     bool  think = false;
     int   ctx = 0;
-    float temp = 0.7f;
+    float temp = 0.5f;
     int   max_tokens = 200;
     int   port = 8080;
     std::string pasta = ".";
@@ -813,10 +814,17 @@ static int chat_loop(ChatState& S, bool memoria_on,
         S.memoria_rota.clear();
         if (cofre.ativo()) {
             std::string rota;
-            S.memoria_sinal = cofre.sinal_para_turno(line, "conversa", rota);
+            S.memoria_sinal = cofre.sinal_para_turno(
+                line, "conversa", rota, 700,
+                nome_modelo_para_prompt(S.identity.name, S.identity.file));
             S.memoria_rota = rota;
         }
-        std::printf("\033[32mluna > \033[0m");
+        {
+            const std::string rotulo =
+                nome_modelo_para_prompt(S.identity.name, S.identity.file);
+            std::printf("\033[32m%s > \033[0m",
+                        rotulo.empty() ? "modelo" : rotulo.c_str());
+        }
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
         if (!S.memoria_rota.empty())
@@ -1796,7 +1804,8 @@ static int cmd_agente(int argc, char** argv) {
     ChatState S; if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, path, false)) return 1;
     chat_init(S, false);
-    std::string msg = instrucoes_agente();
+    std::string msg = instrucoes_agente(
+        nome_modelo_para_prompt(S.identity.name, S.identity.file));
     if (o.decisao_grammar)
         msg += "\nSe for conversa comum (sem ferramenta), responda exatamente: RESPONDER";
     std::string memoria = memoria_para_contexto(o.pasta);

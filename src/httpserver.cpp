@@ -13,6 +13,7 @@
 #include "luna/visao_sinal.h"
 #include "luna/jogo_acoes.h"
 #include "luna/memoria_notas.h"
+#include "luna/identidade_modelo.h"
 #include <algorithm>
 #include <fstream>
 #include <memory>
@@ -175,7 +176,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   <label>Modelo
     <select id="modelSelect" onchange="switchModel()"><option value="">carregando modelos...</option></select>
   </label>
-  <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
+  <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.5"></label>
   <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
   <label><input id="ouvirInput" type="checkbox" checked onchange="if (!this.checked) pararFalaChat();"> ouvir respostas</label>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
@@ -456,10 +457,10 @@ async function regenerate() {
   const log = document.getElementById('log');
   const ais = log.querySelectorAll('.msg.ai');
   if (ais.length) ais[ais.length - 1].remove();
-  await send(lastUserPrompt, true);
+  await send(lastUserPrompt, true, true);
 }
 
-async function send(promptOverride, skipUserBubble) {
+async function send(promptOverride, skipUserBubble, regenerar) {
   const box = document.getElementById('prompt');
   const text = (promptOverride !== undefined ? promptOverride : box.value).trim();
   if (!text || generating) return;
@@ -485,7 +486,7 @@ async function send(promptOverride, skipUserBubble) {
   log.appendChild(aiDiv);
   scrollLog();
 
-  const temp = Math.min(2, Math.max(0, parseFloat(document.getElementById('tempInput').value) || 0.7));
+  const temp = Math.min(2, Math.max(0, parseFloat(document.getElementById('tempInput').value) || 0.5));
   const maxTok = Math.min(4096, Math.max(1, parseInt(document.getElementById('maxInput').value) || 200));
 
   abortCtrl = new AbortController();
@@ -503,7 +504,7 @@ async function send(promptOverride, skipUserBubble) {
   try {
     const resp = await fetchApi('/api/generate', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: text, temp: temp, max_tokens: maxTok}),
+      body: JSON.stringify({prompt: text, temp: temp, max_tokens: maxTok, regenerar: !!regenerar}),
       signal: abortCtrl.signal
     });
 
@@ -1665,7 +1666,7 @@ async function enviarFrameVisao() {
         const ajustes = track && track.getSettings ? track.getSettings() : {};
         if (ajustes.echoCancellation === false) {
           mostrarStatus('aviso: este aparelho não ligou o cancelamento de eco; ' +
-                        'use fone ou a Luna pode se ouvir');
+                        'use fone ou o modelo pode se ouvir');
         }
         ligada = true;
         vad.reiniciar();
@@ -2262,8 +2263,10 @@ static void preparar_memoria(const std::string& pergunta, bool confiavel,
     std::lock_guard<std::mutex> lk(g_memoria_mutex);
     if (!g_memoria || !g_memoria->ativo()) return;
     std::string rota;
-    g_state.memoria_sinal =
-        g_memoria->sinal_para_turno(pergunta, origem, rota);
+    g_state.memoria_sinal = g_memoria->sinal_para_turno(
+        pergunta, origem, rota, 700,
+        nome_modelo_para_prompt(g_state.identity.name,
+                                g_state.identity.file));
     g_state.memoria_rota = rota;
 }
 static int registrar_memoria(const std::string& pergunta,
@@ -2399,11 +2402,12 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
         send_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"campo 'prompt' obrigatorio\"}");
         return;
     }
-    double max_tokens = 200, temp = 0.7;
-    bool reset = false;
+    double max_tokens = 200, temp = 0.5;
+    bool reset = false, regenerar = false;
     json::get_number(req.body, "max_tokens", max_tokens);
     json::get_number(req.body, "temp", temp);
     json_get_bool(req.body, "reset", reset);
+    json_get_bool(req.body, "regenerar", regenerar);
     // Valores fora da faixa (ex: max_tokens=-5, temp=99) antes iam direto
     // para o sampler/motor. Trava em limites seguros.
     if (!(max_tokens >= 1)) max_tokens = 200;
@@ -2412,7 +2416,7 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     // construcao — teto 96 mesmo se o cliente pedir mais (o cliente
     // pede 48; 200+ tokens falados e monologo de ~1 min).
     if (!req.luna_sessao.empty() && max_tokens > 96) max_tokens = 96;
-    if (!(temp >= 0.f) || temp > 2.f) temp = 0.7;
+    if (!(temp >= 0.f) || temp > 2.f) temp = 0.5;
 
     std::string save_as;
     bool has_save = json::get_string(req.body, "save_as", save_as);
@@ -2434,6 +2438,12 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
         return;
     }
     if (reset) reset_conversation(g_state);   // apaga a conversa em memória
+    // Regenerar: desfaz o turno anterior da MESMA pergunta antes de
+    // gerar de novo. Antes a resposta anterior (ex: papeis invertidos)
+    // ficava no historico/KV logo antes da pergunta repetida e
+    // envenenava a nova resposta. A nota ja gravada no cofre nao e
+    // apagada (limite honesto: regenerar nao reescreve o cofre).
+    else if (regenerar) desfazer_ultimo_turno(g_state, prompt);
     const bool confiavel = turno_confiavel(req);
     limpar_sinais_turno();
     if (confiavel) {
@@ -2811,7 +2821,8 @@ static void handle_agente(const HttpRequest& req, sock_t fd) {
     sampling.repeat_penalty = 1.25f;
     std::string pasta = expandir_home(g_opts.pasta_agente);
     std::vector<PromptMessage> msgs = {
-        {"system", instrucoes_agente_leitura()},
+        {"system", instrucoes_agente_leitura(nome_modelo_para_prompt(
+             g_state.identity.name, g_state.identity.file))},
         {"user", "Tarefa: " + tarefa}};
     std::string passos_json = "[";
     std::string resposta;

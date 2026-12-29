@@ -17,7 +17,7 @@ mínimo pro modelo usar. Rota rotulada:
   duplicar.
 - `Conversas/AAAA-MM-DD-HH-MM.md`: cada sessão vira nota, turno a
   turno, ligando `[[Perfil]]` e marcando o que foi guardado.
-- Sinal no turno: extração do dito agora antes de responder (nome já entra no mesmo turno, rota `turno_atual=K`), sinal curto/direto pro modelo pequeno: nome em destaque, regras usar só fatos/admitir não saber/não dizer sem acesso; teto corta extras, nunca nome/regras. Gravação depois da resposta; histórico só pergunta original.
+- Sinal no turno: extração do dito agora antes de responder (nome já entra no mesmo turno, rota `turno_atual=K`), sinal curto/direto pro modelo pequeno: papéis em destaque (o modelo pelo próprio nome, rodando no Luna — Luna é o motor/projeto, não o nome dele; quem fala é pessoa humana), regras usar só fatos/admitir não saber/não dizer sem acesso; teto corta extras, nunca papéis/regras. Gravação depois da resposta; histórico só pergunta original.
 
 ## Ligar/desligar
 

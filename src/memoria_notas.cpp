@@ -1,4 +1,5 @@
 #include "luna/memoria_notas.h"
+#include "luna/identidade_modelo.h"
 
 #include <algorithm>
 #include <cctype>
@@ -74,7 +75,7 @@ std::string valor_apos(const std::string& dobrado, const std::string& marcador,
     return resto;
 }
 
-// Nome e curto e a frase continua depois dele ("oi meu nome e paula
+// Nome e curto e a frase continua depois dele ("oi meu nome e marina
 // gostaria de saber..."): valor_apos engoliria o resto da frase como
 // se fosse nome. Aqui o nome sao 1-3 palavras (nome composto/sobrenome,
 // particula de/da/do no meio nao conta), parando em pontuacao, na
@@ -96,15 +97,31 @@ bool palavra_para_nome(const std::string& w) {
         // Pergunta sobre o dado nao e apresentacao ("meu nome e idade?").
         "idade", "nome", "endereco", "cidade", "trabalho", "profissao",
         "telefone", "email", "aniversario",
+        // "sou o/a X" so e nome se X nao for pronome, papel ou
+        // adjetivo ("sou o dono", "sou a assistente", "sou o mesmo"
+        // nao apresentam ninguem).
+        "eu", "ele", "ela", "dono", "dona", "criador", "criadora",
+        "assistente", "usuario", "usuaria", "cliente", "autor",
+        "autora", "responsavel", "primeiro", "primeira", "segundo",
+        "segunda", "mesmo", "mesma", "outro", "outra", "unico",
+        "unica", "novo", "nova", "maior", "menor", "melhor", "pior",
+        "ultimo", "ultima", "brasileiro", "brasileira",
+        "desenvolvedor", "programador",
     };
     for (const char* p : paradas) if (w == p) return true;
     return false;
 }
 
 std::string extrair_nome(const std::string& d) {
+    // "sou o/a <nome>" e apresentacao comum ("Sou o rafael") e vem
+    // DEPOIS dos marcadores explicitos: se a frase traz os dois, o
+    // explicito (geralmente mais completo) vence. Sem artigo nao
+    // entra ("sou brasileiro/desenvolvedor" nao e nome). Negacao
+    // logo antes continua barrada abaixo ("nao sou o rafael").
     static const char* marcadores[] = {
         "meu nome e: ", "meu nome e ", "me chamo ",
         "pode me chamar de ", "me chama de ",
+        "sou o ", "sou a ",
     };
     for (const char* m : marcadores) {
         std::string marcador = m;
@@ -122,7 +139,7 @@ std::string extrair_nome(const std::string& d) {
             int palavras_nome = 0;
             while (i < d.size() && palavras_nome < 3) {
                 while (i < d.size() && d[i] == ' ') ++i;
-                // Pontuacao encerra o nome ("paula, gostaria...").
+                // Pontuacao encerra o nome ("marina, gostaria...").
                 if (i >= d.size() ||
                     std::string(",.;!?:\n").find(d[i]) != std::string::npos)
                     break;
@@ -219,13 +236,47 @@ bool categoria_unica(const std::string& c) {
     return c == "nome" || c == "idade" || c == "cidade" || c == "trabalho";
 }
 
+// Nome novo e OUTRA pessoa? Mesmo nome, ou um completando o outro
+// ("marina" -> "marina silva"), e a mesma pessoa; nome diferente e
+// troca de pessoa no perfil unico.
+bool troca_de_pessoa(const std::vector<Fato>& atuais,
+                     const std::vector<Fato>& novos) {
+    std::string nome_novo;
+    for (auto& n : novos)
+        if (n.categoria == "nome") nome_novo = dobrar(n.valor);
+    if (nome_novo.empty()) return false;
+    for (auto& f : atuais) {
+        if (f.categoria != "nome") continue;
+        std::string nome_velho = dobrar(f.valor);
+        if (nome_velho == nome_novo) continue;
+        auto prefixo = [](const std::string& a, const std::string& b) {
+            return a.size() > b.size() && a.compare(0, b.size(), b) == 0 &&
+                   a[b.size()] == ' ';
+        };
+        if (prefixo(nome_novo, nome_velho) ||
+            prefixo(nome_velho, nome_novo))
+            continue;
+        return true;
+    }
+    return false;
+}
+
 // Funde fatos novos nos atuais: categoria unica substitui, multipla
 // acumula sem duplicar; teto de fatos (sai o mais velho nao-unico).
 // Mesma regra p/ persistir (registrar_turno) e p/ o sinal do turno
 // atual (sinal_para_turno) — o sinal nunca mostra o que o perfil
 // nao guardaria.
+//
+// TROCA DE PESSOA (nome novo diferente do guardado): o perfil e
+// unico, entao os fatos da pessoa anterior (idade, cidade, gostos,
+// projetos...) NAO passam p/ a nova — misturar pessoas e o erro a
+// evitar. Limpa os atuais e ficam so os fatos ditos neste turno
+// junto do nome novo. Preco honesto: corrigir o nome da MESMA
+// pessoa p/ um nome totalmente diferente tambem limpa o perfil
+// (as notas de conversa no cofre nao sao apagadas).
 void fundir_fatos(std::vector<Fato>& atuais,
                   const std::vector<Fato>& novos) {
+    if (troca_de_pessoa(atuais, novos)) atuais.clear();
     for (auto& n : novos) {
         if (categoria_unica(n.categoria))
             atuais.erase(std::remove_if(atuais.begin(), atuais.end(),
@@ -248,7 +299,8 @@ void fundir_fatos(std::vector<Fato>& atuais,
 std::string montar_sinal(const std::vector<Fato>& fatos,
                          const std::vector<ResultadoBusca>& notas,
                          std::string& rota, size_t teto_chars,
-                         long long turno_atual) {
+                         long long turno_atual,
+                         const std::string& nome_modelo) {
     if (fatos.empty() && notas.empty()) return "";
     // Sinal CURTO e DIRETO p/ modelo pequeno (Qwen 0.5B): o texto
     // antigo era longo, meta ("o modelo nao salvou isto") e opcional
@@ -264,8 +316,17 @@ std::string montar_sinal(const std::vector<Fato>& fatos,
     const bool so_nome = fatos.size() == 1 && !nome.empty() &&
                          notas.empty();
 
-    std::string cabeca = "[Memória do app — fatos guardados sobre o usuário]\n";
-    if (!nome.empty()) cabeca += "Nome do usuário: " + nome + ".\n";
+    // Papeis explicitos e curtos: o sinal longo/meta fazia o modelo
+    // negar memoria ou copiar a descricao do assistente p/ a
+    // pessoa. Quem responde e o modelo carregado, pelo proprio
+    // nome (Qwen/LFM/...), rodando no Luna — Luna e o motor/
+    // projeto, nao o nome dele. Nome da pessoa aqui ja e o do
+    // turno atual quando dito agora (sinal_para_turno funde antes).
+    std::string cabeca = "[Memória do app]\n";
+    cabeca += "Papéis: " + clausula_identidade_modelo(nome_modelo) +
+              " (motor/projeto, não seu nome). Quem fala com você é ";
+    if (!nome.empty()) cabeca += nome + ", pessoa humana.\n";
+    else cabeca += "pessoa humana.\n";
 
     std::string corpo;
     for (auto& f : fatos) {
@@ -279,12 +340,11 @@ std::string montar_sinal(const std::vector<Fato>& fatos,
 
     std::string regras;
     if (so_nome)
-        regras = "Você sabe só o nome dele: " + nome +
-                 ". Se perguntarem o que sabe sobre ele, diga só isso. ";
-    regras += "Use só estes fatos sobre o usuário. O que não estiver "
-              "aqui, você não sabe: diga que não sabe. Não invente. "
-              "Não diga que está sem acesso à memória: estes fatos "
-              "foram entregues a você agora.";
+        regras = "Você só sabe o nome guardado. ";
+    regras += "Não confunda a pessoa com você nem com outra pessoa. "
+              "Nome dito agora vence o guardado. Use só estes fatos; "
+              "o resto, diga que não sabe. Não invente nem diga que "
+              "está sem acesso à memória.";
 
     // Teto corta o CORPO (fatos extras/notas), nunca o nome nem as
     // regras do fim — cortar o fim era o que apagava a instrucao.
@@ -541,7 +601,7 @@ std::vector<Fato> Cofre::registrar_turno(const std::string& usuario,
     std::string bloco = "\n## " + agora_carimbo() + " (" + origem + ")\n\n"
                         "**Usuario:** " + usuario_curto + "\n";
     if (!assistente_curto.empty())
-        bloco += "\n**Luna:** " + assistente_curto + "\n";
+        bloco += "\n**Assistente:** " + assistente_curto + "\n";
     for (auto& f : novos)
         bloco += "\n> Guardado no [[Perfil]]: " + f.categoria + " = " +
                  f.valor + " (extracao por regra do app)\n";
@@ -606,7 +666,8 @@ std::vector<ResultadoBusca> Cofre::buscar(const std::string& consulta,
 }
 
 std::string Cofre::sinal_para(const std::string& pergunta, std::string& rota,
-                              size_t teto_chars) const {
+                              size_t teto_chars,
+                              const std::string& nome_modelo) const {
     rota.clear();
     if (!ativo_) return "";
     std::vector<Fato> fatos = perfil();
@@ -616,13 +677,14 @@ std::string Cofre::sinal_para(const std::string& pergunta, std::string& rota,
         [&](const ResultadoBusca& n) {
             return n.caminho == "Perfil.md" || n.caminho == nota_conversa_;
         }), notas.end());
-    return montar_sinal(fatos, notas, rota, teto_chars, -1);
+    return montar_sinal(fatos, notas, rota, teto_chars, -1, nome_modelo);
 }
 
 std::string Cofre::sinal_para_turno(const std::string& pergunta,
                                     const std::string& origem,
                                     std::string& rota,
-                                    size_t teto_chars) const {
+                                    size_t teto_chars,
+                                    const std::string& nome_modelo) const {
     rota.clear();
     if (!ativo_) return "";
     // Extrai ANTES de responder: o fato dito agora (ex: o nome) ja
@@ -631,6 +693,9 @@ std::string Cofre::sinal_para_turno(const std::string& pergunta,
     std::vector<Fato> novos = extrair_fatos(
         pergunta.substr(0, kMaxTextoTurno), origem, data_hoje());
     std::vector<Fato> fatos = perfil();
+    // Troca de pessoa neste turno: nota antiga do cofre pode ser da
+    // pessoa anterior, entao nao entra no sinal deste turno.
+    bool trocou = troca_de_pessoa(fatos, novos);
     fundir_fatos(fatos, novos);
     // Fato do turno atual na frente: o teto do sinal corta o fim, e
     // o que o usuario acabou de dizer nao pode ser o cortado.
@@ -641,13 +706,14 @@ std::string Cofre::sinal_para_turno(const std::string& pergunta,
                     return true;
             return false;
         });
-    std::vector<ResultadoBusca> notas = buscar(pergunta, 3);
+    std::vector<ResultadoBusca> notas =
+        trocou ? std::vector<ResultadoBusca>{} : buscar(pergunta, 3);
     notas.erase(std::remove_if(notas.begin(), notas.end(),
         [&](const ResultadoBusca& n) {
             return n.caminho == "Perfil.md" || n.caminho == nota_conversa_;
         }), notas.end());
     return montar_sinal(fatos, notas, rota, teto_chars,
-                        (long long)novos.size());
+                        (long long)novos.size(), nome_modelo);
 }
 
 std::vector<NotaInfo> Cofre::listar() const {

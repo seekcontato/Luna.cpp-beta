@@ -107,7 +107,15 @@ struct ChatState {
     // (memoria_notas.h), injetado antes da pergunta do turno. Quem
     // preenche e o serve/CLI; vazio = sem memoria neste turno.
     std::string memoria_sinal;
-    std::string memoria_rota;  // ex: "memoria:app-notas fatos=3 notas=1" 
+    std::string memoria_rota;  // ex: "memoria:app-notas fatos=3 notas=1"
+    // Ultimo sinal ja presente no KV vivo (bloco system). Sinal
+    // identico no turno seguinte nao entra de novo: repetir o bloco
+    // a cada turno enchia a janela e empilhava instrucoes velhas
+    // (ex: nome antigo) atras do bloco novo. Recompor a janela
+    // (rebuild/reset/cancelar/stateless) limpa isto, porque o KV
+    // recomposto nao contem sinal nenhum (historico guarda so a
+    // pergunta original).
+    std::string memoria_sinal_no_kv;
 };
 
 // Checagem de RAM + carrega o modelo + lê a identidade dele.
@@ -119,8 +127,10 @@ std::string   identity_report(const ChatState& S);   // texto multi-linha p/ exi
 // Janela de contexto efetiva, em tokens (nunca passa do KV cache do backend).
 int context_budget(const ChatState& S);
 
-// Texto do prompt de sistema (1.8.5: universal, um só para todos os modelos,
-// sem menção ao luna) — exposto para os testes verificarem o texto exato.
+// Texto do prompt de sistema — exposto para os testes verificarem o texto
+// exato. Padrão: o modelo se apresenta pelo próprio nome (metadados),
+// rodando no Luna (motor/projeto, não o nome dele); papéis humano/
+// assistente explícitos. LUNA_SYS_PROMPT troca (full = padrão + detalhes).
 std::string system_prompt_text(const ChatState& S);
 
 // Prepara a janela: system prompt (universal) + os turnos mais recentes da
@@ -157,6 +167,14 @@ std::string branches_report(const ChatState& S);
 
 // Esquece a conversa atual (janela + histórico em memória).
 void reset_conversation(ChatState& S);
+
+// Desfaz o ultimo turno (regenerar): tira pergunta+resposta do
+// historico e marca a janela p/ recompor, p/ a resposta anterior
+// (ex: invertida) nao envenenar a nova geracao da mesma pergunta.
+// So desfaz se a ultima pergunta guardada for `pergunta_esperada`.
+// Devolve true se desfez.
+bool desfazer_ultimo_turno(ChatState& S,
+                           const std::string& pergunta_esperada);
 
 // ---- geracao stateless (fatia serve / API estilo OpenAI) ----
 // Gera a partir das mensagens do pedido, SEM ler nem gravar o historico/

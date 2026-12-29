@@ -1,5 +1,6 @@
 #include <map>
 #include "luna/engine.h"
+#include "luna/identidade_modelo.h"
 #include "luna/gpu.h"
 #include "luna/sysinfo.h"
 #include "luna/quant.h"
@@ -225,12 +226,22 @@ static void prefill(ChatState& S, const std::vector<int32_t>& toks, int start, i
 }
 
 // O prompt de sistema é reprocessado a CADA início de conversa — logo, cada
-// token dele é latência. O padrão é UM SÓ para todos os modelos (1.8.5): não
-// menciona o luna nem o nome do modelo. LUNA_SYS_PROMPT=full traz o universal
-// + os detalhes do modelo, e LUNA_SYS_PROMPT="texto" usa um prompt próprio.
-static const char* kSysPromptUniversal =
-    "Você é um assistente pessoal rodando localmente neste aparelho. "
-    "Responda em português, de forma breve e direta, chamando o usuário de Senhor.";
+// token dele é latência. O padrão é curto e fixa os papéis sem trocar a
+// identidade de ninguém: Luna é o motor/projeto; quem responde é o modelo
+// carregado, pelo próprio nome dos metadados (Qwen é Qwen, LFM é LFM),
+// rodando no Luna. Quem fala é pessoa humana, nunca IA/assistente — foi a
+// inversão vista no aparelho ("Sou o Rafael" respondido como se a pessoa
+// fosse o assistente). LUNA_SYS_PROMPT=full acrescenta arquitetura/
+// tamanho/quantização, e LUNA_SYS_PROMPT="texto" usa um prompt próprio.
+static std::string sys_prompt_padrao(const ModelIdentity& d) {
+    std::string clausula = clausula_identidade_modelo(d.name, d.file);
+    clausula[0] = 'V';  // "você" -> "Você" (o 'v' é ASCII, 1 byte)
+    return clausula +
+           " (motor/projeto, não seu nome). "
+           "Quem fala é pessoa humana, nunca IA/assistente. "
+           "Nome dito agora vence o guardado. "
+           "Português, breve e direto.";
+}
 
 static bool is_gpt2_model(const ChatState& S) {
     return arch_family(S.identity.arch) == "gpt2";
@@ -261,13 +272,23 @@ static std::string sys_text(const ChatState& S) {
     std::string body;
     if (custom && *custom) {
         if (std::strcmp(custom, "full") == 0) {
-            body = std::string(kSysPromptUniversal) + " Você é o modelo " + d.name +
-                   " (" + d.arch + ", " + sz + ", " + d.quant + ").";
+            body = sys_prompt_padrao(d);
+            std::string detalhes;
+            for (const std::string& campo :
+                 {campo_modelo_para_prompt(d.arch),
+                  campo_modelo_para_prompt(sz),
+                  campo_modelo_para_prompt(d.quant)}) {
+                if (campo.empty()) continue;
+                if (!detalhes.empty()) detalhes += ", ";
+                detalhes += campo;
+            }
+            if (!detalhes.empty())
+                body += " Detalhes do modelo: " + detalhes + ".";
         } else {
             body = custom;
         }
     } else {
-        body = kSysPromptUniversal;
+        body = sys_prompt_padrao(d);
     }
     // GPT-2 (ex: MiniGPT) não tem tokens <|im_start|>/<|im_end|>: eles
     // virariam pedaços de BPE / seriam descartados e comeriam o contexto
@@ -278,8 +299,14 @@ static std::string sys_text(const ChatState& S) {
     // janela inteira. Usa a versão curta (~40 tokens) e deixa espaço
     // para a pergunta e para a resposta.
     if (is_gpt2_model(S) && context_budget(S) <= 128) return "";
-    if (is_gpt2_model(S) && context_budget(S) <= 256)
-        return "Voce e " + d.name + ". Responda em portugues, de forma breve.\n\n";
+    if (is_gpt2_model(S) && context_budget(S) <= 256) {
+        const std::string nome = nome_modelo_para_prompt(d.name, d.file);
+        return "Voce e " +
+               (nome.empty() ? std::string("um assistente de IA") : nome) +
+               ", rodando no Luna (motor, nao seu nome). "
+               "Quem fala e pessoa humana. "
+               "Responda em portugues, de forma breve.\n\n";
+    }
     if (is_gpt2_model(S)) return body + "\n\n";
     std::string t = chat_tmpl(S);
     // Llama 3 Instruct: BOS + header de sistema, fechado com <|eot_id|>
@@ -371,6 +398,27 @@ static std::string branch_block_text(const ChatState& S) {
     return "<|im_start|>system\nResumo da conversa anterior: " + S.branch_summary + "\n<|im_end|>\n";
 }
 
+// Bloco do sinal de memoria do app (notas locais) como SYSTEM, antes
+// do turno do usuario. Antes o sinal entrava DENTRO do turno user,
+// antes da pergunta: o texto do sinal fala com o assistente na 2a
+// pessoa ("Voce sabe so o nome dele... Use so estes fatos... foram
+// entregues a voce agora") e o usuario em 3a pessoa — dentro do
+// turno user, um modelo pequeno (0.5B) le isso como fala do usuario
+// e confunde os papeis (ex: "Sou o rafael" com nome guardado
+// "marina" virou o usuario tratado como assistente de IA). Como
+// system, a instrucao vem de quem manda e o turno user guarda so as
+// palavras do usuario. Template sem papel system utilizavel no meio
+// da conversa ([INST]/plain): devolve "" e o chamador mantem o
+// prefixo antigo dentro da instrucao/texto (limite honesto).
+static std::string sinal_sistema_texto(const ChatState& S,
+                                       const std::string& sinal) {
+    if (sinal.empty() || is_plain_model(S) || is_inst_model(S)) return "";
+    if (chat_tmpl(S) == "llama3")
+        return "<|start_header_id|>system<|end_header_id|>\n\n" + sinal +
+               "<|eot_id|>";
+    return "<|im_start|>system\n" + sinal + "<|im_end|>\n";
+}
+
 // Tira o raciocínio (<think>...</think>) do que vai pro histórico.
 static std::string strip_think(const std::string& s) {
     std::string o = s;
@@ -449,6 +497,9 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     const Tokenizer& tok = S.backend->tokenizer();
     int budget = context_budget(S);
     S.backend->reset();
+    // Janela recomposta nao contem sinal de memoria (historico guarda
+    // so a pergunta original): o proximo sinal entra de novo.
+    S.memoria_sinal_no_kv.clear();
 
     auto sys_ids = tok.encode(sys_text(S));
     int reserve = reserve_for(S, budget);
@@ -531,7 +582,35 @@ void reset_conversation(ChatState& S) {
     S.visual_nota.clear();
     S.memoria_sinal.clear();
     S.memoria_rota.clear();
+    S.memoria_sinal_no_kv.clear();
     if (S.backend) S.backend->reset();
+}
+
+bool desfazer_ultimo_turno(ChatState& S,
+                           const std::string& pergunta_esperada) {
+    if (S.history.empty() ||
+        S.history.back().user != pergunta_esperada)
+        return false;
+    S.history.pop_back();
+    // Se o turno desfeito abria a ramificacao atual, volta p/ a
+    // anterior (senao branch_from apontaria alem do historico).
+    while (S.branch_starts.size() > 1 &&
+           S.branch_starts.back() > S.history.size()) {
+        S.branch_starts.pop_back();
+        if (!S.branch_summaries.empty()) S.branch_summaries.pop_back();
+    }
+    S.branch = (int)S.branch_starts.size();
+    S.branch_from = S.branch_starts.empty() ? 0 : S.branch_starts.back();
+    S.branch_summary = S.branch_summaries.empty()
+                           ? "" : S.branch_summaries.back();
+    // KV contem a resposta desfeita: recompoe no proximo turno a
+    // partir do historico (sem ela). O sinal de memoria tambem sai
+    // do KV e entra de novo no turno regenerado.
+    S.initialized = false;
+    S.tokens_seen.clear();
+    S.cached_pos = 0;
+    S.memoria_sinal_no_kv.clear();
+    return true;
 }
 
 // ===========================================================================
@@ -771,27 +850,39 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // automático foi removido na 1.8.2 junto com o cérebro inteiro —
     // a resposta usa só a pergunta e o histórico em memória).
     std::string user_msg = user_msg_in;
-    // 1b) memoria do aplicativo (notas locais tipo Obsidian): sinal
-    // minimo antes da pergunta, rotulado. O historico guarda so a
-    // pergunta original — numa recomposicao de janela o sinal antigo
-    // nao volta (limite honesto, igual a imagem). Consome o sinal.
-    if (!S.memoria_sinal.empty()) {
-        user_msg = S.memoria_sinal + "\n\n" + user_msg_in;
+    // 1b) memoria do aplicativo (notas locais tipo Obsidian): o sinal
+    // entra como bloco SYSTEM antes do turno, nunca dentro do turno
+    // user (o texto do sinal instrui o assistente na 2a pessoa e
+    // fala do usuario na 3a — dentro do user, modelo pequeno confunde
+    // os papeis; ver sinal_sistema_texto). O turno user guarda so as
+    // palavras do usuario, e o historico tambem: numa recomposicao
+    // de janela o sinal antigo nao volta (limite honesto, igual a
+    // imagem), mas o sinal DESTE turno entra de novo (no_kv limpo no
+    // rebuild). Template sem system no meio ([INST]/plain): fallback
+    // antigo, sinal prefixado na instrucao/texto. Consome o sinal.
+    std::string sinal = S.memoria_sinal;
+    std::string bloco_sinal = sinal_sistema_texto(S, sinal);
+    const bool sinal_no_user = !sinal.empty() && bloco_sinal.empty();
+    if (!sinal.empty()) {
         if (S.memoria_rota.empty()) S.memoria_rota = "memoria:app-notas";
         S.memoria_sinal.clear();
+        if (sinal_no_user) user_msg = sinal + "\n\n" + user_msg_in;
     } else {
         S.memoria_rota.clear();
     }
-    auto encode_user = [&](const std::string& msg) {
-        return tok.encode(user_chunk_for(S, msg));
+    auto encode_user = [&](const std::string& msg, bool com_bloco) {
+        return tok.encode((com_bloco ? bloco_sinal : std::string()) +
+                          user_chunk_for(S, msg));
     };
-    auto user_ids = encode_user(user_msg);
+    auto user_ids = encode_user(user_msg, true);
 
-    // 2) mensagem grande demais pra janela: encurta
+    // 2) mensagem grande demais pra janela: encurta a PERGUNTA (o
+    // bloco system do sinal nao e cortado; no fallback [INST]/plain
+    // o corte continua sendo no fim do texto combinado, como antes).
     const int cap = max_in;
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
-        user_ids = encode_user(user_msg);
+        user_ids = encode_user(user_msg, true);
         if (live_stats) std::fprintf(stderr, "[ctx] mensagem maior que a janela -- encurtada pra caber\n");
     }
 
@@ -824,7 +915,7 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                 std::to_string(vis.hidden) + " dims, modelo espera " +
                 std::to_string(hidden_modelo) + " (mmproj de outro modelo?)";
         else {
-            pre_ids = tok.encode("<|im_start|>user\n");
+            pre_ids = tok.encode(bloco_sinal + "<|im_start|>user\n");
             pos_ids = tok.encode(user_msg + "<|im_end|>\n<|im_start|>assistant\n" +
                 (empty_think_needed(S) ? "<think>\n\n</think>\n\n" : ""));
             auto marcador = [&](const std::string& nome) {
@@ -855,14 +946,39 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
             usa_visual = true;
         }
     }
-    const int custo_visual = usa_visual
+    int custo_visual = usa_visual
         ? (int)pre_ids.size() + (int)feed_visual.size() + (int)pos_ids.size()
         : (int)user_ids.size();
+    auto custo_atual = [&]() {
+        return usa_visual
+            ? (int)pre_ids.size() + (int)feed_visual.size() +
+                  (int)pos_ids.size()
+            : (int)user_ids.size();
+    };
+
+    // 2c) sinal identico ao que ja esta no KV vivo: nao repete o
+    // bloco system (repetir a cada turno enchia a janela e empilhava
+    // instrucao velha atras da nova). So vale sem recomposicao: se a
+    // janela esta cheia, o rebuild apaga o sinal do KV e o bloco
+    // DESTE turno tem que entrar.
+    const bool janela_cheia =
+        (int)S.tokens_seen.size() + custo_visual + reserve > budget;
+    if (!janela_cheia && !bloco_sinal.empty() &&
+        sinal == S.memoria_sinal_no_kv) {
+        bloco_sinal.clear();
+        user_ids = encode_user(user_msg, false);
+        if (usa_visual) pre_ids = tok.encode("<|im_start|>user\n");
+        custo_visual = custo_atual();
+    }
 
     // 3) janela cheia: nova ramificação (resumo + últimos turnos
     // herdados) em vez de descartar os turnos antigos.
-    if ((int)S.tokens_seen.size() + custo_visual + reserve > budget)
+    if (janela_cheia)
         maybe_branch(S, custo_visual, live_stats);
+    // Sinal deste turno fica registrado como presente no KV (o
+    // rebuild acima, se houve, limpou o registro antes disto).
+    if (!sinal.empty() && !sinal_no_user)
+        S.memoria_sinal_no_kv = sinal;
     if (usa_visual &&
         (int)S.tokens_seen.size() + custo_visual + reserve > budget) {
         // Mesmo apos ramificar nao cabe (imagem grande + janela curta):

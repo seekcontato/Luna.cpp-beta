@@ -75,18 +75,26 @@ public:
 
     // Sinal minimo p/ injetar no turno: perfil + notas relevantes a
     // pergunta, com teto de caracteres. Curto e direto p/ modelo
-    // pequeno: nome em destaque, regras imperativas no fim (usar so
-    // os fatos guardados, admitir o que nao sabe, nunca dizer que
-    // esta sem acesso); o teto corta fatos/notas, nao nome/regras.
+    // pequeno: papeis em destaque (o modelo pelo proprio nome,
+    // rodando no Luna — Luna e o motor/projeto, nao o nome dele;
+    // quem fala e pessoa humana), regras imperativas no fim (usar
+    // so os fatos guardados, admitir o que nao sabe, nunca dizer
+    // que esta sem acesso); o teto corta fatos/notas, nao
+    // papeis/regras. nome_modelo = identidade do modelo carregado
+    // (general.name); vazio/ambiguo cai no generico sem inventar.
     // Vazio se nada guardado.
     // rota (saida): "memoria:app-notas fatos=N notas=M".
     std::string sinal_para(const std::string& pergunta, std::string& rota,
-                           size_t teto_chars = 700) const;
+                           size_t teto_chars = 700,
+                           const std::string& nome_modelo = "") const;
 
     // Sinal do turno ATUAL: extrai os fatos do que o usuario acabou
     // de dizer e funde com o perfil guardado (categoria unica nova
     // substitui a velha ja neste sinal; fato do turno vai na frente
-    // p/ nao cair no teto) + notas relevantes. NAO persiste nada —
+    // p/ nao cair no teto) + notas relevantes. Nome novo diferente
+    // do guardado = troca de pessoa: fatos e notas da pessoa
+    // anterior nao entram no sinal (nem no perfil, ao registrar).
+    // NAO persiste nada —
     // quem grava e registrar_turno depois da resposta (re-extrai e
     // deduplica/substitui igual). rota (saida):
     // "memoria:app-notas fatos=N notas=M turno_atual=K" (K = fatos
@@ -94,7 +102,8 @@ public:
     std::string sinal_para_turno(const std::string& pergunta,
                                  const std::string& origem,
                                  std::string& rota,
-                                 size_t teto_chars = 700) const;
+                                 size_t teto_chars = 700,
+                                 const std::string& nome_modelo = "") const;
 
     // Busca por palavras nas notas (titulo pesa mais). Sem rede.
     std::vector<ResultadoBusca> buscar(const std::string& consulta,
