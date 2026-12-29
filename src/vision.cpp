@@ -516,7 +516,9 @@ bool decode_image(const std::string& path, ImagePixels& out, std::string& err) {
 
 bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImagePixels& out,
                         std::string& err, int max_lado,
-                        long long max_pixels) {
+                        long long max_pixels, bool permitir_parcial,
+                        std::string* aviso) {
+    if (aviso) aviso->clear();
     if (max_lado <= 0) max_lado = 8192;
     if (max_pixels <= 0) max_pixels = 16LL * 1024 * 1024;
     if (bytes.size() < 4) { err = "imagem muito pequena ou vazia."; return false; }
@@ -526,8 +528,15 @@ bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImagePixels& out,
         return decode_bmp(bytes, out, err, max_lado, max_pixels);
     if (bytes[0] == 'P' && bytes[1] == '6')
         return decode_ppm(bytes, out, err, max_lado, max_pixels);
-    if (bytes[0] == 0xFF && bytes[1] == 0xD8)
-        return decode_jpeg(bytes, out, err, max_lado, max_pixels);
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+        bool ok = decode_jpeg(bytes, out, err, max_lado, max_pixels,
+                              permitir_parcial, nullptr);
+        if (ok && !err.empty()) {  // parcial: aviso rotulado, nao falha
+            if (aviso) *aviso = err;
+            err.clear();
+        }
+        return ok;
+    }
     err = "formato de imagem nao reconhecido (esperava PNG, JPEG, PPM ou BMP).";
     return false;
 }

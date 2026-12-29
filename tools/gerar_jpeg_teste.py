@@ -121,7 +121,7 @@ class _BitWriter:
         self.flush()
 
 
-def _huffman_codes(freq, fake):
+def _huffman_codes(freq, fake, inverter_ordem_dht=False):
     """Códigos canônicos de Huffman a partir das frequências (símbolo->(código, bits)).
     Devolve também counts[16] e symbols[] no formato do segmento DHT.
     `fake` é um símbolo válido da tabela (que não ocorre) usado quando
@@ -152,7 +152,18 @@ def _huffman_codes(freq, fake):
         counts = [0] * 16
         for s, d in dep.items():
             counts[d - 1] += 1
-        symbols = sorted(dep, key=lambda s: (dep[s], s))
+        # A ordem dos simbolos dentro de cada comprimento no DHT e a
+        # ordem em que os codigos canonicos sao atribuidos — NAO e
+        # obrigatoriamente crescente. Tabelas otimizadas (canvas do
+        # navegador/Android/mozjpeg) listam por frequencia; o grupo de
+        # comprimento 16 do PIL optimize=True, p.ex., sai embaralhado.
+        # inverter_ordem_dht gera esse caso de proposito (regressao do
+        # "MCU 937 de 1200": decodificador que reordenava os simbolos
+        # por valor trocava o significado dos codigos raros).
+        if inverter_ordem_dht:
+            symbols = sorted(dep, key=lambda s: (dep[s], -s))
+        else:
+            symbols = sorted(dep, key=lambda s: (dep[s], s))
         code = 0
         codes = {}
         k = 0
@@ -172,14 +183,15 @@ def _huffman_codes(freq, fake):
         if last[0] != (1 << last[1]) - 1:
             break
         # Alonga o símbolo correspondente em 1 bit e recalcula.
-        alvo = max(depth, key=lambda s: (depth[s], s))
+        alvo = next(s for s, c in codes.items() if c == last)
         depth[alvo] += 1
         assert max(depth.values()) <= 16, "código de Huffman com mais de 16 bits"
         codes, counts, symbols = _codes_from_depth(depth)
     return codes, counts, symbols
 
 
-def encode_jpeg(rgb, qualidade=90, subsampling="444", restart=0):
+def encode_jpeg(rgb, qualidade=90, subsampling="444", restart=0,
+                inverter_ordem_dht=False):
     """rgb: array numpy (h, w, 3) uint8. Devolve bytes de um JPEG baseline.
     subsampling: '444', '422', '420' ou 'gray'."""
     h, w, _ = rgb.shape
@@ -278,9 +290,11 @@ def encode_jpeg(rgb, qualidade=90, subsampling="444", restart=0):
     # componentes): uma tabela vazia não tem símbolo para codificar
     # (o caso cinza não tem tabela 1).
     usados = sorted({0 if tq == 0 else 1 for _, _, _, tq in comps})
-    codes_dc = {t: _huffman_codes(freq_dc[t], 0 if 0 not in freq_dc[t] else 11)
+    codes_dc = {t: _huffman_codes(freq_dc[t], 0 if 0 not in freq_dc[t] else 11,
+                                  inverter_ordem_dht)
                 for t in usados}
-    codes_ac = {t: _huffman_codes(freq_ac[t], 0xF0 if 0x00 in freq_ac[t] else 0x00)
+    codes_ac = {t: _huffman_codes(freq_ac[t], 0xF0 if 0x00 in freq_ac[t] else 0x00,
+                                  inverter_ordem_dht)
                 for t in usados}
 
     out = bytearray()
@@ -449,6 +463,24 @@ def gerar():
     assert pil444.size == (34, 18), pil444.size
     fixtures["kJpegRestart444_34x18"] = dados444
 
+    # 6) Codificador proprio, 4:2:0, 64x48, q70 (qualidade do canvas
+    #    do navegador), simbolos do DHT em ordem DECRESCENTE dentro de
+    #    cada comprimento (tabela "otimizada"). JPEG valido (PIL abre);
+    #    decodificador que reordena simbolos por valor quebra aqui —
+    #    era o erro "dados do scan JPEG corrompidos ou truncados
+    #    (MCU 937 de 1200)" do frame 480x640 da camera no navegador.
+    arr = np.zeros((48, 64, 3), dtype=np.uint8)
+    for y in range(48):
+        for x in range(64):
+            arr[y, x] = ((x * 4 + (37 if (x // 8 + y // 8) % 2 else 0)) % 256,
+                         (y * 5 + (x % 7) * 9) % 256,
+                         ((x + y) * 3 + (53 if x % 11 == 0 else 0)) % 256)
+    dados_dht = encode_jpeg(arr, qualidade=70, subsampling="420",
+                            inverter_ordem_dht=True)
+    pil_dht = Image.open(__import__("io").BytesIO(dados_dht)).convert("RGB")
+    assert pil_dht.size == (64, 48), pil_dht.size
+    fixtures["kJpegDhtInvertido_64x48"] = dados_dht
+
     # 5) PIL progressivo, 8x8 (o decodificador deve RECUSAR).
     buf = __import__("io").BytesIO()
     Image.new("RGB", (8, 8), (0, 255, 0)).save(buf, "JPEG", quality=90,
@@ -465,6 +497,9 @@ def gerar():
                                              [(4, 9), (29, 9), (16, 0), (17, 17)]),
         "kJpegRestart444_34x18": _amostras_pil(fixtures["kJpegRestart444_34x18"],
                                                 [(4, 9), (29, 9), (16, 0), (17, 17)]),
+        "kJpegDhtInvertido_64x48": _amostras_pil(
+            fixtures["kJpegDhtInvertido_64x48"],
+            [(0, 0), (20, 12), (40, 30), (63, 47), (31, 24)]),
     }
     return fixtures, amostras
 

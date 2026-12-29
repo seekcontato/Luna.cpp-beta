@@ -101,6 +101,11 @@ struct ChatState {
     SinalVisualPendente visual_pendente;
     std::string visual_rota;  // rota do ultimo turno ("" = sem imagem)
     std::string visual_nota;  // aviso honesto (sinal descartado etc.)
+    // Falha de codificacao do frame ANTES do turno (serve: sem VL,
+    // sem mmproj, encoder falhou). Quem preenche e o serve; o
+    // chat_reply consome e responde a recusa honesta em vez de gerar
+    // texto cego que pode fingir que viu a imagem.
+    std::string visual_falha_pendente;
 
     // ---- memoria tipo Obsidian (app guarda, modelo nao salva) ----
     // Sinal minimo montado pelo aplicativo a partir das notas locais

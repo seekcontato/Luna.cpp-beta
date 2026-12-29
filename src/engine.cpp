@@ -503,18 +503,26 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
 
     auto sys_ids = tok.encode(sys_text(S));
     int reserve = reserve_for(S, budget);
-    if ((int)sys_ids.size() > budget - reserve) {
+    // `incoming` (pergunta + imagem do turno) tem espaco RESERVADO:
+    // nem o prompt de sistema nem o resumo herdado podem comer os
+    // tokens da imagem. Antes o resumo podia ocupar todo o espaco
+    // livre e a imagem (ex: 234 tokens) era descartada por "nao
+    // caber" mesmo depois de ramificar.
+    const int sys_cap = std::max(0, budget - reserve - incoming);
+    if ((int)sys_ids.size() > sys_cap) {
         std::fprintf(stderr, "[ctx] aviso: prompt do sistema tem %zu tokens e a janela so tem %d — cortado para caber\n",
                      sys_ids.size(), budget);
-        sys_ids.resize(std::max(0, budget - reserve));
+        sys_ids.resize(sys_cap);
     }
     S.sys_tokens = (int)sys_ids.size();
     // O resumo herdado entra na janela junto com o sistema e conta no
     // espaço livre antes dos turnos (se não couber, é cortado — nunca
-    // pode estourar a janela nem comer o espaço da resposta).
+    // pode estourar a janela nem comer o espaço da resposta nem o
+    // espaco reservado pro turno que vai entrar, imagem incluida).
     auto sum_ids = tok.encode(branch_block_text(S));
     int free_space = budget - S.sys_tokens - reserve;
-    if ((int)sum_ids.size() > free_space) sum_ids.resize(std::max(0, free_space));
+    const int sum_cap = std::max(0, free_space - incoming);
+    if ((int)sum_ids.size() > sum_cap) sum_ids.resize(sum_cap);
     free_space -= (int)sum_ids.size();
     int keep_budget = std::max(0, std::min(free_space - incoming, free_space * 2 / 5));
 
@@ -580,6 +588,7 @@ void reset_conversation(ChatState& S) {
     S.visual_pendente.limpar();
     S.visual_rota.clear();
     S.visual_nota.clear();
+    S.visual_falha_pendente.clear();
     S.memoria_sinal.clear();
     S.memoria_rota.clear();
     S.memoria_sinal_no_kv.clear();
@@ -799,6 +808,36 @@ static bool grammar_token_especial(const std::string& ts, int32_t id,
     return false;
 }
 
+// Recusa honesta de visao: houve imagem neste turno mas ela NAO
+// entrou no modelo (sem VL/mmproj, encoder falhou, nao coube nem
+// depois de ramificar...). NUNCA gerar texto cego: o modelo pequeno
+// responderia "vejo..." inventando. O aplicativo responde ele mesmo,
+// rotulado em visual_nota, emite pelo mesmo caminho de stream/TTS,
+// anota no historico que a imagem nao entrou e marca a janela p/
+// recompor (o turno nao passou pelo KV). Texto do app, nao do modelo.
+static std::string recusa_visual(ChatState& S, const std::string& user_msg_in,
+                                 const std::string& nota, bool stream_stdout,
+                                 const TokenCallback& on_token) {
+    S.visual_rota.clear();
+    S.visual_nota = nota;
+    std::string texto =
+        "Não consegui ver a imagem neste turno (" + nota +
+        "). Não vou responder como se tivesse visto; tente de novo "
+        "ou pergunte sem a imagem.";
+    if (stream_stdout) { std::fputs(texto.c_str(), stdout); std::fflush(stdout); }
+    if (on_token) on_token(texto, 1, 0.0);
+    S.history.push_back(
+        Turn{"[imagem NAO entrou no modelo: " + nota + "] " + user_msg_in,
+             texto});
+    S.memoria_sinal.clear();  // sinal era deste turno; nao vaza pro proximo
+    S.memoria_rota.clear();
+    S.initialized = false;  // KV nao contem este turno: recompoe depois
+    S.tokens_seen.clear();
+    S.cached_pos = 0;
+    S.memoria_sinal_no_kv.clear();
+    return texto;
+}
+
 std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         bool stream_stdout, bool live_stats,
                         const TokenCallback& on_token,
@@ -807,6 +846,14 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     S.grammar_note.clear();
     S.visual_rota.clear();
     S.visual_nota.clear();
+    // Frame que nem codificou (serve registrou a falha): recusa
+    // honesta ja, sem gerar texto cego fingindo que viu.
+    if (!S.visual_falha_pendente.empty() && !S.visual_pendente.ativo) {
+        std::string falha = S.visual_falha_pendente;
+        S.visual_falha_pendente.clear();
+        return recusa_visual(S, user_msg_in, falha, stream_stdout, on_token);
+    }
+    S.visual_falha_pendente.clear();
     // memoria_rota so vale se ESTE turno injetou sinal (abaixo).
     chat_init(S, live_stats);
     const Tokenizer& tok = S.backend->tokenizer();
@@ -879,7 +926,16 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // 2) mensagem grande demais pra janela: encurta a PERGUNTA (o
     // bloco system do sinal nao e cortado; no fallback [INST]/plain
     // o corte continua sendo no fim do texto combinado, como antes).
-    const int cap = max_in;
+    // Com imagem pendente, os tokens dela (embeddings + marcadores)
+    // ficam RESERVADOS antes do corte: a pergunta nao pode encher a
+    // janela e empurrar a imagem pra fora (era um caminho do
+    // descarte "imagem de 234 tokens nao cabe").
+    const int reserva_imagem =
+        (S.visual_pendente.ativo && S.visual_pendente.n_tokens() > 0)
+            ? S.visual_pendente.n_tokens() +
+                  (int)S.visual_pendente.view_tokens.size() + 4
+            : 0;
+    const int cap = std::max(16, max_in - reserva_imagem);
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
         user_ids = encode_user(user_msg, true);
@@ -890,14 +946,17 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // entram DENTRO do turno do usuario, antes da pergunta, com os
     // marcadores do LFM2.5-VL — mesmo formato do `luna describe`.
     // Sem backend com forward_embd, template nao-ChatML ou janela sem
-    // espaco, o sinal e DESCARTADO com nota honesta (nunca finge que
-    // viu). O sinal vale p/ UM turno: consumido ou descartado, limpa.
+    // espaco (mesmo depois de ramificar), o turno vira RECUSA
+    // honesta do aplicativo — nunca gera texto cego fingindo que
+    // viu. O sinal vale p/ UM turno: consumido ou recusado, limpa.
     SinalVisualPendente vis = std::move(S.visual_pendente);
     S.visual_pendente.limpar();
     struct ItemVisual { int32_t id; const float* emb; };
     std::vector<ItemVisual> feed_visual;
     std::vector<int32_t> pre_ids, pos_ids;
     bool usa_visual = false;
+    if (vis.ativo && vis.n_tokens() <= 0)
+        S.visual_nota = "sinal visual vazio: encoder nao gerou tokens de imagem";
     if (vis.ativo && vis.n_tokens() > 0) {
         int hidden_modelo = 0;
         if (const TensorInfo* te = S.gguf.tensor("token_embd.weight"))
@@ -956,13 +1015,19 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
             : (int)user_ids.size();
     };
 
+    // Reserva da resposta neste turno: com imagem, ver a imagem vale
+    // mais que resposta longa — a reserva encolhe p/ no maximo
+    // 96+8 tokens antes de qualquer descarte (a geracao para no
+    // limite da janela de qualquer jeito; a nota avisa o corte).
+    const int reserve_turno = usa_visual ? std::min(reserve, 104) : reserve;
+
     // 2c) sinal identico ao que ja esta no KV vivo: nao repete o
     // bloco system (repetir a cada turno enchia a janela e empilhava
     // instrucao velha atras da nova). So vale sem recomposicao: se a
     // janela esta cheia, o rebuild apaga o sinal do KV e o bloco
     // DESTE turno tem que entrar.
     const bool janela_cheia =
-        (int)S.tokens_seen.size() + custo_visual + reserve > budget;
+        (int)S.tokens_seen.size() + custo_visual + reserve_turno > budget;
     if (!janela_cheia && !bloco_sinal.empty() &&
         sinal == S.memoria_sinal_no_kv) {
         bloco_sinal.clear();
@@ -972,23 +1037,48 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     }
 
     // 3) janela cheia: nova ramificação (resumo + últimos turnos
-    // herdados) em vez de descartar os turnos antigos.
+    // herdados) em vez de descartar os turnos antigos — e, com
+    // imagem, ramificar ANTES de pensar em descartar a imagem: o
+    // rebuild reserva `custo_visual` (sistema/resumo/turnos herdados
+    // encolhem, a imagem nao).
     if (janela_cheia)
         maybe_branch(S, custo_visual, live_stats);
+    if (usa_visual &&
+        (int)S.tokens_seen.size() + custo_visual + reserve_turno > budget &&
+        S.branch_from < S.history.size()) {
+        // Ainda nao coube: ramificacao mais funda — TODOS os turnos
+        // da ramificacao atual viram resumo (capado pela reserva da
+        // imagem no rebuild), nenhum turno herdado verbatim.
+        open_branch(S, S.history.size(), live_stats);
+        rebuild_context(S, custo_visual, live_stats);
+    }
     // Sinal deste turno fica registrado como presente no KV (o
     // rebuild acima, se houve, limpou o registro antes disto).
     if (!sinal.empty() && !sinal_no_user)
         S.memoria_sinal_no_kv = sinal;
     if (usa_visual &&
-        (int)S.tokens_seen.size() + custo_visual + reserve > budget) {
-        // Mesmo apos ramificar nao cabe (imagem grande + janela curta):
-        // responde sem imagem e diz isso, em vez de estourar o KV.
-        usa_visual = false;
-        feed_visual.clear();
-        S.visual_nota = "sinal visual descartado: imagem (" +
-            std::to_string(vis.n_tokens()) +
-            " tokens) nao cabe na janela de contexto atual";
+        (int)S.tokens_seen.size() + custo_visual + reserve_turno > budget) {
+        // Nem ramificando coube (imagem grande + janela curta de
+        // verdade): recusa honesta, sem estourar o KV e sem gerar
+        // texto cego fingindo que viu.
+        return recusa_visual(
+            S, user_msg_in,
+            "imagem (" + std::to_string(vis.n_tokens()) +
+                " tokens) nao cabe na janela de contexto atual (" +
+                std::to_string(budget) +
+                " tokens), mesmo depois de ramificar a conversa",
+            stream_stdout, on_token);
     }
+    if (vis.ativo && !usa_visual) {
+        // Backend/template/dimensao recusaram a injecao (nota ja
+        // montada acima): mesmo caminho, recusa sem fingir visao.
+        return recusa_visual(S, user_msg_in, S.visual_nota,
+                             stream_stdout, on_token);
+    }
+    if (usa_visual && reserve_turno < reserve)
+        S.visual_nota =
+            "janela apertada com a imagem: reserva da resposta "
+            "encolheu p/ a imagem caber; a resposta pode cortar";
 
     auto t0 = std::chrono::steady_clock::now();
     int new_tok = 0;

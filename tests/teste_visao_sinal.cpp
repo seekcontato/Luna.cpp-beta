@@ -105,6 +105,17 @@ int main() {
     visao::FrameSinal grande;
     grande.bytes.assign(visao::kMaxFrameBytes + 1, 0);
     CHECA(!visao::validar_frame(grande, erro), "frame grande recusa");
+    CHECA(erro.find("teto") != std::string::npos,
+          "frame grande: erro diz o teto de 2 MiB");
+    // JPEG cortado (sem EOI): erro nomeia truncamento + bytes, p/
+    // nao confundir upload cortado com imagem invalida.
+    visao::FrameSinal cortado;
+    cortado.bytes = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F',
+                     'I', 'F', 0x00};
+    CHECA(!visao::validar_frame(cortado, erro), "jpeg cortado recusa");
+    CHECA(erro.find("EOI") != std::string::npos &&
+          erro.find("truncado") != std::string::npos,
+          "jpeg cortado: erro diz truncado/sem EOI");
 
     // rate limit por fonte
     visao::LimitadorTaxa taxa(1000);
@@ -238,6 +249,18 @@ int main() {
           mem3.recentes(1).front().acao_tipo == "toque" &&
           mem3.recentes(1).front().fonte == "tela",
           "demo acao_tipo/fonte saneados");
+
+    // Teto de tokens de imagem por janela: tiling acima do teto
+    // vira overview em codificar_frame (ver a imagem menor em vez
+    // de descartar). Overview de 234 tokens cabe na janela 512.
+    CHECA(visao::teto_tokens_imagem(2048, 200) == 1816,
+          "teto janela 2048");
+    CHECA(visao::teto_tokens_imagem(1024, 200) == 792,
+          "teto janela 1024: tiling 1770 nao cabe, overview sim");
+    CHECA(visao::teto_tokens_imagem(512, 96) == 280,
+          "teto janela 512: overview 234 cabe");
+    CHECA(visao::teto_tokens_imagem(256, 200) == 64,
+          "teto janela 256: piso 64");
 
     std::printf("visao_sinal: %d checks, %d falhas\n", g_checks, g_falhas);
     return g_falhas ? 1 : 0;

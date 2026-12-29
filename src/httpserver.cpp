@@ -24,6 +24,7 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <ctime>
 #include <random>
@@ -158,6 +159,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   #visaoVideo { width: 96px; height: 72px; object-fit: cover; border-radius: 8px;
     border: 1px solid var(--border); background: #000; }
   #visaoEstado { color: var(--muted); font-size: 12px; }
+  #visaoAviso { color: var(--danger); font-size: 12px; }
   @media (min-width: 700px) { .msg { max-width: 75%; } #log { padding: 16px 24px; } }
 </style>
 </head>
@@ -177,7 +179,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
     <select id="modelSelect" onchange="switchModel()"><option value="">carregando modelos...</option></select>
   </label>
   <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.5"></label>
-  <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
+  <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="320"></label>
   <label><input id="ouvirInput" type="checkbox" checked onchange="if (!this.checked) pararFalaChat();"> ouvir respostas</label>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
   <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
@@ -196,7 +198,14 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
     <option value="traseira">📷 traseira</option>
     <option value="tela">🖥️ tela (jogo)</option>
   </select>
+  <select id="visaoQualidade" onchange="visaoQualidadeMudou()"
+    title="Qualidade da imagem: maior lado do frame em px. 768 e o ponto doce (~234 tokens de imagem); 1024 cai no penhasco do tiling (~1770 tokens em 4:3), bem mais lento e pode estourar o contexto">
+    <option value="512">qualidade 512 (leve)</option>
+    <option value="768" selected>qualidade 768 (ponto doce)</option>
+    <option value="1024">qualidade 1024 ⚠️ pesado</option>
+  </select>
   <button id="visaoBtn" onclick="alternarVisao()" title="Ligar/desligar o olho da IA (câmera ou tela)">👁️ Olho</button>
+  <span id="visaoAviso" class="hidden"></span>
   <video id="visaoVideo" class="hidden" autoplay muted playsinline></video>
   <span id="visaoEstado"></span>
 </div>
@@ -487,7 +496,8 @@ async function send(promptOverride, skipUserBubble, regenerar) {
   scrollLog();
 
   const temp = Math.min(2, Math.max(0, parseFloat(document.getElementById('tempInput').value) || 0.5));
-  const maxTok = Math.min(4096, Math.max(1, parseInt(document.getElementById('maxInput').value) || 200));
+  // Padrao do chat de texto: 320 (espelho de kMaxTokensChatPadrao no servidor).
+  const maxTok = Math.min(4096, Math.max(1, parseInt(document.getElementById('maxInput').value) || 320));
 
   abortCtrl = new AbortController();
   setGenerating(true);
@@ -822,7 +832,9 @@ function pedirFalaChat(frase, gen) {
 
 
 // ---- olho da IA: camera selfie/traseira ou tela (print do jogo) ----
-// Manda 1 frame JPEG (~512px) a cada 3s p/ /api/visao/sinal com
+// Manda 1 frame JPEG (maior lado 512/768/1024, qualidade adaptativa p/
+// ficar bem abaixo do teto de 2 MiB do servidor) a cada 3s p/
+// /api/visao/sinal com
 // fonte=selfie|traseira|tela; o frame mais recente entra como sinal
 // visual no proximo turno (chat ou ligacao). So funciona se o serve
 // estiver com modelo VL + mmproj — senao o servidor recusa com o
@@ -831,6 +843,44 @@ function pedirFalaChat(frase, gen) {
 // existe: nesse caso avisa e sugere o plugin de tela (docs) ou a
 // camera traseira apontada pra tela.
 let visaoStream = null, visaoTimer = null, visaoEnviando = false;
+let visaoFalhas = 0;  // falhas seguidas; olho so fecha em 503 ou 5 seguidas
+// lado maior do frame: seletor 512/768/1024 (visaoLimiteMaiorLado)
+const VISAO_ALVO_BYTES = 512 * 1024;    // alvo do JPEG (bem abaixo do teto)
+const VISAO_TETO_BYTES = 2 * 1024 * 1024;  // teto do servidor (kMaxFrameBytes)
+function visaoLimiteMaiorLado() {
+  const v = parseInt(document.getElementById('visaoQualidade').value, 10);
+  return (v === 512 || v === 1024) ? v : 768;
+}
+function visaoQualidadeMudou() {
+  const limite = visaoLimiteMaiorLado();
+  try { localStorage.setItem('luna-visao-qualidade', String(limite)); } catch (e) {}
+  const aviso = document.getElementById('visaoAviso');
+  if (limite === 1024) {
+    aviso.textContent = '⚠️ 1024: penhasco do tiling, ~1770 tokens de ' +
+      'imagem (4:3) — bem mais lento e pode estourar o contexto; ' +
+      '768 (~234 tokens) e o ponto doce';
+    aviso.classList.remove('hidden');
+    showStatus('qualidade 1024: ~1770 tokens de imagem (4:3) por frame; ' +
+      '768 (~234) e o ponto doce', true);
+  } else {
+    aviso.textContent = '';
+    aviso.classList.add('hidden');
+  }
+  if (visaoStream && document.getElementById('visaoFonte').value !== 'tela') {
+    const track = visaoStream.getVideoTracks()[0];
+    if (track && track.applyConstraints)
+      track.applyConstraints({width: {ideal: limite},
+                              height: {ideal: Math.round(limite * 3 / 4)}})
+           .catch(() => {});
+  }
+}
+try {
+  const salva = localStorage.getItem('luna-visao-qualidade');
+  if (salva === '512' || salva === '768' || salva === '1024') {
+    document.getElementById('visaoQualidade').value = salva;
+    if (salva === '1024') visaoQualidadeMudou();
+  }
+} catch (e) {}
 async function alternarVisao() {
   if (visaoStream) { pararVisao(); return; }
   const fonte = document.getElementById('visaoFonte').value;
@@ -850,9 +900,11 @@ async function alternarVisao() {
       }
       visaoStream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
     } else {
+      const limite = visaoLimiteMaiorLado();
       visaoStream = await navigator.mediaDevices.getUserMedia({
         video: {facingMode: fonte === 'selfie' ? 'user' : 'environment',
-                width: {ideal: 640}, height: {ideal: 480}},
+                width: {ideal: limite},
+                height: {ideal: Math.round(limite * 3 / 4)}},
         audio: false});
     }
   } catch (e) {
@@ -863,12 +915,14 @@ async function alternarVisao() {
   video.srcObject = visaoStream;
   video.classList.remove('hidden');
   document.getElementById('visaoBtn').textContent = '🙈 Fechar olho';
-  estado.textContent = 'olhando: ' + fonte + ' (frame a cada 3s)';
+  estado.textContent = 'olhando: ' + fonte + ' (maior lado <= ' +
+    visaoLimiteMaiorLado() + 'px, frame a cada 3s)';
   visaoStream.getVideoTracks().forEach(t => { t.onended = pararVisao; });
   enviarFrameVisao();
   visaoTimer = setInterval(enviarFrameVisao, 3000);
 }
 function pararVisao() {
+  visaoFalhas = 0;
   if (visaoTimer) clearInterval(visaoTimer);
   visaoTimer = null;
   if (visaoStream) visaoStream.getTracks().forEach(t => t.stop());
@@ -881,34 +935,84 @@ function pararVisao() {
   fetchApi('/api/visao/limpar', {method: 'POST',
     headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => {});
 }
+// Captura 1 frame do <video> como JPEG dentro do teto do servidor.
+// Lado maior <= VISAO_LADO_MAX nos DOIS eixos: a versao anterior so
+// limitava a largura (escala = 512/videoWidth), entao camera em
+// retrato 480x640 ia inteira (640 de altura) e tela em retrato
+// 1080x2400 virava 512x1138 — mais pixels que o encoder usa, frame
+// maior e mais lento no aparelho, sem ganho.
+// Qualidade/tamanho: q=0.7 em 512px da tipicamente 20-120 KiB (bem
+// abaixo dos 2 MiB); cena com muito ruido/detalhe pode passar do
+// alvo, entao desce qualidade (0.55, 0.4) e depois o lado
+// (384, 256) ate caber no alvo. Nunca manda acima do teto: frame
+// recusado por tamanho fechava o olho na versao anterior.
+async function capturarFrameVisao(video) {
+  let ultimo = null;
+  for (const lado of [visaoLimiteMaiorLado(), 768, 512, 384, 256].filter((v,i,a)=>v<=visaoLimiteMaiorLado()&&a.indexOf(v)===i)) {
+    const escala = Math.min(1, lado / video.videoWidth,
+                            lado / video.videoHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(8, Math.round(video.videoWidth * escala));
+    canvas.height = Math.max(8, Math.round(video.videoHeight * escala));
+    canvas.getContext('2d').drawImage(video, 0, 0,
+                                      canvas.width, canvas.height);
+    for (const q of [0.7, 0.55, 0.4]) {
+      const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
+      if (!blob) continue;
+      ultimo = {blob: blob, largura: canvas.width,
+                altura: canvas.height, qualidade: q};
+      if (blob.size <= VISAO_ALVO_BYTES) return ultimo;
+    }
+  }
+  return (ultimo && ultimo.blob.size <= VISAO_TETO_BYTES) ? ultimo : null;
+}
 async function enviarFrameVisao() {
   if (!visaoStream || visaoEnviando) return;
   const video = document.getElementById('visaoVideo');
-  if (!video.videoWidth) return;
+  if (!video.videoWidth || !video.videoHeight) return;
   visaoEnviando = true;
+  const estado = document.getElementById('visaoEstado');
   try {
-    const escala = Math.min(1, 512 / video.videoWidth);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(video.videoWidth * escala);
-    canvas.height = Math.round(video.videoHeight * escala);
-    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.7));
-    if (!blob) return;
+    const cap = await capturarFrameVisao(video);
+    if (!cap) {
+      estado.textContent = 'captura nao coube no teto de 2 MiB; ' +
+        'tentando de novo no proximo frame';
+      return;
+    }
     const fonte = document.getElementById('visaoFonte').value;
     const r = await fetchApi('/api/visao/sinal', {
       method: 'POST',
       headers: {'Content-Type': 'image/jpeg', 'X-Luna-Fonte': fonte},
-      body: blob});
+      body: cap.blob});
     const d = await r.json().catch(() => ({}));
-    const estado = document.getElementById('visaoEstado');
-    if (r.ok) estado.textContent = 'olhando: ' + fonte + ' ✓ ' + d.largura + 'x' + d.altura;
-    else {
-      estado.textContent = 'nao esta vendo: ' + (d.error || r.status);
-      showStatus('visao: ' + (d.error || r.status), true);
-      pararVisao();
+    if (r.ok) {
+      visaoFalhas = 0;
+      estado.textContent = 'olhando: ' + fonte + ' ✓ ' +
+        d.largura + 'x' + d.altura + ' (qualidade ' + visaoLimiteMaiorLado() + ') · ' +
+        Math.round((d.bytes || cap.blob.size) / 1024) + ' KiB';
+    } else {
+      // Um frame recusado (400/429) nao fecha o olho: o proximo
+      // frame, 3s depois, pode passar. So 503 (sem modelo VL: nao
+      // se resolve sozinho) ou 5 falhas seguidas fecham.
+      visaoFalhas++;
+      estado.textContent = 'nao esta vendo: ' + (d.error || r.status) +
+        (r.status === 503 ? '' : ' (tentando de novo)');
+      if (r.status === 503 || visaoFalhas >= 5) {
+        showStatus('visao: ' + (d.error || r.status), true);
+        pararVisao();
+      }
     }
-  } catch (e) { /* rede piscou: proximo frame tenta de novo */ }
-  visaoEnviando = false;
+  } catch (e) {
+    // Rede piscou: proximo frame tenta de novo (sem fechar o olho
+    // no primeiro erro, mas sem insistir pra sempre).
+    visaoFalhas++;
+    estado.textContent = 'erro de rede no frame; tentando de novo';
+    if (visaoFalhas >= 5) pararVisao();
+  } finally {
+    // finally (nao so no fim do try): o `if (!blob) return` anterior
+    // saia sem resetar e o olho travava ligado sem mandar frame.
+    visaoEnviando = false;
+  }
 }
 
 // ===== cliente de ligação (frentes-ligacao/cliente/ligacao.js) =====
@@ -1862,17 +1966,33 @@ struct HttpRequest {
     std::string luna_sessao, luna_turno;  // X-Luna-* (cliente ligacao)
     std::string luna_fonte;  // X-Luna-Fonte (plugin de visao)
     bool peer_loopback = false;  // getpeername: 127.0.0.0/8 ou ::1
+    // Erro de leitura com resposta propria (400 corpo truncado,
+    // 413 grande demais...): read_request devolve false e
+    // handle_connection responde isto em vez de fechar calado —
+    // fechar calado fazia o cliente ver "rede piscou" e o servidor
+    // processar frame cortado como se fosse JPEG corrompido.
+    int erro_status = 0;
+    std::string erro_msg;
 };
 
+static bool send_raw(sock_t fd, const std::string& data);
+
+// Le ate buf ter want_at_least bytes. false = conexao fechou ou
+// timeout ANTES disso (corpo truncado de verdade; quem chama
+// decide a resposta — nunca entregar corpo curto como se estivesse
+// inteiro, que era o que mascarava truncamento de upload como
+// "JPEG corrompido (MCU x de y)").
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
-    char tmp[4096];
+    char tmp[16384];
     while (buf.size() < want_at_least) {
 #if defined(_WIN32)
         int n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;
 #else
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
 #endif
-        if (n <= 0) return buf.size() > 0;
         buf.append(tmp, (size_t)n);
     }
     return true;
@@ -1886,14 +2006,20 @@ static bool read_request(sock_t fd, HttpRequest& req) {
     while (header_end == std::string::npos && buf.size() < (1 << 20)) {
 #if defined(_WIN32)
         int n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;
 #else
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-#endif
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
+#endif
         buf.append(tmp, (size_t)n);
         header_end = buf.find("\r\n\r\n");
     }
-    if (header_end == std::string::npos) return false;
+    if (header_end == std::string::npos) {
+        req.erro_status = 431;
+        req.erro_msg = "cabecalhos grandes demais ou incompletos";
+        return false;
+    }
 
     std::string headers = buf.substr(0, header_end);
     std::string rest = buf.substr(header_end + 4);
@@ -1907,7 +2033,12 @@ static bool read_request(sock_t fd, HttpRequest& req) {
     req.path = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
 
     size_t content_length = 0;
-    static constexpr size_t kMaxBody = 4u << 20;  // 4 MB: prompt + JSON
+    bool tem_content_length = false;
+    bool chunked = false;
+    bool espera_100 = false;
+    // 4 MiB: prompt/JSON/WAV e frame de visao (teto do frame e
+    // 2 MiB; em JSON base64 ele vira ~2,8 MiB e precisa caber aqui).
+    static constexpr size_t kMaxBody = 4u << 20;
     size_t p = 0;
     while (p < headers.size()) {
         size_t nl = headers.find("\r\n", p);
@@ -1918,7 +2049,9 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         auto valor_header = [&](size_t nome_len) {
             std::string v = line.substr(nome_len);
             size_t a = v.find_first_not_of(" \t");
-            return a == std::string::npos ? std::string() : v.substr(a);
+            if (a == std::string::npos) return std::string();
+            size_t b = v.find_last_not_of(" \t\r");
+            return v.substr(a, b - a + 1);
         };
         if (lower.rfind("authorization:", 0) == 0) req.authorization = valor_header(14);
         else if (lower.rfind("content-type:", 0) == 0) req.content_type = valor_header(13);
@@ -1927,23 +2060,116 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         else if (lower.rfind("x-luna-sessao:", 0) == 0) req.luna_sessao = valor_header(14);
         else if (lower.rfind("x-luna-turno:", 0) == 0) req.luna_turno = valor_header(13);
         else if (lower.rfind("x-luna-fonte:", 0) == 0) req.luna_fonte = valor_header(13);
-        else if (lower.rfind("content-length:", 0) == 0) {
-            long long v = std::atoll(line.c_str() + 15);
-            if (v < 0) return false;
-            content_length = (size_t)v;
-            if (content_length > kMaxBody) return false;  // 413 seria o ideal; fechar já basta aqui
+        else if (lower.rfind("transfer-encoding:", 0) == 0) {
+            std::string v = valor_header(18);
+            for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+            if (v.find("chunked") != std::string::npos) chunked = true;
+        } else if (lower.rfind("expect:", 0) == 0) {
+            std::string v = valor_header(7);
+            for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+            if (v.find("100-continue") != std::string::npos) espera_100 = true;
+        } else if (lower.rfind("content-length:", 0) == 0) {
+            std::string v = valor_header(15);
+            char* fim_num = nullptr;
+            long long n = std::strtoll(v.c_str(), &fim_num, 10);
+            if (v.empty() || fim_num == v.c_str() || *fim_num != '\0' ||
+                n < 0) {
+                req.erro_status = 400;
+                req.erro_msg = "Content-Length invalido: " + v;
+                return false;
+            }
+            if (tem_content_length && (size_t)n != content_length) {
+                req.erro_status = 400;
+                req.erro_msg = "Content-Length duplicado e divergente";
+                return false;
+            }
+            tem_content_length = true;
+            content_length = (size_t)n;
         }
         p = nl + 2;
     }
 
-    req.body = rest;
-    if (req.body.size() < content_length) {
-        recv_all(fd, req.body, content_length);
+    // Teto conferido depois de todos os headers: se veio
+    // Transfer-Encoding chunked, ele manda e o Content-Length e
+    // ignorado (RFC 9112), venha na ordem que vier.
+    if (!chunked && tem_content_length && content_length > kMaxBody) {
+        req.erro_status = 413;
+        req.erro_msg = "corpo grande demais (" +
+            std::to_string(content_length) + " bytes; teto " +
+            std::to_string(kMaxBody / (1024 * 1024)) +
+            " MiB — frame de visao tem teto de 2 MiB, reduza "
+            "resolucao/qualidade)";
+        return false;
     }
+
+    // Cliente que pediu 100-continue (curl com corpo grande) so
+    // manda o corpo depois disto ou do timeout dele: responde ja.
+    if (espera_100) send_raw(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+
+    if (chunked) {
+        // Transfer-Encoding: chunked (plugin/curl sem Content-Length
+        // conhecido). Sem decodificar, a moldura dos chunks ia parar
+        // dentro do corpo e o frame "corrompia" no decoder.
+        std::string raw = rest;
+        size_t pos = 0;
+        req.body.clear();
+        while (true) {
+            size_t nl = raw.find("\r\n", pos);
+            while (nl == std::string::npos) {
+                if (!recv_all(fd, raw, raw.size() + 1)) {
+                    req.erro_status = 400;
+                    req.erro_msg = "corpo chunked truncado (sem o "
+                                   "chunk final)";
+                    return false;
+                }
+                nl = raw.find("\r\n", pos);
+            }
+            std::string linha = raw.substr(pos, nl - pos);
+            char* fim_num = nullptr;
+            long long tam = std::strtoll(linha.c_str(), &fim_num, 16);
+            if (fim_num == linha.c_str() || tam < 0 ||
+                (*fim_num != '\0' && *fim_num != ';')) {
+                req.erro_status = 400;
+                req.erro_msg = "chunk invalido: " + linha;
+                return false;
+            }
+            pos = nl + 2;
+            if (tam == 0) break;  // trailers ignorados (conn fecha)
+            if (req.body.size() + (size_t)tam > kMaxBody) {
+                req.erro_status = 413;
+                req.erro_msg = "corpo grande demais (chunked acima "
+                               "do teto de 4 MiB)";
+                return false;
+            }
+            if (!recv_all(fd, raw, pos + (size_t)tam + 2)) {
+                req.erro_status = 400;
+                req.erro_msg = "corpo chunked truncado: recebi " +
+                    std::to_string(req.body.size() +
+                                   (raw.size() > pos ? raw.size() - pos : 0)) +
+                    " bytes e a conexao fechou no meio de um chunk";
+                return false;
+            }
+            req.body.append(raw, pos, (size_t)tam);
+            pos += (size_t)tam + 2;  // pula o CRLF do chunk
+        }
+        return true;
+    }
+
+    req.body = rest;
+    if (req.body.size() < content_length &&
+        !recv_all(fd, req.body, content_length)) {
+        req.erro_status = 400;
+        req.erro_msg = "corpo truncado: recebi " +
+            std::to_string(req.body.size()) + " de " +
+            std::to_string(content_length) +
+            " bytes (conexao fechou ou timeout no meio do envio) — "
+            "nada foi processado";
+        return false;
+    }
+    req.body.resize(content_length);  // ignora bytes alem do corpo
     return true;
 }
 
-static bool send_raw(sock_t fd, const std::string& data);
 
 static void send_response(sock_t fd, int status, const char* status_text,
                            const std::string& content_type, const std::string& body,
@@ -2250,6 +2476,7 @@ static void limpar_sinais_turno() {
     g_state.visual_pendente.limpar();
     g_state.visual_rota.clear();
     g_state.visual_nota.clear();
+    g_state.visual_falha_pendente.clear();
 }
 // Extrai os fatos do turno ATUAL antes de gerar (nome dito agora ja
 // entra no sinal deste turno); a gravacao segue depois da resposta
@@ -2396,13 +2623,17 @@ static void handle_memoria_busca(const HttpRequest& req, sock_t fd) {
 // uma linha final {"type":"done",...} com o resumo. É assim que o
 // navegador consegue mostrar o texto aparecendo em tempo real, igual o
 // DeepSeek/ChatGPT fazem, em vez de esperar a resposta inteira pronta.
+// Padrao de max_tokens do chat de texto (/api/generate sem o campo ou
+// com valor invalido): 320. Espelho: value do #maxInput na pagina.
+// A ligacao NAO muda: cliente pede 48 e o teto com sessao segue 96.
+static constexpr double kMaxTokensChatPadrao = 320;
 static void handle_generate(const HttpRequest& req, sock_t fd) {
     std::string prompt;
     if (!json::get_string(req.body, "prompt", prompt) || prompt.empty()) {
         send_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"campo 'prompt' obrigatorio\"}");
         return;
     }
-    double max_tokens = 200, temp = 0.5;
+    double max_tokens = kMaxTokensChatPadrao, temp = 0.5;
     bool reset = false, regenerar = false;
     json::get_number(req.body, "max_tokens", max_tokens);
     json::get_number(req.body, "temp", temp);
@@ -2410,7 +2641,7 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     json_get_bool(req.body, "regenerar", regenerar);
     // Valores fora da faixa (ex: max_tokens=-5, temp=99) antes iam direto
     // para o sampler/motor. Trava em limites seguros.
-    if (!(max_tokens >= 1)) max_tokens = 200;
+    if (!(max_tokens >= 1)) max_tokens = kMaxTokensChatPadrao;
     if (max_tokens > 4096) max_tokens = 4096;
     // Ligacao (X-Luna-Sessao presente): resposta falada curta por
     // construcao — teto 96 mesmo se o cliente pedir mais (o cliente
@@ -3060,7 +3291,10 @@ static void handle_visao_limpar(sock_t fd) {
 
 // Consome o sinal pendente e codifica p/ o turno (chamar sob
 // g_mutex, antes de chat_reply). Sem sinal: nada. Com sinal mas
-// codificacao falhando: visual_nota honesta, turno segue sem imagem.
+// codificacao falhando: visual_falha_pendente — o chat_reply
+// responde a recusa honesta em vez de gerar texto cego que pode
+// fingir que viu (antes era so nota_visual nos metadados e a fala
+// saia sem imagem do mesmo jeito).
 static void preparar_sinal_visual() {
     visao::FrameSinal f;
     {
@@ -3073,7 +3307,7 @@ static void preparar_sinal_visual() {
     if (visao::codificar_frame(g_state, achar_mmproj(), f, pend, erro)) {
         g_state.visual_pendente = std::move(pend);
     } else {
-        g_state.visual_nota =
+        g_state.visual_falha_pendente =
             "sinal visual (" + f.fonte + ") nao entrou: " + erro;
     }
 }
@@ -3906,7 +4140,17 @@ static void handle_connection(sock_t fd) {
             req.peer_loopback = (ip >> 24) == 127;  // 127.0.0.0/8
         }
     }
-    if (read_request(fd, req)) {
+    const bool leu_request = read_request(fd, req);
+    if (!leu_request && req.erro_status != 0) {
+        send_response(fd, req.erro_status,
+                      req.erro_status == 413 ? "Payload Too Large"
+                      : req.erro_status == 431
+                          ? "Request Header Fields Too Large"
+                          : "Bad Request",
+                      "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"" +
+                          json_escape(req.erro_msg) + "\"}");
+    } else if (leu_request) {
         std::string path = req.path;
         size_t qm = path.find('?');
         if (qm != std::string::npos) path = path.substr(0, qm);

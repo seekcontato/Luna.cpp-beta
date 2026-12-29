@@ -1,8 +1,20 @@
 #pragma once
 #include "luna/backend.h"
+#include <cstdint>
 #include <vector>
 
 namespace luna {
+
+// Janela (max_seq_len) do LFM2 dimensionada pela RAM: era fixa em
+// 512, e uma imagem de 234 tokens + sistema + conversa + reserva da
+// resposta nao cabia — a visao era descartada. Agora escolhe a maior
+// janela de {4096,2048,1024,512} cujo KV (so camadas de atencao)
+// caiba em min(256 MiB, 1/4 da RAM disponivel), sem passar do
+// contexto treinado declarado (ctx_train <= 0 = nao declarado).
+// ram_disponivel_mb == 0 (nao deu p/ ler): teto conservador de
+// 64 MiB de KV. Puro, p/ teste; LUNA_LFM2_CTX forca no load.
+int lfm2_janela_por_ram(int ctx_train, uint64_t ram_disponivel_mb,
+                        uint64_t kv_bytes_por_token);
 
 class Lfm2Backend : public IArchBackend {
 public:
@@ -48,6 +60,7 @@ private:
     struct Layer {
         bool is_conv = false;
         int  conv_idx = -1;   // índice no conv_state_
+        int  attn_idx = -1;   // índice no kv_cache_ (só attn)
         // Comum
         const TensorInfo* attn_norm = nullptr;
         const TensorInfo* ffn_norm = nullptr;
@@ -68,6 +81,7 @@ private:
     };
     std::vector<Layer> layers_;
     int n_conv_ = 0;
+    int n_attn_ = 0;
 
     // Estado do ShortConv: [n_conv][H * (L-1)]
     std::vector<float> conv_state_;

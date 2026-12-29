@@ -1,6 +1,7 @@
 #pragma once
 #include "luna/engine.h"
 #include "luna/vision.h"
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -44,6 +45,7 @@ struct FrameSinal {
     int w = 0, h = 0;
     std::vector<uint8_t> bytes;
     long long recebido_em = 0;  // unix s
+    std::string aviso;  // ex: JPEG parcial (parte cinza), rotulado na rota
     bool vazio() const { return bytes.empty(); }
 };
 
@@ -103,6 +105,19 @@ private:
 // senao o motivo pt-BR (p/ recusar o sinal com erro claro).
 std::string motivo_sem_visao(const ChatState& S,
                              const std::string& mmproj_path);
+
+// Teto de tokens de imagem que vale a pena codificar p/ uma janela
+// de `budget` tokens: sobra p/ sistema+pergunta+marcadores (~128) e
+// p/ a reserva da resposta (mesma conta do engine, teto 104 com
+// imagem). Tiling acima do teto vira overview (<=256 tokens) em
+// codificar_frame: ver a imagem menor vale mais que descartar a
+// imagem inteira por nao caber. Puro, p/ teste.
+inline int teto_tokens_imagem(int budget, int max_tokens) {
+    int reserve = std::min(max_tokens, budget / 4) + 8;
+    if (reserve > 104) reserve = 104;
+    int teto = budget - reserve - 128;
+    return teto < 64 ? 64 : teto;
+}
 
 // Codifica um frame validado em embeddings prontos p/ o engine
 // (SinalVisualPendente), usando mmproj + encoder SigLIP2/LFM2 —

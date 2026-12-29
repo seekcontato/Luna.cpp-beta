@@ -82,8 +82,20 @@ bool validar_frame(FrameSinal& frame, std::string& erro) {
     // Limites do frame entram no decoder: dimensao/inflate fora do
     // teto recusam ANTES de alocar pixels (PNG bomba nao expande).
     if (!decode_image_bytes(frame.bytes, px, erro, kMaxFrameLado,
-                            (long long)kMaxFrameLado * kMaxFrameLado)) {
+                            (long long)kMaxFrameLado * kMaxFrameLado,
+                            /*permitir_parcial=*/true, &frame.aviso)) {
         erro = "imagem nao decodifica: " + erro;
+        // JPEG sem o marcador final EOI (FF D9) = arquivo cortado no
+        // caminho (upload interrompido), nao "imagem ruim": diz isso
+        // com o tamanho recebido p/ nao confundir com erro do decoder.
+        if (frame.formato == "jpeg" &&
+            (frame.bytes.size() < 2 ||
+             frame.bytes[frame.bytes.size() - 2] != 0xFF ||
+             frame.bytes[frame.bytes.size() - 1] != 0xD9))
+            erro += " [sem marcador final EOI: JPEG provavelmente "
+                    "truncado no envio, " +
+                    std::to_string(frame.bytes.size()) +
+                    " bytes recebidos]";
         return false;
     }
     if (px.w < 8 || px.h < 8 || px.w > kMaxFrameLado ||
@@ -189,15 +201,37 @@ bool codificar_frame(const ChatState& S, const std::string& mmproj_path,
     if (!comp.empty()) { erro = "par modelo+mmproj: " + comp; return false; }
 
     ImagePixels px;
+    std::string aviso;
     if (!decode_image_bytes(frame.bytes, px, erro, kMaxFrameLado,
-                            (long long)kMaxFrameLado * kMaxFrameLado))
+                            (long long)kMaxFrameLado * kMaxFrameLado,
+                            /*permitir_parcial=*/true, &aviso))
         return false;
     TileConfig tcfg = tile_config_for(info);
     int patch = info.vision.patch_size > 0 ? info.vision.patch_size : 16;
     int scale = info.vision.scale_factor > 1 ? info.vision.scale_factor : 1;
     TilePlan plan = plan_lfm2_tiling(px.w, px.h, patch, scale, tcfg);
     std::vector<ImageView> views;
-    if (!preprocess_image_tiled(px, info, tcfg, views, erro)) return false;
+    // Tiling que nao cabe na janela (ex: 1770 tokens numa janela de
+    // 1024) era codificado inteiro e depois
+    // DESCARTADO no engine. Em vez disso codifica so o overview
+    // (smart resize, <=256 tokens): ve a imagem em resolucao menor,
+    // rotulado na rota — nunca finge o tiling que nao entrou.
+    const int teto = teto_tokens_imagem(context_budget(S), S.max_tokens);
+    bool sem_tiling = false;
+    if (plan.tiled && plan.total_tokens > teto) {
+        std::vector<float> norm;
+        int ow = 0, oh = 0;
+        if (!preprocess_image(px, info, norm, ow, oh, erro)) return false;
+        ImageView v;
+        v.norm = std::move(norm);
+        v.w = ow; v.h = oh;
+        v.thumbnail = true;
+        views.push_back(std::move(v));
+        plan.tiled = false;
+        sem_tiling = true;
+    } else if (!preprocess_image_tiled(px, info, tcfg, views, erro)) {
+        return false;
+    }
 
     GgufFile gm;
     if (!gm.load(mmproj_path)) {
@@ -212,6 +246,9 @@ bool codificar_frame(const ChatState& S, const std::string& mmproj_path,
     out.tiled = plan.tiled;
     out.fonte = frame.fonte;
     out.rota = "visao:siglip2+lfm2(mmproj)";
+    if (sem_tiling) out.rota += " sem-tiling(pra-caber-na-janela)";
+    if (!aviso.empty()) out.rota += " jpeg-parcial(parte-cinza)";
+    else if (!frame.aviso.empty()) out.rota += " jpeg-parcial(parte-cinza)";
     for (const auto& v : views) {
         std::vector<float> toks;
         if (!enc.encode(v.norm, v.w, v.h, toks, erro)) return false;

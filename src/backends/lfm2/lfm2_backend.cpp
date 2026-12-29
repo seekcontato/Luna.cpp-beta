@@ -5,11 +5,32 @@
 #include "luna/fastmm.h"
 #include "luna/gpu.h"
 #include "luna/simd.h"
+#include "luna/sysinfo.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 
 namespace luna {
+
+int lfm2_janela_por_ram(int ctx_train, uint64_t ram_disponivel_mb,
+                        uint64_t kv_bytes_por_token) {
+    if (kv_bytes_por_token == 0) return 512;
+    uint64_t teto_kv = 64ull << 20;  // RAM desconhecida: conservador
+    if (ram_disponivel_mb > 0)
+        teto_kv = std::min<uint64_t>(256ull << 20,
+                                     (ram_disponivel_mb << 20) / 4);
+    for (int janela : {4096, 2048, 1024, 512}) {
+        if (ctx_train > 0 && janela > ctx_train) continue;
+        if ((uint64_t)janela * kv_bytes_por_token <= teto_kv)
+            return janela;
+    }
+    // Nem 512 cabe no teto (modelo grande/RAM apertada): 512 mesmo
+    // assim — e o minimo p/ visao (imagem ~234) ter chance; o aviso
+    // de RAM do load_model_smart ja cobre o aperto geral.
+    return ctx_train > 0 ? std::min(512, ctx_train) : 512;
+}
 
 bool Lfm2Backend::load(GgufFile& g) {
     g_ = &g;
@@ -41,7 +62,9 @@ bool Lfm2Backend::load(GgufFile& g) {
     cfg_.rms_norm_eps      = gf("attention.layer_norm_rms_epsilon", 1e-5f);
     if (cfg_.rms_norm_eps < 1e-8f) cfg_.rms_norm_eps = 1e-5f;   // metadata pode ter 0
     cfg_.rope_theta        = gf("rope.freq_base", 1000000.0f);
-    cfg_.max_seq_len       = 512;
+    cfg_.max_seq_len       = 512;  // provisório: dimensionado pela
+                                   // RAM depois de contar as camadas
+                                   // de atenção (lfm2_janela_por_ram)
     cfg_.conv_l_cache      = gi("shortconv.l_cache", 3);
 
     // n_heads e head_dim
@@ -68,6 +91,7 @@ bool Lfm2Backend::load(GgufFile& g) {
 
     // Detecta camadas conv e attn
     int n_conv = 0;
+    n_attn_ = 0;
     layers_.resize(cfg_.n_layers);
     for (int l = 0; l < cfg_.n_layers; ++l) {
         auto& L = layers_[l];
@@ -90,6 +114,7 @@ bool Lfm2Backend::load(GgufFile& g) {
             L.conv_idx = n_conv++;
         } else {
             L.is_conv = false;
+            L.attn_idx = n_attn_++;
             L.wq = get("attn_q.weight");
             L.wk = get("attn_k.weight");
             L.wv = get("attn_v.weight");
@@ -99,6 +124,36 @@ bool Lfm2Backend::load(GgufFile& g) {
         }
     }
     n_conv_ = n_conv;
+
+    // Janela pela RAM (antes fixa em 512: imagem de 234 tokens +
+    // sistema + conversa + reserva nao cabia e a visao era
+    // descartada). KV so das camadas de atencao; LUNA_LFM2_CTX
+    // forca um valor (preso em [128, 8192] e no ctx treinado).
+    {
+        const int ctx_train = gi("context_length", 0);
+        const uint64_t kv_por_token =
+            (uint64_t)std::max(1, n_attn_) *
+            (uint64_t)(cfg_.n_kv_heads * cfg_.head_dim) * 2 * sizeof(float);
+        MemInfo mem = get_mem_info();
+        cfg_.max_seq_len = lfm2_janela_por_ram(
+            ctx_train, mem.ok ? mem.available_mb : 0, kv_por_token);
+        if (const char* e = std::getenv("LUNA_LFM2_CTX"); e && *e) {
+            int v = std::atoi(e);
+            if (v > 0) {
+                v = std::max(128, std::min(8192, v));
+                if (ctx_train > 0) v = std::min(v, ctx_train);
+                cfg_.max_seq_len = v;
+            }
+        }
+        std::fprintf(stderr,
+            "[lfm2] janela de contexto: %d tokens (RAM disponivel %s, "
+            "KV %.1f MiB; --ctx/LUNA_LFM2_CTX ajustam o uso)\n",
+            cfg_.max_seq_len,
+            mem.ok ? (std::to_string(mem.available_mb) + " MiB").c_str()
+                   : "desconhecida",
+            (double)cfg_.max_seq_len * (double)kv_por_token /
+                (1024.0 * 1024.0));
+    }
 
     out_norm_ = g.tensor("token_embd_norm.weight");  // LFM2 usa este!
     if (!out_norm_) out_norm_ = g.tensor("output_norm.weight");
@@ -163,8 +218,10 @@ bool Lfm2Backend::load(GgufFile& g) {
     // Estado do conv
     conv_state_.assign((size_t)n_conv_ * H * (L - 1), 0.f);
 
-    // KV cache
-    kv_cache_.assign((size_t)cfg_.n_layers * cfg_.max_seq_len * KV * 2, 0.f);
+    // KV cache: SO camadas de atencao (antes alocava p/ todas as
+    // camadas, conv incluidas — RAM jogada fora que agora vira
+    // janela maior). Indice = Layer::attn_idx.
+    kv_cache_.assign((size_t)std::max(1, n_attn_) * cfg_.max_seq_len * KV * 2, 0.f);
 
     // SDOT
     int max_n = std::max(H, std::max(Q, FF));
@@ -311,7 +368,9 @@ void Lfm2Backend::forward_attn(Layer& L, int l, int pos) {
     rope_partial(q_.data(), k_.data(), pos);
 
     // KV cache
-    float* kc = kv_cache_.data() + (size_t)l * cfg_.max_seq_len * KV * 2;
+    (void)l;
+    float* kc = kv_cache_.data() +
+                (size_t)std::max(0, L.attn_idx) * cfg_.max_seq_len * KV * 2;
     float* vc = kc + (size_t)cfg_.max_seq_len * KV;
     std::memcpy(kc + (size_t)pos * KV, k_.data(), KV * sizeof(float));
     std::memcpy(vc + (size_t)pos * KV, v_.data(), KV * sizeof(float));

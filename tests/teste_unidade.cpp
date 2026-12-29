@@ -22,6 +22,7 @@
 #include "luna/pool.h"
 #include "luna/embed.h"
 #include "luna/engine.h"
+#include "luna/lfm2.h"
 #include "luna/httpserver.h"
 #include "luna/agente.h"
 #include "luna/audio.h"
@@ -1833,6 +1834,40 @@ static bool todos_finitos(const std::vector<float>& v) {
     return true;
 }
 
+// JPEG sintético 34x18 4:4:4 SEM restart (15 MCUs), mesma imagem
+// metade vermelha/metade azul dos fixtures com restart, gerado pelo
+// codificador próprio de tools/gerar_jpeg_teste.py (encode_jpeg,
+// restart=0) e conferido no PIL na geração. Embutido aqui (não em
+// jpeg_fixtures.h, que é gerado) para os testes de truncamento.
+static const unsigned char kJpegSemRestart444_34x18[407] = {
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03,
+    0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05, 0x0a, 0x07,
+    0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d, 0x0e, 0x12, 0x10, 0x0d,
+    0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15, 0x0c, 0x0f,
+    0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x03, 0x04,
+    0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0,
+    0x00, 0x11, 0x08, 0x00, 0x12, 0x00, 0x22, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+    0x01, 0xff, 0xc4, 0x00, 0x17, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x08, 0xff, 0xc4, 0x00, 0x17, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x09, 0x06, 0x07, 0xff, 0xc4, 0x00, 0x1b, 0x10, 0x01, 0x00, 0x01, 0x05, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x05, 0x06, 0x35, 0x74, 0xb2,
+    0xff, 0xc4, 0x00, 0x1c, 0x11, 0x01, 0x00, 0x00, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x05, 0x06, 0x36, 0x73, 0x74, 0xb3, 0xff, 0xda,
+    0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xe7, 0x57, 0x0c, 0x55,
+    0x40, 0x11, 0x1c, 0x87, 0x7f, 0x72, 0xe9, 0xab, 0xee, 0x56, 0x3a, 0xc4, 0xc4, 0xa9, 0x3c, 0xd2,
+    0x3c, 0xa1, 0x4a, 0x5b, 0xcf, 0x27, 0xa9, 0xef, 0x9d, 0xe9, 0x13, 0x3d, 0xb9, 0x63, 0x80, 0x5f,
+    0x90, 0xe1, 0x62, 0xc0, 0x44, 0x72, 0x1d, 0xfd, 0xcb, 0xa6, 0xaf, 0xb9, 0x58, 0xeb, 0x13, 0x12,
+    0xa4, 0xf3, 0x48, 0xf2, 0x85, 0x29, 0x6f, 0x3c, 0x9e, 0xa7, 0xbe, 0x77, 0xa4, 0x4c, 0xf6, 0xe5,
+    0x8e, 0x01, 0x7e, 0x43, 0x85, 0x8b, 0x01, 0x11, 0xc8, 0x77, 0xf7, 0x2e, 0x9a, 0xbe, 0xe5, 0x63,
+    0xac, 0x4c, 0x4a, 0x93, 0xcd, 0x23, 0xca, 0x14, 0xa5, 0xbc, 0xf2, 0x7a, 0x9e, 0xf9, 0xde, 0x91,
+    0x33, 0xdb, 0x96, 0x38, 0x07, 0xff, 0xd9,
+};
+
 static void teste_jpeg() {
     // Decodificador JPEG baseline (1.5.1): os fixtures são JPEGs de
     // verdade (gerados por tools/gerar_jpeg_teste.py, embutidos em
@@ -1912,6 +1947,37 @@ static void teste_jpeg() {
     CHECA(perto(px(im, 29, 9, 0), 0, 4) && perto(px(im, 29, 9, 1), 0, 4) && perto(px(im, 29, 9, 2), 254, 4));
     CHECA(perto(px(im, 16, 0, 0), 254, 4) && perto(px(im, 16, 0, 1), 3, 4) && perto(px(im, 16, 0, 2), 0, 4));
     CHECA(perto(px(im, 17, 17, 0), 0, 4) && perto(px(im, 17, 17, 1), 0, 4) && perto(px(im, 17, 17, 2), 253, 4));
+    // DHT com símbolos fora de ordem crescente dentro do comprimento
+    // (tabela otimizada, como a do canvas do navegador/Android):
+    // 4:2:0, 64x48, q70, codificador próprio com a ordem do DHT
+    // invertida de propósito. Regressão do frame 480x640 da câmera
+    // no navegador, que quebrava com "MCU 937 de 1200" porque o
+    // decodificador reordenava os símbolos por valor. Amostras do
+    // PIL na geração; tolerância ±12 pelo upsampling de croma.
+    escreve("dht-invertido.jpg", kJpegDhtInvertido_64x48,
+            sizeof(kJpegDhtInvertido_64x48));
+    CHECA(decode_image(base + "/dht-invertido.jpg", im, err));
+    CHECA(im.w == 64 && im.h == 48);
+    CHECA(perto(px(im, 0, 0, 0), 19, 12) && perto(px(im, 0, 0, 1), 0, 12) &&
+          perto(px(im, 0, 0, 2), 48, 12));
+    CHECA(perto(px(im, 20, 12, 0), 141, 12) && perto(px(im, 20, 12, 1), 98, 12) &&
+          perto(px(im, 20, 12, 2), 117, 12));
+    CHECA(perto(px(im, 40, 30, 0), 173, 12) && perto(px(im, 40, 30, 1), 189, 12) &&
+          perto(px(im, 40, 30, 2), 202, 12));
+    CHECA(perto(px(im, 63, 47, 0), 255, 12) && perto(px(im, 63, 47, 1), 208, 12) &&
+          perto(px(im, 63, 47, 2), 123, 12));
+    CHECA(perto(px(im, 31, 24, 0), 136, 12) && perto(px(im, 31, 24, 1), 141, 12) &&
+          perto(px(im, 31, 24, 2), 161, 12));
+    // Truncado de verdade (78% do fixture acima): recusado e o erro
+    // diz quantos bytes chegaram, p/ distinguir de tabela/corrupção.
+    {
+        std::ofstream f(base + "/cortado78.jpg", std::ios::binary);
+        f.write((const char*)kJpegDhtInvertido_64x48,
+                (std::streamsize)(sizeof(kJpegDhtInvertido_64x48) * 78 / 100));
+    }
+    CHECA(!decode_image(base + "/cortado78.jpg", im, err));
+    CHECA(err.find("MCU") != std::string::npos);
+    CHECA(err.find("bytes recebidos") != std::string::npos);
     // Progressivo: recusado com mensagem clara (não é baseline).
     escreve("prog.jpg", kJpegProgressivo_8x8, sizeof(kJpegProgressivo_8x8));
     CHECA(!decode_image(base + "/prog.jpg", im, err));
@@ -1923,6 +1989,170 @@ static void teste_jpeg() {
     }
     CHECA(!decode_image(base + "/cortado.jpg", im, err));
     CHECA(err.find("JPEG") != std::string::npos);
+(base, ec);
+    // --- Recuperação parcial de JPEG truncado/corrompido (opt-in) ---
+    // Fixture sintético sem restart embutido acima
+    // (kJpegSemRestart444_34x18, mesma imagem 34x18 metade
+    // vermelha/metade azul do fixture com restart): 5x3 = 15 MCUs.
+    {
+        auto dec = [&](const std::vector<uint8_t>& b, bool parcial,
+                       JpegDecodeInfo& info) {
+            return decode_jpeg(b, im, err, 8192, 16LL * 1024 * 1024,
+                               parcial, &info);
+        };
+        auto cinza128 = [&](int x, int y) {
+            return px(im, x, y, 0) == 128 && px(im, x, y, 1) == 128 &&
+                   px(im, x, y, 2) == 128;
+        };
+        std::vector<uint8_t> sem(kJpegSemRestart444_34x18,
+                                 kJpegSemRestart444_34x18 +
+                                     sizeof(kJpegSemRestart444_34x18));
+        std::vector<uint8_t> rst(kJpegRestart444_34x18,
+                                 kJpegRestart444_34x18 +
+                                     sizeof(kJpegRestart444_34x18));
+        JpegDecodeInfo info;
+        // Completo: info fecha 15/15, sem parcial, err limpo.
+        CHECA(dec(sem, true, info));
+        CHECA(info.mcus_total == 15 && info.mcus_decodificados == 15 &&
+              info.primeiro_mcu_falho == -1 && !info.parcial && err.empty());
+        CHECA(perto(px(im, 4, 9, 0), 254, 4) && perto(px(im, 29, 9, 2), 254, 4));
+        // Truncado sem restart (corte em 360 de 407 bytes): o padrão
+        // recusa como sempre; o parcial devolve 7 MCUs + cinza.
+        {
+            auto cortado = sem;
+            cortado.resize(360);
+            CHECA(!dec(cortado, false, info));
+            CHECA(dec(cortado, true, info));
+            CHECA(info.parcial && info.mcus_total == 15 &&
+                  info.mcus_decodificados == 7 && info.primeiro_mcu_falho == 7);
+            CHECA(err.find("parcial") != std::string::npos);
+            CHECA(im.w == 34 && im.h == 18);
+            CHECA(perto(px(im, 4, 9, 0), 254, 4));   // MCU 5: decodificado
+            CHECA(cinza128(29, 9));                  // MCU 8: faltou
+            CHECA(cinza128(33, 17));                 // MCU 14: faltou
+        }
+        // Truncado com restart (corte em 400 de 443): 10 MCUs, resto cinza.
+        {
+            auto cortado = rst;
+            cortado.resize(400);
+            CHECA(!dec(cortado, false, info));
+            CHECA(dec(cortado, true, info));
+            CHECA(info.parcial && info.mcus_decodificados == 10 &&
+                  info.primeiro_mcu_falho == 10);
+            CHECA(perto(px(im, 29, 9, 2), 254, 4));  // MCU 8: decodificado
+            CHECA(cinza128(33, 17));
+        }
+        // Sem nenhum MCU completo (corte no início do scan) e
+        // truncado no cabeçalho: parcial também recusa.
+        {
+            auto cortado = rst;
+            cortado.resize(308);  // início do scan deste fixture
+            CHECA(!dec(cortado, true, info));
+            CHECA(info.mcus_decodificados == 0);
+            cortado = rst;
+            cortado.resize(rst.size() / 2);  // antes do SOS
+            CHECA(!dec(cortado, true, info));
+        }
+        // Ressincronização: apaga a entropia de um intervalo inteiro
+        // (mantém os RSTn). O parcial perde só aquele intervalo e
+        // decodifica o resto; o padrão recusa.
+        auto acha_rst = [&](const std::vector<uint8_t>& b, int n) {
+            // Primeiro FF Dn depois do SOS (scan deste fixture: 308).
+            for (size_t i = 308; i + 1 < b.size(); ++i)
+                if (b[i] == 0xFF && b[i + 1] == (uint8_t)(0xD0 + n)) return i;
+            return b.size();
+        };
+        {
+            auto b = rst;  // sem o 1º intervalo (MCUs 0-1)
+            b.erase(b.begin() + 308, b.begin() + (long)acha_rst(rst, 0));
+            CHECA(!dec(b, false, info));
+            CHECA(dec(b, true, info));
+            CHECA(info.parcial && info.mcus_decodificados == 13 &&
+                  info.primeiro_mcu_falho == 0);
+            CHECA(cinza128(0, 0));                   // MCU 0 perdido
+            CHECA(perto(px(im, 4, 9, 0), 254, 4));   // MCU 5 recuperado
+            CHECA(perto(px(im, 29, 9, 2), 254, 4));  // MCU 8 recuperado
+        }
+        {
+            auto b = rst;  // sem o intervalo dos MCUs 4-5
+            b.erase(b.begin() + (long)acha_rst(rst, 1) + 2,
+                    b.begin() + (long)acha_rst(rst, 2));
+            CHECA(dec(b, true, info));
+            CHECA(info.parcial && info.mcus_decodificados == 13 &&
+                  info.primeiro_mcu_falho == 4);
+            CHECA(perto(px(im, 0, 0, 0), 254, 4));   // antes do buraco
+            CHECA(cinza128(4, 9));                   // MCU 5 perdido
+            CHECA(perto(px(im, 33, 17, 2), 254, 4)); // depois do buraco
+        }
+        {
+            // Corrupção (não deleção): 1º intervalo zerado. Um MCU
+            // sai lixo/falho, o RST ressincroniza e o resto volta.
+            auto b = rst;
+            for (size_t i = 308; i < acha_rst(rst, 0); ++i) b[i] = 0;
+            CHECA(dec(b, true, info));
+            CHECA(info.parcial && info.mcus_decodificados == 14 &&
+                  info.primeiro_mcu_falho == 1);
+            CHECA(perto(px(im, 29, 9, 2), 254, 4));
+            CHECA(perto(px(im, 33, 17, 2), 254, 4));
+        }
+        // Fill bytes (FF repetido) antes de marcador e de RSTn:
+        // JPEG válido, decodifica completo nos dois modos.
+        {
+            auto b = rst;
+            b.insert(b.begin() + (long)acha_rst(rst, 0), 0xFF);
+            size_t dht = 0;
+            while (!(b[dht] == 0xFF && b[dht + 1] == 0xC4)) ++dht;
+            b.insert(b.begin() + (long)dht, 0xFF);
+            CHECA(dec(b, false, info));
+            CHECA(info.mcus_decodificados == 15 && !info.parcial);
+        }
+        // Tabela de Huffman inválida recusa nos dois modos: código
+        // superlotado (Kraft > 1) e símbolo duplicado.
+        {
+            std::vector<uint8_t> b(kJpeg444_8x8,
+                                   kJpeg444_8x8 + sizeof(kJpeg444_8x8));
+            size_t dht = 0;
+            while (!(b[dht] == 0xFF && b[dht + 1] == 0xC4)) ++dht;
+            auto kraft = b;  // counts: 0,1,5,... -> 3,1,2,... (total igual)
+            kraft[dht + 5] = 3;
+            kraft[dht + 7] -= 3;
+            CHECA(!dec(kraft, true, info));
+            CHECA(err.find("Huffman") != std::string::npos);
+            auto dup = b;  // 2º símbolo igual ao 1º
+            dup[dht + 22] = dup[dht + 21];
+            CHECA(!dec(dup, true, info));
+            CHECA(err.find("duplicado") != std::string::npos);
+        }
+        // Varredura de TODOS os cortes dos dois fixtures: nunca
+        // quebra, parcial só aceita com MCU completo e a contagem
+        // não regride ao crescer o arquivo; no padrão, sucesso só
+        // com a imagem completa.
+        for (const auto& fix : {sem, rst}) {
+            int anterior = -1;
+            bool invariantes = true;
+            for (size_t corte = 0; corte <= fix.size(); ++corte) {
+                auto b = fix;
+                b.resize(corte);
+                JpegDecodeInfo ip, id;
+                bool okp = dec(b, true, ip);
+                if (okp) {
+                    invariantes &= im.w == 34 && im.h == 18 &&
+                                   im.rgb.size() == (size_t)34 * 18 * 3 &&
+                                   ip.mcus_decodificados >= 1 &&
+                                   ip.mcus_decodificados >= anterior &&
+                                   ip.parcial ==
+                                       (ip.mcus_decodificados < ip.mcus_total);
+                    anterior = ip.mcus_decodificados;
+                }
+                bool okd = dec(b, false, id);
+                if (okd)
+                    invariantes &= id.mcus_decodificados == id.mcus_total &&
+                                   !id.parcial;
+            }
+            CHECA(invariantes);
+            CHECA(anterior == 15);
+        }
+    }
 
     fs::remove_all(base, ec);
 }
@@ -2805,6 +3035,11 @@ public:
     bool supports_thinking() const override { return true; }
     int32_t think_open_id() const override { return tok_.id_of("<think>"); }
     int32_t think_close_id() const override { return tok_.id_of("</think>"); }
+    // Visao (frente contexto/imagem): conta embeddings injetados.
+    bool com_visao = false;
+    int embd_recebidos = 0;
+    bool supports_forward_embd() const override { return com_visao; }
+    void forward_embd(const float*, int) override { ++embd_recebidos; }
 private:
     Tokenizer tok_;
     std::vector<int32_t> roteiro_;
@@ -2831,6 +3066,8 @@ static Tokenizer tokenizer_roteiro() {
     tokens.push_back("</think>");
     tokens.push_back("<|im_start|>");
     tokens.push_back("<|im_end|>");
+    tokens.push_back("<|image_start|>");
+    tokens.push_back("<|image_end|>");
     tokens.push_back("<|endoftext|>");
     Tokenizer tok;
     int32_t eos = (int32_t)tokens.size() - 1;  // <|endoftext|>
@@ -3234,6 +3471,145 @@ static void teste_ramificacoes() {
         CHECA(S.history.empty());
         CHECA(S.branch_starts.size() == 1 && S.branch_summaries.size() == 1);
     }
+}
+
+// ----------------------------------------------------------------------------
+// Contexto x imagem (frente C): imagem de 234 tokens nao pode ser
+// descartada por "nao cabe" quando ramificar/reservar resolve; e
+// quando nao cabe de verdade (ou nao ha visao), a resposta e a
+// recusa honesta do aplicativo — nunca texto gerado cego fingindo
+// que viu. BackendRoteiro com forward_embd contando injecoes.
+// ----------------------------------------------------------------------------
+static void teste_visao_contexto() {
+    Tokenizer tok = tokenizer_roteiro();
+    setenv("LUNA_SYS_PROMPT", "sys", 1);  // sistema curto e previsivel
+    auto roteiro_resposta = [&]() {
+        std::vector<int32_t> r;
+        for (int k = 0; k < 20; ++k) {
+            auto p = tok.encode("resposta");
+            r.insert(r.end(), p.begin(), p.end());
+            r.push_back(tok.eos_id());
+        }
+        return r;
+    };
+    auto imagem234 = []() {
+        SinalVisualPendente v;
+        v.ativo = true;
+        v.hidden = 8;
+        v.emb.assign((size_t)234 * 8, 0.5f);
+        v.view_tokens = {234};
+        v.view_row = {0}; v.view_col = {0}; v.view_thumb = {1};
+        v.fonte = "tela";
+        v.rota = "visao:siglip2+lfm2(mmproj)";
+        return v;
+    };
+    auto estado = [&](int ctx_budget, bool com_visao, BackendRoteiro** bp) {
+        ChatState S;
+        auto b = std::make_unique<BackendRoteiro>(
+            tok, roteiro_resposta(), 4096, "lfm2");
+        b->com_visao = com_visao;
+        *bp = b.get();
+        S.backend = std::move(b);
+        S.identity = ModelIdentity{"LFM2.5-VL-450M", "vl.gguf", "lfm2",
+                                   "Q4_K_M", "450M", 0, 32768, 4096, 0};
+        S.ctx_budget = ctx_budget;
+        S.max_tokens = 200;
+        S.sampling.temperature = 0.f;
+        return S;
+    };
+
+    // 1) Janela 512 + resumo herdado grande + historico: ramifica
+    // (resumo capado pela reserva da imagem) e a imagem de 234
+    // tokens ENTRA. Antes o resumo comia o espaco livre e a imagem
+    // era descartada.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(512, true, &bp);
+        chat_reply(S, "pergunta um", false, false);
+        chat_reply(S, "pergunta dois", false, false);
+        S.branch = 2;
+        S.branch_summary = std::string(300, 'r');
+        S.branch_starts = {0, 2};
+        S.branch_summaries = {"", S.branch_summary};
+        S.branch_from = 2;
+        S.initialized = false;
+        S.visual_pendente = imagem234();
+        std::string r = chat_reply(S, "o que voce ve?", false, false);
+        CHECA(r == "resposta");
+        CHECA(bp->embd_recebidos == 234);
+        CHECA(S.visual_rota.find("tokens_imagem=234") != std::string::npos);
+        int imagens = 0;
+        for (int32_t t : S.tokens_seen) if (t == -1) ++imagens;
+        CHECA(imagens == 234);
+    }
+    // 2) Pergunta longa nao empurra a imagem pra fora: os tokens da
+    // imagem ficam reservados antes do corte da pergunta.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(512, true, &bp);
+        S.visual_pendente = imagem234();
+        std::string r = chat_reply(S, std::string(400, 'a'), false, false);
+        CHECA(r == "resposta");
+        CHECA(bp->embd_recebidos == 234);
+        CHECA(S.visual_rota.find("tokens_imagem=234") != std::string::npos);
+    }
+    // 3) Nao cabe de verdade (janela 256 < imagem 234 + resto):
+    // recusa honesta emitida no stream, sem gerar cego, sem injetar,
+    // historico anotado.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(256, true, &bp);
+        S.visual_pendente = imagem234();
+        std::string emitido;
+        std::string r = chat_reply(
+            S, "o que voce ve?", false, false,
+            [&](const std::string& p, int, double) { emitido += p; });
+        CHECA(r.find("Não consegui ver a imagem") != std::string::npos);
+        CHECA(r.find("Não vou responder como se tivesse visto") !=
+              std::string::npos);
+        CHECA(emitido == r);
+        CHECA(bp->embd_recebidos == 0);
+        CHECA(S.visual_rota.empty());
+        CHECA(S.visual_nota.find("nao cabe") != std::string::npos);
+        CHECA(!S.history.empty() &&
+              S.history.back().user.find("NAO entrou") != std::string::npos);
+    }
+    // 4) Backend sem visao: recusa, nao finge.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(2048, false, &bp);
+        S.visual_pendente = imagem234();
+        std::string r = chat_reply(S, "o que voce ve?", false, false);
+        CHECA(r.find("Não consegui ver a imagem") != std::string::npos);
+        CHECA(bp->embd_recebidos == 0);
+        CHECA(S.visual_nota.find("nao injeta") != std::string::npos);
+    }
+    // 5) Frame que nem codificou (falha pendente do serve): recusa
+    // com o motivo, sem gerar cego.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(2048, true, &bp);
+        S.visual_falha_pendente =
+            "sinal visual (tela) nao entrou: sem mmproj";
+        std::string r = chat_reply(S, "o que voce ve?", false, false);
+        CHECA(r.find("Não consegui ver a imagem") != std::string::npos);
+        CHECA(r.find("sem mmproj") != std::string::npos);
+        CHECA(bp->embd_recebidos == 0);
+        CHECA(S.visual_falha_pendente.empty());
+    }
+    // 6) Janela do LFM2 pela RAM (KV so attn: 6 camadas x 512 dims
+    // x 2 x 4 B = 24576 B/token, perfil do LFM2.5-VL-450M).
+    {
+        const uint64_t kv = 6ull * 512 * 2 * 4;
+        CHECA(lfm2_janela_por_ram(32768, 1024, kv) == 4096);
+        CHECA(lfm2_janela_por_ram(32768, 256, kv) == 2048);
+        CHECA(lfm2_janela_por_ram(32768, 128, kv) == 1024);
+        CHECA(lfm2_janela_por_ram(32768, 64, kv) == 512);
+        CHECA(lfm2_janela_por_ram(1024, 4096, kv) == 1024);
+        CHECA(lfm2_janela_por_ram(0, 0, kv) == 2048);
+        CHECA(lfm2_janela_por_ram(32768, 4096, 1ull << 22) == 512);
+    }
+    unsetenv("LUNA_SYS_PROMPT");
 }
 
 // -----------------------------------------------------------------------------
@@ -4849,6 +5225,7 @@ int main() {
     teste_sys_prompt();
     teste_sinal_memoria_papel();
     teste_ramificacoes();
+    teste_visao_contexto();
     teste_httpserver();
     teste_agente();
     teste_api_openai_e_serve();

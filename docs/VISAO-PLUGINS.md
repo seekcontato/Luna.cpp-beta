@@ -24,10 +24,22 @@ motivo** — nunca finge que viu.
 ## Fontes (alternar durante a ligação)
 
 Na página do serve, barra da ligação: seletor **selfie / traseira /
-tela** + botão **👁️ Olho**. Liga a câmera (selfie = frontal,
-traseira = câmera de trás/foto) ou a captura de tela e manda um
-frame JPEG (~512 px) a cada 3 s. Trocar de fonte: fechar o olho,
+tela**, seletor de **qualidade da imagem** + botão **👁️ Olho**. Liga a
+câmera (selfie = frontal, traseira = câmera de trás/foto) ou a
+captura de tela e manda um frame JPEG a cada 3 s, com o **maior lado**
+limitado pela qualidade escolhida nos dois eixos (retrato incluso;
+fonte menor não é ampliada; qualidade 0,7 descendo para 0,55/0,4 e
+lado menor se passar do alvo de 512 KiB, nunca acima do teto de
+2 MiB). A câmera abre pedindo essa resolução (`ideal`); trocar a
+qualidade com o olho aberto vale no próximo frame e a escolha fica
+salva no navegador. Um frame recusado não fecha o olho (só 503 sem
+modelo VL ou 5 falhas seguidas). Trocar de fonte: fechar o olho,
 trocar no seletor, abrir de novo.
+
+Qualidades (maior lado): **512 (leve)**; **768 (ponto doce, padrão)**
+— ~234 tokens de imagem; **1024 ⚠️ (pesado)** — penhasco do tiling,
+~1770 tokens em 4:3, bem mais lento e pode estourar o contexto (a
+página avisa ao selecionar).
 
 Honesto: **captura de tela no navegador Android geralmente não
 existe** (`getDisplayMedia` ausente no Chrome Android). A página
@@ -68,7 +80,14 @@ vale por 120 s e é consumido por **um** turno confiável (frame
 velho não vaza para o seguinte). Dimensões são conferidas no
 cabeçalho, antes de alocar pixels, e o PNG não expande além do
 tamanho declarado (PNG bomba é recusado no teto do inflate).
-JPEG progressivo é recusado pelo decoder (mande baseline ou PNG).
+JPEG progressivo é recusado pelo decoder (mande baseline ou PNG);
+baseline com tabela de Huffman otimizada (canvas do navegador,
+Android, mozjpeg — símbolos do DHT fora de ordem crescente) é
+aceito. Corpo HTTP cortado no meio é recusado como
+`400 corpo truncado: recebi X de Y bytes` (não vira "JPEG
+corrompido"), corpo acima de 4 MiB é `413` com o motivo, e
+`Transfer-Encoding: chunked` / `Expect: 100-continue` são
+suportados para plugins.
 
 **Turno confiável:** o frame só entra em turno vindo de 127.0.0.1
 (mesmo aparelho) ou autenticado com `LUNA_SERVE_API_KEY`. Turno da

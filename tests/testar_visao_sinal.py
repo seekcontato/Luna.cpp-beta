@@ -5,6 +5,7 @@ Uso: python3 tests/testar_visao_sinal.py build/luna
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,27 @@ def pedir(caminho, dados=None, tipo="application/json", fonte=None):
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
+
+
+def cru(bruto, fechar_escrita=False):
+    """Manda bytes crus e devolve a resposta crua (testes de
+    truncamento/chunked/413 que o urllib nao deixa montar)."""
+    with socket.create_connection(("127.0.0.1", PORTA), timeout=15) as sk:
+        sk.sendall(bruto)
+        if fechar_escrita:
+            sk.shutdown(socket.SHUT_WR)
+        partes = []
+        while True:
+            try:
+                d = sk.recv(65536)
+            except socket.timeout:
+                break
+            if not d:
+                break
+            partes.append(d)
+            if b"\r\n\r\n" in b"".join(partes) and fechar_escrita:
+                pass
+        return b"".join(partes).decode("utf-8", "replace")
 
 
 def ppm():
@@ -88,6 +110,64 @@ def main():
         checa("visaoFonte" in corpo and "getDisplayMedia" in corpo
               and "selfie" in corpo and "traseira" in corpo,
               "pagina tem seletor selfie/traseira/tela")
+        checa('id="visaoQualidade"' in corpo and 'value="512"' in corpo
+              and 'value="768" selected' in corpo
+              and 'value="1024"' in corpo and "1770" in corpo
+              and "234" in corpo and "visaoLimiteMaiorLado" in corpo,
+              "pagina tem seletor de qualidade 512/768/1024 + aviso tiling")
+        checa('id="maxInput" type="number" min="1" max="4096" step="1" '
+              'value="320"' in corpo,
+              "max tokens do chat padrao 320 na pagina")
+        checa("capturarFrameVisao" in corpo
+              and "lado / video.videoHeight" in corpo
+              and "VISAO_TETO_BYTES" in corpo,
+              "pagina limita os dois lados (retrato) e o tamanho do JPEG")
+        # Corpo truncado: Content-Length promete mais do que chega e
+        # a conexao fecha -> 400 nomeando o truncamento (antes: o
+        # corpo curto era processado e virava "JPEG corrompido MCU").
+        resp = cru(b"POST /api/visao/sinal HTTP/1.1\r\nHost: x\r\n"
+                   b"Content-Type: image/jpeg\r\nX-Luna-Fonte: trunc1\r\n"
+                   b"Content-Length: 100000\r\n\r\n" + b"\xff\xd8\xff" * 100,
+                   fechar_escrita=True)
+        checa(" 400 " in resp and "corpo truncado" in resp
+              and "de 100000 bytes" in resp,
+              "upload cortado = 400 corpo truncado com contagem")
+        # Acima do teto de corpo: 413 com motivo (antes fechava calado).
+        resp = cru(b"POST /api/visao/sinal HTTP/1.1\r\nHost: x\r\n"
+                   b"Content-Type: image/jpeg\r\n"
+                   b"Content-Length: 5242880\r\n\r\n",
+                   fechar_escrita=True)
+        checa(" 413 " in resp and "grande demais" in resp,
+              "corpo acima do teto = 413 com motivo")
+        # Chunked (plugin sem Content-Length): a moldura nao pode ir
+        # parar dentro do frame; PPM integro chega ao handler (503
+        # sem visao, igual ao binario comum).
+        dados = ppm()
+        meio = len(dados) // 2
+        resp = cru(b"POST /api/visao/sinal HTTP/1.1\r\nHost: x\r\n"
+                   b"Content-Type: image/x-portable-pixmap\r\n"
+                   b"X-Luna-Fonte: chunked1\r\n"
+                   b"Transfer-Encoding: chunked\r\n\r\n"
+                   + ("%x\r\n" % meio).encode() + dados[:meio] + b"\r\n"
+                   + ("%x\r\n" % (len(dados) - meio)).encode()
+                   + dados[meio:] + b"\r\n0\r\n\r\n",
+                   fechar_escrita=True)
+        checa(" 503 " in resp and "sem-visao" in resp,
+              "frame chunked decodifica e chega ao handler")
+        # Expect: 100-continue (curl com corpo grande).
+        dados = ppm()
+        with socket.create_connection(("127.0.0.1", PORTA), timeout=15) as sk:
+            sk.sendall(b"POST /api/visao/sinal HTTP/1.1\r\nHost: x\r\n"
+                       b"Content-Type: image/x-portable-pixmap\r\n"
+                       b"X-Luna-Fonte: expect1\r\n"
+                       b"Expect: 100-continue\r\n"
+                       b"Content-Length: " + str(len(dados)).encode()
+                       + b"\r\n\r\n")
+            resp100 = sk.recv(4096).decode("utf-8", "replace")
+            sk.sendall(dados)
+            resp = sk.recv(65536).decode("utf-8", "replace")
+        checa("100 Continue" in resp100 and " 503 " in resp,
+              "Expect 100-continue respondido e corpo processado")
     finally:
         p.terminate(); p.wait(timeout=10)
 

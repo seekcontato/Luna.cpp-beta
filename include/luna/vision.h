@@ -57,7 +57,9 @@ bool decode_image(const std::string& path, ImagePixels& out, std::string& err);
 // 16M pixels (igual ao JPEG); o frame do serve passa 4096/4096^2.
 bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImagePixels& out,
                         std::string& err, int max_lado = 8192,
-                        long long max_pixels = 16LL * 1024 * 1024);
+                        long long max_pixels = 16LL * 1024 * 1024,
+                        bool permitir_parcial = false,
+                        std::string* aviso = nullptr);
 
 // Smart resize do clip/transformers, em double (round half-to-even,
 // como o round() do Python): dimensões finais (múltiplas de

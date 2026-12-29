@@ -15,17 +15,41 @@ namespace {
 struct Huff {
     uint16_t counts[17] = {0};
     uint16_t symbols[256] = {0};
-    bool build(const uint8_t* lengths, int n) {
+    // Monta a tabela a partir do segmento DHT: counts16[l-1] = quantos
+    // codigos tem comprimento l, e `syms` lista os simbolos NA ORDEM
+    // em que os codigos canonicos sao atribuidos (comprimento
+    // crescente; dentro do comprimento, a ordem do arquivo).
+    //
+    // A ordem do arquivo NAO e necessariamente crescente por valor do
+    // simbolo: tabelas otimizadas (canvas do navegador/Android,
+    // mozjpeg, PIL optimize=True) listam por frequencia — no grupo de
+    // comprimento 16 isso e comum. A versao anterior reconstruia a
+    // tabela a partir do comprimento de cada simbolo e reordenava os
+    // simbolos por valor dentro do comprimento, trocando o
+    // significado dos codigos: o frame 480x640 da camera no navegador
+    // decodificava "bem" por centenas de MCUs e quebrava num simbolo
+    // raro com "dados do scan JPEG corrompidos ou truncados (MCU 937
+    // de 1200)" — nao era truncamento, era a tabela trocada.
+    bool build(const uint8_t* counts16, const uint8_t* syms, int total) {
+        if (total <= 0 || total > 256) return false;
         std::memset(counts, 0, sizeof(counts));
-        for (int i = 0; i < n; ++i) {
-            if (lengths[i] > 16) return false;
-            counts[lengths[i]]++;
+        int soma = 0;
+        // Espaco de codigos: tabela superlotada (mais codigos do que
+        // cabem nos comprimentos) e invalida; incompleta e aceita
+        // (tabela otimizada pode nao usar o espaco todo).
+        long long espaco = 0;  // em unidades de codigo de 16 bits
+        for (int l = 1; l <= 16; ++l) {
+            counts[l] = counts16[l - 1];
+            soma += counts[l];
+            espaco += (long long)counts[l] << (16 - l);
         }
-        counts[0] = 0;
-        uint16_t offs[17] = {0};
-        for (int i = 1; i <= 16; ++i) offs[i] = offs[i - 1] + counts[i - 1];
-        for (int i = 0; i < n; ++i)
-            if (lengths[i]) symbols[offs[lengths[i]]++] = (uint16_t)i;
+        if (soma != total || espaco > (1LL << 16)) return false;
+        bool visto[256] = {false};
+        for (int i = 0; i < total; ++i) {
+            if (visto[syms[i]]) return false;  // simbolo repetido
+            visto[syms[i]] = true;
+            symbols[i] = syms[i];
+        }
         return true;
     }
     // Devolve o símbolo ou -1 (tabela inválida / fim dos dados).
@@ -88,6 +112,13 @@ struct Jpeg {
         if (b != 0xFF) return true;
         if (scan_pos >= scan_n) { bit_eof = true; return false; }
         uint8_t m = scan[scan_pos++];
+        // Fill bytes: 0xFF repetido antes de um marcador e
+        // preenchimento (spec JPEG), nao dado — pula ate o byte do
+        // marcador. (Dado 0xFF de verdade vem como FF00, abaixo.)
+        while (m == 0xFF) {
+            if (scan_pos >= scan_n) { bit_eof = true; return false; }
+            m = scan[scan_pos++];
+        }
         if (m == 0x00) { b = 0xFF; return true; }
         if (m >= 0xD0 && m <= 0xD7) {
             // Restart: o byte 0xFF já foi consumido; o marcador fica
@@ -210,6 +241,7 @@ bool decode_block(Jpeg& j, int ci, int bx, int by, int& dc_pred) {
         int sym = hac.decode(get_bit);
         if (sym < 0) return false;
         int run = sym >> 4, sz = sym & 15;
+        if (sz > 10) return false;  // categoria AC baseline vai até 10
         if (sz == 0) {
             if (run == 15) { k += 16; continue; }  // ZRL
             break;                                   // EOB
@@ -243,50 +275,162 @@ bool decode_block(Jpeg& j, int ci, int bx, int by, int& dc_pred) {
     return true;
 }
 
-bool decode_scan(Jpeg& j, std::string& err) {
+bool decode_scan(Jpeg& j, std::string& err, bool permitir_parcial,
+                 JpegDecodeInfo* info) {
     int mcux = (j.w + 8 * j.hmax - 1) / (8 * j.hmax);
     int mcuy = (j.h + 8 * j.vmax - 1) / (8 * j.vmax);
     int n_mcu = mcux * mcuy;
     int dc_pred[4] = {0, 0, 0, 0};
     int next_rst = 0;  // próximo marcador RST esperado (0..7)
     int since_rst = 0;
-    for (int m = 0; m < n_mcu; ++m) {
+    int decodificados = 0;
+    int primeiro_falho = -1;
+    if (info) *info = JpegDecodeInfo{};
+    err.clear();  // sucesso completo = err vazio; parcial = aviso
+    if (info) info->mcus_total = n_mcu;
+    auto fecha_info = [&]() {
+        if (!info) return;
+        info->mcus_decodificados = decodificados;
+        info->primeiro_mcu_falho = primeiro_falho;
+        info->parcial = primeiro_falho >= 0;
+    };
+    // Sucesso parcial só com pelo menos 1 MCU completo: sem isso
+    // não há imagem, só cinza — recusa como sempre.
+    auto para_parcial = [&](const std::string& causa) {
+        fecha_info();
+        if (decodificados == 0) {
+            err = causa + " (nenhum MCU completo).";
+            return false;
+        }
+        err = "JPEG parcial: " + std::to_string(decodificados) + " de " +
+              std::to_string(n_mcu) +
+              " MCUs decodificados; o restante ficou cinza neutro. " + causa;
+        return true;
+    };
+    // Ressincroniza no próximo RSTn do scan (só faz sentido com
+    // restart): procura FF D0..D7 a partir da posição atual (ou usa
+    // o marcador já consumido pelo leitor de bits, pending_rst).
+    // `boundary` é o MCU onde o próximo intervalo começaria e
+    // `esperado` o RST dele; se o marcador achado for de um
+    // intervalo mais adiante (o esperado se perdeu na corrupção), o
+    // salto acompanha pelo ciclo 0..7. Devolve o MCU de retomada ou
+    // -1 (sem RST à frente: fim do arquivo/EOI). Cada retomada
+    // avança MCU e posição no scan, então nunca gira em falso.
+    auto ressincroniza = [&](int boundary, int esperado) -> int {
+        int achado = -1;
+        if (j.pending_rst >= 0) {
+            achado = j.pending_rst;
+        } else {
+            size_t p = j.scan_pos;
+            while (p + 1 < j.scan_n) {
+                if (j.scan[p] != 0xFF) { ++p; continue; }
+                uint8_t m = j.scan[p + 1];
+                if (m == 0x00) { p += 2; continue; }   // FF de dados
+                if (m == 0xFF) { ++p; continue; }       // fill byte
+                if (m >= 0xD0 && m <= 0xD7) {
+                    achado = m - 0xD0;
+                    j.scan_pos = p + 2;
+                }
+                break;  // RST achado ou outro marcador (EOI): para
+            }
+            if (achado < 0) return -1;
+        }
+        int delta = (achado - esperado + 8) % 8;
+        long retomada = (long)boundary + (long)delta * j.restart;
+        j.pending_rst = -1;
+        j.bit_eof = false;
+        j.align_to_byte();
+        if (retomada >= n_mcu) return -1;
+        next_rst = (achado + 1) % 8;
+        since_rst = 0;
+        dc_pred[0] = dc_pred[1] = dc_pred[2] = dc_pred[3] = 0;
+        return (int)retomada;
+    };
+
+    int m = 0;
+    while (m < n_mcu) {
         int mx = m % mcux, my = m / mcux;
-        for (int ci = 0; ci < j.ncomp; ++ci) {
+        bool bloco_ok = true;
+        for (int ci = 0; ci < j.ncomp && bloco_ok; ++ci) {
             Comp& c = j.comp[ci];
-            for (int vy = 0; vy < c.vs; ++vy) {
+            for (int vy = 0; vy < c.vs && bloco_ok; ++vy) {
                 for (int hx = 0; hx < c.hs; ++hx) {
                     int bx = (mx * c.hs + hx) * 8;
                     int by = (my * c.vs + vy) * 8;
                     if (!decode_block(j, ci, bx, by, dc_pred[ci])) {
-                        err = "dados do scan JPEG corrompidos ou truncados (MCU " +
-                              std::to_string(m) + " de " + std::to_string(n_mcu) + ").";
-                        return false;
+                        bloco_ok = false;
+                        break;
                     }
                 }
             }
         }
-        if (j.restart > 0 && ++since_rst == j.restart && m + 1 < n_mcu) {
+        if (!bloco_ok) {
+            if (primeiro_falho < 0) primeiro_falho = m;
+            std::string causa =
+                "dados do scan JPEG corrompidos ou truncados (MCU " +
+                std::to_string(m) + " de " + std::to_string(n_mcu) +
+                ", imagem " + std::to_string(j.w) + "x" +
+                std::to_string(j.h) + ", " +
+                std::to_string(j.n) + " bytes recebidos).";
+            if (!permitir_parcial) { fecha_info(); err = causa; return false; }
+            if (j.restart > 0) {
+                // Próxima fronteira de restart depois deste MCU; o
+                // RST dela é o esperado (fronteiras contam de 1).
+                int boundary = (m / j.restart + 1) * j.restart;
+                int esperado = (boundary / j.restart - 1) % 8;
+                int retomada = ressincroniza(boundary, esperado);
+                if (retomada > m) { m = retomada; continue; }
+            }
+            return para_parcial(causa);
+        }
+        ++decodificados;
+        ++m;
+        if (j.restart > 0 && ++since_rst == j.restart && m < n_mcu) {
             since_rst = 0;
             // O próximo byte tem que ser o marcador RST esperado.
             j.align_to_byte();
-            if (j.pending_rst != next_rst) {
-                // O leitor de bits pode ter parado no meio do byte do
-                // marcador sem registrá-lo: tenta ler os bytes crus.
-                if (j.pending_rst < 0 && j.scan_pos + 1 < j.scan_n &&
-                    j.scan[j.scan_pos] == 0xFF && j.scan[j.scan_pos + 1] == (uint8_t)(0xD0 + next_rst)) {
-                    j.scan_pos += 2;
-                } else {
-                    err = "marcador de restart do JPEG fora do esperado (esperava RST" +
-                          std::to_string(next_rst) + ").";
-                    return false;
+            bool rst_ok = false;
+            if (j.pending_rst == next_rst) {
+                rst_ok = true;
+            } else if (j.pending_rst < 0) {
+                // O leitor de bits parou no meio do byte de
+                // preenchimento, sem registrar o marcador: confere
+                // os bytes crus (pulando fill bytes FF repetidos).
+                size_t p = j.scan_pos;
+                while (p + 1 < j.scan_n && j.scan[p] == 0xFF &&
+                       j.scan[p + 1] == 0xFF)
+                    ++p;
+                if (p + 1 < j.scan_n && j.scan[p] == 0xFF &&
+                    j.scan[p + 1] == (uint8_t)(0xD0 + next_rst)) {
+                    j.scan_pos = p + 2;
+                    rst_ok = true;
                 }
             }
-            j.pending_rst = -1;
-            j.bit_eof = false;
-            next_rst = (next_rst + 1) % 8;
-            dc_pred[0] = dc_pred[1] = dc_pred[2] = dc_pred[3] = 0;
+            if (rst_ok) {
+                j.pending_rst = -1;
+                j.bit_eof = false;
+                next_rst = (next_rst + 1) % 8;
+                dc_pred[0] = dc_pred[1] = dc_pred[2] = dc_pred[3] = 0;
+            } else {
+                if (primeiro_falho < 0) primeiro_falho = m;
+                std::string causa =
+                    "marcador de restart do JPEG fora do esperado (esperava RST" +
+                    std::to_string(next_rst) + " antes do MCU " +
+                    std::to_string(m) + ").";
+                if (!permitir_parcial) { fecha_info(); err = causa; return false; }
+                int retomada = ressincroniza(m, next_rst);
+                if (retomada >= m) { m = retomada; continue; }
+                return para_parcial(causa);
+            }
         }
+    }
+    fecha_info();
+    if (primeiro_falho >= 0) {
+        // Recuperou via RST e chegou ao fim, mas intervalo(s)
+        // ficaram cinza: sucesso parcial, com aviso.
+        err = "JPEG parcial: " + std::to_string(decodificados) + " de " +
+              std::to_string(n_mcu) +
+              " MCUs decodificados; intervalo(s) perdido(s) ficaram cinza neutro.";
     }
     return true;
 }
@@ -294,7 +438,9 @@ bool decode_scan(Jpeg& j, std::string& err) {
 }  // namespace
 
 bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
-                 std::string& err, int max_lado, long long max_pixels) {
+                 std::string& err, int max_lado, long long max_pixels,
+                 bool permitir_parcial, JpegDecodeInfo* info) {
+    if (info) *info = JpegDecodeInfo{};
     init_cos();
     if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
         err = "nao e um JPEG (falta o marcador SOI).";
@@ -313,7 +459,13 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
             err = "JPEG corrompido (esperava um marcador 0xFF).";
             return false;
         }
+        while (pos + 1 < j.n && j.d[pos + 1] == 0xFF) ++pos;  // fill
+        if (pos + 1 >= j.n) { err = "JPEG truncado (marcador incompleto)."; return false; }
         uint8_t marker = j.d[pos + 1];
+        if (marker == 0x00) {
+            err = "JPEG corrompido (0xFF00 fora do scan).";
+            return false;
+        }
         pos += 2;
         if (marker == 0xD8) continue;              // SOI
         if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9)) {
@@ -322,8 +474,12 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
         }
         if (!need(2)) { err = "JPEG truncado (segmento sem tamanho)."; return false; }
         int len = rd16(pos);
-        if (len < 2 || pos + (size_t)len > j.n) {
+        if (len < 2) {
             err = "JPEG corrompido (tamanho de segmento invalido).";
+            return false;
+        }
+        if (pos + (size_t)len > j.n) {
+            err = "JPEG truncado (segmento passa do fim do arquivo).";
             return false;
         }
         const uint8_t* seg = j.d + pos + 2;
@@ -358,28 +514,20 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
                     int tc = seg[p] >> 4, th = seg[p] & 15;
                     ++p;
                     if (th > 3) { err = "tabela de Huffman JPEG com id invalido."; return false; }
-                    uint8_t lengths[256];
                     int total = 0;
                     for (int i = 0; i < 16; ++i) { total += seg[p + i]; }
                     if (total > 256 || p + 16 + (size_t)total > slen) {
                         err = "tabela de Huffman JPEG com contagem invalida.";
                         return false;
                     }
-                    // Reconstrói lengths[] por símbolo (ordem canônica).
-                    std::memset(lengths, 0, sizeof(lengths));
-                    int idx = 0;
-                    for (int l = 1; l <= 16; ++l) {
-                        for (int k = 0; k < seg[p + l - 1]; ++k) {
-                            if (idx >= total) { err = "tabela de Huffman JPEG inconsistente."; return false; }
-                            lengths[seg[p + 16 + idx]] = (uint8_t)l;
-                            ++idx;
-                        }
-                    }
+                    // counts + simbolos NA ORDEM DO ARQUIVO (ver
+                    // Huff::build: reordenar por valor quebra tabela
+                    // otimizada de canvas/camera).
                     bool ok = false;
-                    if (tc == 0) ok = j.huff_dc[th].build(lengths, 256);
-                    else if (tc == 1) ok = j.huff_ac[th].build(lengths, 256);
+                    if (tc == 0) ok = j.huff_dc[th].build(seg + p, seg + p + 16, total);
+                    else if (tc == 1) ok = j.huff_ac[th].build(seg + p, seg + p + 16, total);
                     else { err = "tabela de Huffman JPEG com classe invalida."; return false; }
-                    if (!ok) { err = "tabela de Huffman JPEG invalida."; return false; }
+                    if (!ok) { err = "tabela de Huffman JPEG invalida (simbolo duplicado ou contagem)."; return false; }
                     if (tc == 0) j.huff_dc_ok[th] = true;
                     else j.huff_ac_ok[th] = true;
                     p += 16 + (size_t)total;
@@ -443,7 +591,11 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
                     c.w = mcux * c.hs * 8;
                     c.h = mcuy * c.vs * 8;
                     try {
-                        c.plane.assign((size_t)c.w * c.h, 0);
+                        // 128 = cinza neutro em Y/Cb/Cr (e em RGB/cinza):
+                    // no decode completo todo o plano e
+                    // sobrescrito; no parcial, o MCU que falta
+                    // fica cinza em vez de preto/colorido.
+                    c.plane.assign((size_t)c.w * c.h, 128);
                     } catch (...) {
                         err = "sem memoria para decodificar o JPEG.";
                         return false;
@@ -522,7 +674,7 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
         err = "JPEG sem scan (SOS) — arquivo truncado.";
         return false;
     }
-    if (!decode_scan(j, err)) return false;
+    if (!decode_scan(j, err, permitir_parcial, info)) return false;
 
     // --- monta o RGB: upsampling por repetição + conversão de cor ---
     out.w = j.w;
