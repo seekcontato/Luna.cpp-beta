@@ -143,6 +143,11 @@ public:
     // n_tokens = (w/patch/scale) * (h/patch/scale).
     bool encode(const std::vector<float>& norm_img, int w, int h,
                 std::vector<float>& out_tokens, std::string& err);
+    // Features cruas pos pixel-unshuffle [n_tok, feature_dim()], sem o
+    // projetor do mmproj: e a entrada do projetor universal da Luna.
+    bool encode_cru(const std::vector<float>& norm_img, int w, int h,
+                    std::vector<float>& out_tokens, std::string& err);
+    int feature_dim() const { return embd_ * scale_ * scale_; }
 
     int llm_hidden() const { return proj_dim_; }
     int n_tokens_for(int w, int h) const;

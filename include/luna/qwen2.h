@@ -26,6 +26,8 @@ class Qwen2Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
+    void forward_embd(const float* emb, int pos) override { forward_impl(-1, pos, true, emb); }
+    bool supports_forward_embd() const override { return true; }
     // Prefill: so o ULTIMO token do lote calcula o LM head (151936 linhas).
     void forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits = true) override;
     void reset() override;
@@ -122,7 +124,7 @@ private:
     void rmsnorm(float* o, const float* x, const float* w, int n);
     void matmul(float* o, const float* x, const TensorInfo& t, int n_in, int n_out);
     void rope(float* q, float* k, int pos);
-    void forward_impl(int32_t token, int pos, bool want_logits);
+    void forward_impl(int32_t token, int pos, bool want_logits, const float* emb = nullptr);
 
     // ---- Prefill em lote: cada linha de peso e lida UMA vez para ate
     // batch_cap_ tokens (antes: modelo inteiro relido a cada token do

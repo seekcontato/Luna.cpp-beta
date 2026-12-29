@@ -9,6 +9,8 @@ class Qwen3Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
+    void forward_embd(const float* emb, int pos) override { forward_core(nullptr, 1, pos, true, emb); }
+    bool supports_forward_embd() const override { return true; }
     void forward_batch(const int32_t* tokens, int n, int start_pos, bool want_logits = true) override;
     void reset() override;
 
@@ -108,7 +110,7 @@ private:
     void quantize_act(const float* x, int B, int n_in);
     void rope_batch(float* q, float* k, int B, int start_pos);
     void attention(int layer, int start_pos, int B);
-    void forward_core(const int32_t* toks, int B, int start_pos, bool want_logits = true);
+    void forward_core(const int32_t* toks, int B, int start_pos, bool want_logits = true, const float* emb = nullptr);
 };
 
 }

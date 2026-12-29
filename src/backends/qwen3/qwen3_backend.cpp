@@ -374,7 +374,7 @@ void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos, bo
     }
 }
 
-void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool want_logits) {
+void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool want_logits, const float* emb) {
     const int H = cfg_.hidden_size;
     const int Q = cfg_.n_heads * cfg_.head_dim;
     const int KV = cfg_.n_kv_heads * cfg_.head_dim;
@@ -383,14 +383,20 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool 
     const int QH = cfg_.n_heads * hd;
 
     // 1) Embedding
-    if (!toks || B <= 0 || start_pos < 0 || start_pos + B > cfg_.max_seq_len) return;
-    auto deq_emb = get_dequant(emb_->type);
-    if (!deq_emb) return;
-    const size_t epr = ggml_row_bytes(emb_->type, H);
-    for (int b = 0; b < B; ++b) {
-        if (toks[b] < 0 || toks[b] >= cfg_.vocab_size) return;
-        deq_emb((const uint8_t*)emb_->data + (size_t)toks[b] * epr,
-                x_.data() + (size_t)b * H, H);
+    if (B <= 0 || start_pos < 0 || start_pos + B > cfg_.max_seq_len) return;
+    if (emb) {
+        if (B != 1) return;
+        std::memcpy(x_.data(), emb, H * sizeof(float));
+    } else {
+        if (!toks) return;
+        auto deq_emb = get_dequant(emb_->type);
+        if (!deq_emb) return;
+        const size_t epr = ggml_row_bytes(emb_->type, H);
+        for (int b = 0; b < B; ++b) {
+            if (toks[b] < 0 || toks[b] >= cfg_.vocab_size) return;
+            deq_emb((const uint8_t*)emb_->data + (size_t)toks[b] * epr,
+                    x_.data() + (size_t)b * H, H);
+        }
     }
 
     float* w = norm_w_.data();

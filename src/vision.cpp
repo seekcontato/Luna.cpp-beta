@@ -892,7 +892,7 @@ int VisionEncoder::n_tokens_for(int w, int h) const {
     return ((pw + s - 1) / s) * ((ph + s - 1) / s);
 }
 
-bool VisionEncoder::encode(const std::vector<float>& norm_img, int w, int h,
+bool VisionEncoder::encode_cru(const std::vector<float>& norm_img, int w, int h,
                            std::vector<float>& out_tokens, std::string& err) {
     if (!g_ || embd_ <= 0) { err = "encoder nao carregado (chame load() antes)."; return false; }
     int pw = w / patch_, ph = h / patch_;
@@ -1045,7 +1045,18 @@ bool VisionEncoder::encode(const std::vector<float>& norm_img, int w, int h,
     int n_tok = (int)(merged.size() / ((size_t)E * scale_ * scale_));
     int E4 = E * scale_ * scale_;
 
-    // 5) Projetor MLP: LayerNorm de entrada SÓ quando o mmproj tem
+    out_tokens = merged;
+    return true;
+}
+
+bool VisionEncoder::encode(const std::vector<float>& norm_img, int w, int h,
+                           std::vector<float>& out_tokens, std::string& err) {
+    std::vector<float> merged;
+    if (!encode_cru(norm_img, w, h, merged, err)) return false;
+    int E4 = feature_dim();
+    int n_tok = E4 > 0 ? (int)(merged.size() / (size_t)E4) : 0;
+
+    // Projetor MLP: LayerNorm de entrada SÓ quando o mmproj tem
     // mm.input_norm (opcional, 1.5.3 — o mmproj oficial do 450M não
     // tem; o llama.cpp pula a normalização nesse caso, e o luna faz
     // o mesmo). Depois: mm.1 + bias, GELU (erf, como o ggml_gelu do
