@@ -15,6 +15,7 @@
 #include "luna/tts.h"
 #include "luna/pipeline.h"
 #include "luna/audio.h"
+#include "luna/memoria_notas.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,7 +51,8 @@ static void usage(const char* p) {
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
-        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP]\n"
+        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP] [--mmproj <projetor-vl>] [--sem-memoria|--memoria <pasta>]\n"
+        "  %s memoria listar|perfil|buscar <termo>|ver <nota.md>|apagar <nota.md> [--memoria <pasta>]  (notas locais tipo Obsidian; app guarda, modelo nao salva)\n"
         "             [--agente --pasta <dir-dedicada>] [--whisper ggml.bin] [--modelo-tts voz.onnx]\n"
         "             (API /v1 estilo OpenAI sempre; agente por rede SO LEITURA, exige\n"
         "             LUNA_SERVE_API_KEY, padrao 127.0.0.1; voz no navegador: microfone\n"
@@ -122,7 +124,7 @@ static void usage(const char* p) {
         // integracao de audio; audio da frente A tinha levado 22 -> 23).
         // Contagem manual: linha nova com %s exige +1 argumento aqui,
         // senao le lixo da pilha (ja aconteceu com families/gpu).
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -534,6 +536,10 @@ struct Opts {
     std::string host;
     std::string modelo_whisper;   // serve: voz navegador (transcrever)
     std::string modelo_tts;       // serve: voz navegador (falar/Piper)
+    std::string modelo_mmproj;    // serve: visao plugin/camera (mmproj do VL)
+    bool acoes_jogo = false;      // serve: comandos de jogo opt-in (so registra)
+    bool memoria = true;          // serve/chat: notas locais (app guarda)
+    std::string memoria_dir;      // --memoria <pasta> (vazio = ~/.luna/memoria)
 };
 
 static void parse_opts(int argc, char** argv, int start, Opts& o) {
@@ -558,6 +564,10 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--host")     o.host = next();
         else if (a == "--whisper")  o.modelo_whisper = next();
         else if (a == "--modelo-tts" || a == "--tts") o.modelo_tts = next();
+        else if (a == "--mmproj")   o.modelo_mmproj = next();
+        else if (a == "--acoes-jogo") o.acoes_jogo = true;
+        else if (a == "--sem-memoria") o.memoria = false;
+        else if (a == "--memoria") { o.memoria = true; o.memoria_dir = next(); }
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--think")    o.think = true;
         else if (a == "--json")     o.json = true;
@@ -616,7 +626,8 @@ static std::string one_line(std::string t, size_t n) {
     return t;
 }
 
-static int chat_loop(ChatState& S);
+static int chat_loop(ChatState& S, bool memoria = true,
+                     const std::string& memoria_dir = "");
 
 // ---------- run ----------
 // Carrega o modelo e responde uma pergunta só (usado por `run` e `auto`).
@@ -704,11 +715,20 @@ static int cmd_auto(int argc, char** argv) {
     chat_init(S, true);
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
     std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
-    return chat_loop(S);
+    return chat_loop(S, o.memoria, o.memoria_dir);
 }
 
 // ---------- loop do chat (compartilhado por `chat` e `auto`) ----------
-static int chat_loop(ChatState& S) {
+static int chat_loop(ChatState& S, bool memoria_on,
+                     const std::string& memoria_dir) {
+    // Memoria tipo Obsidian: app guarda notas locais (modelo nao salva).
+    memoria::Cofre cofre(memoria_dir);
+    if (!memoria_on) cofre.desativar();
+    std::string erro_mem;
+    if (cofre.ativo() && cofre.garantir(erro_mem))
+        std::printf("[memoria:app-notas cofre=%s — app guarda, modelo "
+                    "nao salva; /memoria ve o perfil]\n\n",
+                    cofre.dir().c_str());
     std::string last_reply;
     while (true) {
         std::printf("\033[36mvoce > \033[0m");
@@ -739,6 +759,15 @@ static int chat_loop(ChatState& S) {
             continue;
         }
         if (line == "/quem") { std::printf("%s\n", identity_report(S).c_str()); continue; }
+        if (line == "/memoria") {
+            auto fatos = cofre.perfil();
+            if (fatos.empty()) std::printf("(nenhum fato guardado ainda)\n\n");
+            for (auto& f : fatos)
+                std::printf("- %s: %s (%s, %s)\n", f.categoria.c_str(),
+                            f.valor.c_str(), f.origem.c_str(), f.data.c_str());
+            std::printf("\n");
+            continue;
+        }
         if (line == "/ramificacoes") { std::printf("%s\n", branches_report(S).c_str()); continue; }
         if (line == "/ramificar") {
             if (force_branch(S, true)) std::printf("[%s]\n\n", S.branch_note.c_str());
@@ -778,9 +807,18 @@ static int chat_loop(ChatState& S) {
             continue;
         }
 
+        if (cofre.ativo()) {
+            std::string rota;
+            S.memoria_sinal = cofre.sinal_para(line, rota);
+            S.memoria_rota = rota;
+        }
         std::printf("\033[32mluna > \033[0m");
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
+        if (!S.memoria_rota.empty())
+            std::printf("[%s]\n", S.memoria_rota.c_str());
+        if (cofre.ativo() && !last_reply.empty())
+            cofre.registrar_turno(line, last_reply, "conversa");
         if (!S.branch_note.empty()) std::printf("[%s]\n", S.branch_note.c_str());
         if (!S.grammar_note.empty())
             std::printf("[gramatica] %s\n", S.grammar_note.c_str());
@@ -812,7 +850,7 @@ static int cmd_chat(int argc, char** argv) {
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
     std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
 
-    return chat_loop(S);
+    return chat_loop(S, o.memoria, o.memoria_dir);
 }
 
 // ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.2) ----------
@@ -1616,6 +1654,10 @@ static int cmd_serve(int argc, char** argv) {
     so.pasta_agente = o.pasta_explicita ? o.pasta : "";
     so.modelo_whisper = o.modelo_whisper;
     so.modelo_tts = o.modelo_tts;
+    so.modelo_mmproj = o.modelo_mmproj;
+    so.acoes_jogo = o.acoes_jogo;
+    so.memoria = o.memoria;
+    so.memoria_dir = o.memoria_dir;
     return run_http_server(so);
 }
 
@@ -1653,6 +1695,61 @@ static ResultadoExecucao executar_com_aprovacao_status(const std::string& pasta,
     r.escrita_recusada_ou_falhou = !aprovado ||
         r.texto.rfind("erro", 0) == 0 || r.texto.rfind("recusado", 0) == 0;
     return r;
+}
+
+// ---------- memoria tipo Obsidian (app guarda, modelo nao salva) ----------
+static int cmd_memoria(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "uso: luna memoria listar|perfil|buscar <termo>|ver <nota.md>|apagar <nota.md> [--memoria <pasta>]\n");
+        return 1;
+    }
+    Opts o; parse_opts(argc, argv, 3, o);
+    std::string arg;
+    for (int i = 3; i < argc; ++i) { std::string a = argv[i];
+        if (a.rfind("-", 0) == 0) { if (a == "--memoria") i++; continue; }
+        if (!arg.empty()) arg += " "; arg += a; }
+    memoria::Cofre cofre(o.memoria_dir);
+    std::string erro;
+    if (!cofre.garantir(erro)) { std::fprintf(stderr, "%s\n", erro.c_str()); return 1; }
+    std::string sub = argv[2];
+    std::fprintf(stderr, "[memoria:app-notas cofre=%s — app guarda, modelo nao salva]\n",
+                 cofre.dir().c_str());
+    if (sub == "listar") {
+        for (auto& n : cofre.listar())
+            std::printf("%s (%lld bytes)\n", n.caminho.c_str(), n.tamanho);
+        return 0;
+    }
+    if (sub == "perfil") {
+        auto fatos = cofre.perfil();
+        if (fatos.empty()) std::printf("(nenhum fato guardado ainda)\n");
+        for (auto& f : fatos)
+            std::printf("- %s: %s (%s, %s)\n", f.categoria.c_str(),
+                        f.valor.c_str(), f.origem.c_str(), f.data.c_str());
+        return 0;
+    }
+    if (sub == "buscar") {
+        for (auto& r : cofre.buscar(arg, 10))
+            std::printf("%s [%d] %s\n", r.caminho.c_str(), r.pontos,
+                        r.trecho.c_str());
+        return 0;
+    }
+    if (sub == "ver") {
+        std::string conteudo;
+        if (!cofre.ler(arg, conteudo, erro)) {
+            std::fprintf(stderr, "%s\n", erro.c_str()); return 1;
+        }
+        std::printf("%s\n", conteudo.c_str());
+        return 0;
+    }
+    if (sub == "apagar") {
+        if (!cofre.apagar(arg, erro)) {
+            std::fprintf(stderr, "%s\n", erro.c_str()); return 1;
+        }
+        std::printf("apagada: %s\n", arg.c_str());
+        return 0;
+    }
+    std::fprintf(stderr, "subcomando desconhecido: %s\n", sub.c_str());
+    return 1;
 }
 static int cmd_ferramenta(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "uso: luna ferramenta listar|ler|buscar|hora|notas|lembrar|esquecer|rotear [arg] [--pasta <dir>]\n"); return 1; }
@@ -1951,6 +2048,7 @@ int main(int argc, char** argv) {
     if (cmd == "chat")                  return cmd_chat(argc, argv);
     if (cmd == "agente")                return cmd_agente(argc, argv);
     if (cmd == "ferramenta")            return cmd_ferramenta(argc, argv);
+    if (cmd == "memoria")               return cmd_memoria(argc, argv);
     if (cmd == "serve")                 return cmd_serve(argc, argv);
     if (cmd == "audio")                 return cmd_audio(argc, argv);
     if (cmd == "transcrever")           return stt::cmd_transcrever(argc, argv);

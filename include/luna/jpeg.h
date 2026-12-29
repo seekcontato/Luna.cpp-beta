@@ -21,11 +21,14 @@ namespace luna {
 // de vários scans e refino de coeficientes), aritmético (SOF9/10/11),
 // 12 bits, 4 componentes (CMYK/YCCK) e JPEG sem o quadro SOF.
 //
-// Limites de segurança: largura/altura <= 8192 e no máximo 16M pixels
-// (uma foto de celular 4032x3024 tem 12,2M); arquivo truncado ou com
-// tabela inválida devolve false, sem ler fora do buffer.
+// Limites de segurança: largura/altura <= max_lado (padrao 8192) e
+// no máximo max_pixels (padrao 16M; uma foto de celular 4032x3024
+// tem 12,2M), conferidos no SOF antes de alocar os planos; arquivo
+// truncado ou com tabela inválida devolve false, sem ler fora do
+// buffer.
 // -----------------------------------------------------------------------------
 bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
-                 std::string& err);
+                 std::string& err, int max_lado = 8192,
+                 long long max_pixels = 16LL * 1024 * 1024);
 
 }

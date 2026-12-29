@@ -27,6 +27,27 @@ struct ModelIdentity {
     int         vocab = 0;
 };
 
+// Sinal visual pendente (plugin/camera): embeddings de imagem ja
+// codificados pelo encoder SigLIP2+projetor LFM2 (vision.h), prontos
+// p/ injetar no proximo turno do chat/ligacao no lugar do <image>.
+// Quem codifica e o serve (visao_sinal.h); o engine so injeta e
+// rotula a rota em visual_rota/visual_nota. Sem sinal, nada muda.
+struct SinalVisualPendente {
+    bool ativo = false;
+    std::vector<float> emb;        // [n_tokens * hidden]
+    int hidden = 0;
+    std::vector<int> view_tokens;  // tokens por vista (tiles+thumbnail)
+    std::vector<int> view_row, view_col;  // 1-based; 0,0 = thumbnail
+    std::vector<char> view_thumb;
+    bool tiled = false;
+    std::string fonte;             // ex: "camera-navegador", "plugin-tela"
+    std::string rota;              // ex: "visao:siglip2+lfm2(mmproj)"
+    int n_tokens() const {
+        return hidden > 0 ? (int)(emb.size() / (size_t)hidden) : 0;
+    }
+    void limpar() { *this = SinalVisualPendente{}; }
+};
+
 struct ChatState {
     GgufFile gguf;
     std::unique_ptr<IArchBackend> backend;
@@ -75,6 +96,18 @@ struct ChatState {
     std::vector<char> grammar_special;
     IndiceVocab grammar_index;
     int grammar_vocab = 0;
+
+    // ---- sinal visual (plugins/camera, fatia visao na ligacao) ----
+    SinalVisualPendente visual_pendente;
+    std::string visual_rota;  // rota do ultimo turno ("" = sem imagem)
+    std::string visual_nota;  // aviso honesto (sinal descartado etc.)
+
+    // ---- memoria tipo Obsidian (app guarda, modelo nao salva) ----
+    // Sinal minimo montado pelo aplicativo a partir das notas locais
+    // (memoria_notas.h), injetado antes da pergunta do turno. Quem
+    // preenche e o serve/CLI; vazio = sem memoria neste turno.
+    std::string memoria_sinal;
+    std::string memoria_rota;  // ex: "memoria:app-notas fatos=3 notas=1" 
 };
 
 // Checagem de RAM + carrega o modelo + lê a identidade dele.

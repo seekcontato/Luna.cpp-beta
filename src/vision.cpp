@@ -73,8 +73,11 @@ struct Huffman {
     }
 };
 
+// max_out = teto duro da saida (tamanho declarado da imagem):
+// passar dele e PNG bomba/corrompido, para na hora sem alocar mais.
 bool inflate_block(BitReader& br, const Huffman& lit, const Huffman& dist,
-                   std::vector<uint8_t>& out, bool& bad) {
+                   std::vector<uint8_t>& out, bool& bad, size_t max_out,
+                   bool& estourou) {
     static const int kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23,
                                      27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
     static const int kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2,
@@ -88,7 +91,11 @@ bool inflate_block(BitReader& br, const Huffman& lit, const Huffman& dist,
         int sym = lit.decode(br);
         if (sym < 0) { bad = true; return false; }
         if (sym == 256) return true;
-        if (sym < 256) { out.push_back((uint8_t)sym); continue; }
+        if (sym < 256) {
+            if (out.size() >= max_out) { estourou = true; bad = true; return false; }
+            out.push_back((uint8_t)sym);
+            continue;
+        }
         int li = sym - 257;
         if (li >= 29) { bad = true; return false; }
         int len = kLenBase[li] + (int)br.read_bits(kLenExtra[li]);
@@ -96,12 +103,17 @@ bool inflate_block(BitReader& br, const Huffman& lit, const Huffman& dist,
         if (dsym < 0 || dsym >= 30) { bad = true; return false; }
         int d = kDistBase[dsym] + (int)br.read_bits(kDistExtra[dsym]);
         if ((size_t)d > out.size()) { bad = true; return false; }
+        if ((size_t)len > max_out - out.size()) {
+            estourou = true; bad = true; return false;
+        }
         size_t from = out.size() - (size_t)d;
         for (int i = 0; i < len; ++i) out.push_back(out[from + (size_t)i]);
     }
 }
 
-bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
+bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out,
+                  size_t max_out, bool& estourou) {
+    estourou = false;
     if (n < 2) return false;
     // Header zlib: CMF=0x78 (deflate, janela 32K) e FLG com checksum.
     if ((data[0] & 0x0F) != 8) return false;
@@ -118,6 +130,9 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
             uint32_t len = br.p[br.pos] | ((uint32_t)br.p[br.pos + 1] << 8);
             br.pos += 4;
             if (br.pos + len > br.n) return false;
+            if ((size_t)len > max_out - out.size()) {
+                estourou = true; return false;
+            }
             out.insert(out.end(), br.p + br.pos, br.p + br.pos + len);
             br.pos += len;
         } else if (btype == 1) {
@@ -126,7 +141,7 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
             for (int i = 0; i < 32; ++i) dist_len[i] = 5;
             Huffman lit, dist;
             if (!lit.build(lit_len, 288) || !dist.build(dist_len, 32)) return false;
-            if (!inflate_block(br, lit, dist, out, bad)) return false;
+            if (!inflate_block(br, lit, dist, out, bad, max_out, estourou)) return false;
         } else if (btype == 2) {
             int hlit = (int)br.read_bits(5) + 257;
             int hdist = (int)br.read_bits(5) + 1;
@@ -159,7 +174,7 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
             if (i != total) return false;
             Huffman lit, dist;
             if (!lit.build(lens, hlit) || !dist.build(lens + hlit, hdist)) return false;
-            if (!inflate_block(br, lit, dist, out, bad)) return false;
+            if (!inflate_block(br, lit, dist, out, bad, max_out, estourou)) return false;
         } else {
             return false;  // BTYPE 3 = reservado
         }
@@ -171,7 +186,8 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
 
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 
-bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err) {
+bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err,
+                int max_lado, long long max_pixels) {
     static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     if (f.size() < 8 || std::memcmp(f.data(), kSig, 8) != 0) { err = "PNG sem assinatura valida."; return false; }
     size_t pos = 8;
@@ -185,12 +201,24 @@ bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
         const uint8_t* data = &f[pos + 8];
         if (type == "IHDR") {
             if (len != 13) { err = "IHDR do PNG com tamanho errado."; return false; }
-            w = (int)be32(data); h = (int)be32(data + 4);
+            if (saw_ihdr) { err = "PNG com IHDR duplicado."; return false; }
+            // Dimensoes conferidas JA no IHDR (antes de copiar IDAT/
+            // inflar/alocar): lado e total de pixels tem teto.
+            uint32_t uw = be32(data), uh = be32(data + 4);
+            if (uw == 0 || uh == 0 || uw > (uint32_t)max_lado ||
+                uh > (uint32_t)max_lado ||
+                (uint64_t)uw * uh > (uint64_t)max_pixels) {
+                err = "dimensoes do PNG fora do teto (" +
+                      std::to_string(uw) + "x" + std::to_string(uh) + ").";
+                return false;
+            }
+            w = (int)uw; h = (int)uh;
             bitdepth = data[8]; colortype = data[9];
             if (data[10] != 0 || data[11] != 0) { err = "PNG com compressao/filtro nao suportado."; return false; }
             interlace = data[12];
             saw_ihdr = true;
         } else if (type == "PLTE") {
+            if (len > 768) { err = "PLTE do PNG grande demais."; return false; }
             palette.assign(data, data + len);
         } else if (type == "IDAT") {
             idat.insert(idat.end(), data, data + len);
@@ -201,7 +229,6 @@ bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
         pos += 12 + len;
     }
     if (!saw_ihdr || !saw_iend) { err = "PNG sem IHDR/IEND."; return false; }
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { err = "dimensoes do PNG invalidas."; return false; }
     if (interlace != 0) { err = "PNG entrelacado (Adam7) ainda nao suportado — salve sem entrelacamento."; return false; }
     int channels = (colortype == 0) ? 1 : (colortype == 2) ? 3 : (colortype == 3) ? 1 : (colortype == 4) ? 2 : (colortype == 6) ? 4 : -1;
     if (channels < 0) { err = "tipo de cor do PNG nao suportado."; return false; }
@@ -209,13 +236,22 @@ bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
         err = "profundidade de bits do PNG nao suportada.";
         return false;
     }
-    std::vector<uint8_t> raw;
-    if (!inflate_zlib(idat.data(), idat.size(), raw)) { err = "nao consegui descomprimir o PNG (IDAT invalido)."; return false; }
-    // Desfiltra as scanlines. bpp = bytes por pixel (arredondado pra cima).
+    // Tamanho exato esperado das scanlines: e o teto do inflate.
+    // IDAT que expande alem do declarado (bomba) para no teto, sem
+    // alocar alem da imagem que o cabecalho prometeu.
     int bits_pp = channels * bitdepth;
     int bpp = (bits_pp + 7) / 8;
     size_t row_bytes = ((size_t)w * (size_t)bits_pp + 7) / 8;
-    if (raw.size() < (row_bytes + 1) * (size_t)h) { err = "PNG com dados de imagem incompletos."; return false; }
+    size_t esperado = (row_bytes + 1) * (size_t)h;
+    std::vector<uint8_t> raw;
+    bool estourou = false;
+    if (!inflate_zlib(idat.data(), idat.size(), raw, esperado, estourou)) {
+        err = estourou
+            ? "PNG expande alem do tamanho declarado no cabecalho (recusado)."
+            : "nao consegui descomprimir o PNG (IDAT invalido).";
+        return false;
+    }
+    if (raw.size() < esperado) { err = "PNG com dados de imagem incompletos."; return false; }
     std::vector<uint8_t> img(row_bytes * (size_t)h);
     auto paeth = [](int a, int b, int c) {
         int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
@@ -278,7 +314,8 @@ bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
     return true;
 }
 
-bool decode_bmp(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err) {
+bool decode_bmp(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err,
+                int max_lado, long long max_pixels) {
     if (f.size() < 54 || f[0] != 'B' || f[1] != 'M') { err = "BMP sem assinatura valida."; return false; }
     auto le32 = [&](size_t o) { return (uint32_t)f[o] | ((uint32_t)f[o + 1] << 8) | ((uint32_t)f[o + 2] << 16) | ((uint32_t)f[o + 3] << 24); };
     auto le16 = [&](size_t o) { return (uint16_t)(f[o] | (f[o + 1] << 8)); };
@@ -292,8 +329,12 @@ bool decode_bmp(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
         return false;
     }
     bool top_down = h < 0;
-    if (h < 0) h = -h;
-    if (w > 8192 || h > 8192) { err = "dimensoes do BMP invalidas."; return false; }
+    long long hh = top_down ? -(long long)h : h;  // sem overflow em INT_MIN
+    if (w > max_lado || hh > max_lado ||
+        (long long)w * hh > max_pixels) {
+        err = "dimensoes do BMP fora do teto."; return false;
+    }
+    h = (int)hh;
     int bytes_pp = bpp / 8;
     size_t stride = ((size_t)w * (size_t)bytes_pp + 3) & ~(size_t)3;
     if ((size_t)data_off + stride * (size_t)h > f.size()) { err = "BMP truncado."; return false; }
@@ -311,7 +352,8 @@ bool decode_bmp(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
     return true;
 }
 
-bool decode_ppm(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err) {
+bool decode_ppm(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err,
+                int max_lado, long long max_pixels) {
     if (f.size() < 3 || f[0] != 'P' || f[1] != '6') { err = "PPM sem assinatura P6."; return false; }
     size_t pos = 2;
     auto next_tok = [&](std::string& tok) -> bool {
@@ -320,6 +362,7 @@ bool decode_ppm(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
             char c = (char)f[pos];
             if (c == '#') { while (pos < f.size() && f[pos] != '\n') ++pos; continue; }
             if (std::isspace((unsigned char)c)) { if (!tok.empty()) { ++pos; return true; } ++pos; continue; }
+            if (tok.size() >= 16) return false;  // numero absurdo no cabecalho
             tok += c; ++pos;
         }
         return !tok.empty();
@@ -331,8 +374,10 @@ bool decode_ppm(const std::vector<uint8_t>& f, ImagePixels& out, std::string& er
     int h = std::atoi(t.c_str());
     if (!next_tok(t)) { err = "PPM sem maxval."; return false; }
     int maxval = std::atoi(t.c_str());
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (maxval != 255 && maxval != 65535)) {
-        err = "PPM invalido (esperava maxval 255 ou 65535).";
+    if (w <= 0 || h <= 0 || w > max_lado || h > max_lado ||
+        (long long)w * h > max_pixels ||
+        (maxval != 255 && maxval != 65535)) {
+        err = "PPM invalido (dimensoes fora do teto ou maxval != 255/65535).";
         return false;
     }
     // next_tok() já consumiu o espaço depois do maxval: o raster
@@ -452,16 +497,37 @@ void smart_resize_dims(int w, int h, int total_factor, int min_tokens,
 bool decode_image(const std::string& path, ImagePixels& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "nao consegui abrir a imagem '" + path + "'."; return false; }
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (bytes.size() < 3) { err = "imagem muito pequena ou vazia."; return false; }
+    // Teto de leitura do arquivo (foto real cabe folgado): nao
+    // carrega arquivo gigante inteiro p/ so depois recusar.
+    f.seekg(0, std::ios::end);
+    std::streamoff tam = f.tellg();
+    if (tam < 0 || tam > (std::streamoff)(64u << 20)) {
+        err = "imagem grande demais (arquivo acima de 64 MiB).";
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes((size_t)tam);
+    if (tam > 0 && !f.read((char*)bytes.data(), tam)) {
+        err = "nao consegui ler a imagem '" + path + "'.";
+        return false;
+    }
+    return decode_image_bytes(bytes, out, err);
+}
+
+bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImagePixels& out,
+                        std::string& err, int max_lado,
+                        long long max_pixels) {
+    if (max_lado <= 0) max_lado = 8192;
+    if (max_pixels <= 0) max_pixels = 16LL * 1024 * 1024;
+    if (bytes.size() < 4) { err = "imagem muito pequena ou vazia."; return false; }
     if (bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G')
-        return decode_png(bytes, out, err);
+        return decode_png(bytes, out, err, max_lado, max_pixels);
     if (bytes[0] == 'B' && bytes[1] == 'M')
-        return decode_bmp(bytes, out, err);
+        return decode_bmp(bytes, out, err, max_lado, max_pixels);
     if (bytes[0] == 'P' && bytes[1] == '6')
-        return decode_ppm(bytes, out, err);
+        return decode_ppm(bytes, out, err, max_lado, max_pixels);
     if (bytes[0] == 0xFF && bytes[1] == 0xD8)
-        return decode_jpeg(bytes, out, err);
+        return decode_jpeg(bytes, out, err, max_lado, max_pixels);
     err = "formato de imagem nao reconhecido (esperava PNG, JPEG, PPM ou BMP).";
     return false;
 }

@@ -49,6 +49,15 @@ struct ImagePixels {
 // Decodifica os pixels de uma imagem (PPM P6, BMP, PNG ou JPEG baseline).
 // Formatos não cobertos devolvem false com o motivo em pt-BR em `err`.
 bool decode_image(const std::string& path, ImagePixels& out, std::string& err);
+// Mesma decodificacao a partir de bytes em memoria (sinal visual de
+// plugin/camera no serve: frame chega pela rede, sem arquivo).
+// max_lado/max_pixels sao conferidos no cabecalho, ANTES de alocar
+// pixels ou expandir o inflate do PNG (teto = tamanho declarado da
+// imagem; PNG bomba nao expande alem dele). Padrao: 8192 px/lado e
+// 16M pixels (igual ao JPEG); o frame do serve passa 4096/4096^2.
+bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImagePixels& out,
+                        std::string& err, int max_lado = 8192,
+                        long long max_pixels = 16LL * 1024 * 1024);
 
 // Smart resize do clip/transformers, em double (round half-to-even,
 // como o round() do Python): dimensões finais (múltiplas de

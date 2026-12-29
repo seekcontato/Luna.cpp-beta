@@ -10,6 +10,9 @@
 #include "luna/tts.h"
 #include "luna/tts_neural.h"
 #include "luna/ligacao.h"
+#include "luna/visao_sinal.h"
+#include "luna/jogo_acoes.h"
+#include "luna/memoria_notas.h"
 #include <fstream>
 #include <memory>
 #include <cstdio>
@@ -150,6 +153,9 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   #ligacaoParcial { flex: 1; min-width: 0; color: var(--text); font-style: italic;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #ligacaoBar label { color: var(--muted); display: flex; align-items: center; gap: 4px; }
+  #visaoVideo { width: 96px; height: 72px; object-fit: cover; border-radius: 8px;
+    border: 1px solid var(--border); background: #000; }
+  #visaoEstado { color: var(--muted); font-size: 12px; }
   @media (min-width: 700px) { .msg { max-width: 75%; } #log { padding: 16px 24px; } }
 </style>
 </head>
@@ -183,6 +189,14 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   <span id="ligacaoEstado">ligação desligada</span>
   <span id="ligacaoParcial"></span>
   <label title="Mostrar a transcrição enquanto você fala (desligado por padrão: cada parcial é um Whisper inteiro e pesa no aparelho)"><input id="ligacaoParcialChk" type="checkbox" onchange="ligacao.setParcial(this.checked)"> parcial</label>
+  <select id="visaoFonte" title="Fonte visual: o que a IA enxerga na ligação">
+    <option value="selfie">🤳 selfie</option>
+    <option value="traseira">📷 traseira</option>
+    <option value="tela">🖥️ tela (jogo)</option>
+  </select>
+  <button id="visaoBtn" onclick="alternarVisao()" title="Ligar/desligar o olho da IA (câmera ou tela)">👁️ Olho</button>
+  <video id="visaoVideo" class="hidden" autoplay muted playsinline></video>
+  <span id="visaoEstado"></span>
 </div>
 <div id="bar">
   <textarea id="prompt" rows="1" placeholder="Pergunta..."></textarea>
@@ -522,6 +536,14 @@ async function send(promptOverride, skipUserBubble) {
           body.innerHTML = renderMarkdown(ev.text);  // fim: texto escapado + markdown
           statSpan.textContent = ev.tokens + ' tokens em ' + ev.elapsed_s.toFixed(1) + 's (' + ev.tok_per_s.toFixed(1) + ' tok/s média)' +
                                   (ev.saved_to ? ' — salvo em ' + ev.saved_to : '');
+          if (ev.rota_visual || ev.nota_visual) {
+            const m = document.createElement('div');
+            m.className = 'branch-note';
+            m.textContent = ev.rota_visual
+              ? '[👁️ viu a imagem: ' + ev.rota_visual + ']'
+              : '[👁️ ' + ev.nota_visual + ']';
+            aiDiv.parentNode.insertBefore(m, aiDiv);
+          }
           if (ev.branch_note) {
             const m = document.createElement('div');
             m.className = 'branch-note';
@@ -665,6 +687,97 @@ async function falarResposta(texto) {
     audioTocando = new Audio(URL.createObjectURL(blob));
     audioTocando.play().catch(e => showStatus('nao consegui tocar: ' + e, true));
   } catch (e) { showStatus('erro de rede na voz: ' + e, true); }
+}
+
+
+// ---- olho da IA: camera selfie/traseira ou tela (print do jogo) ----
+// Manda 1 frame JPEG (~512px) a cada 3s p/ /api/visao/sinal com
+// fonte=selfie|traseira|tela; o frame mais recente entra como sinal
+// visual no proximo turno (chat ou ligacao). So funciona se o serve
+// estiver com modelo VL + mmproj — senao o servidor recusa com o
+// motivo e a gente mostra aqui, sem fingir que ele esta vendo.
+// Captura de tela (getDisplayMedia) no Chrome Android geralmente NAO
+// existe: nesse caso avisa e sugere o plugin de tela (docs) ou a
+// camera traseira apontada pra tela.
+let visaoStream = null, visaoTimer = null, visaoEnviando = false;
+async function alternarVisao() {
+  if (visaoStream) { pararVisao(); return; }
+  const fonte = document.getElementById('visaoFonte').value;
+  const estado = document.getElementById('visaoEstado');
+  if (!navigator.mediaDevices) {
+    showStatus('camera/tela nao liberada neste endereco: abra http://127.0.0.1:' +
+      location.port + ' no proprio aparelho', true);
+    return;
+  }
+  try {
+    if (fonte === 'tela') {
+      if (!navigator.mediaDevices.getDisplayMedia) {
+        showStatus('este navegador nao captura a tela (comum no Android): ' +
+          'use o plugin de tela no Termux ou a camera traseira apontada pro jogo', true);
+        estado.textContent = 'tela: sem suporte neste navegador';
+        return;
+      }
+      visaoStream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
+    } else {
+      visaoStream = await navigator.mediaDevices.getUserMedia({
+        video: {facingMode: fonte === 'selfie' ? 'user' : 'environment',
+                width: {ideal: 640}, height: {ideal: 480}},
+        audio: false});
+    }
+  } catch (e) {
+    showStatus('sem permissao de ' + (fonte === 'tela' ? 'tela' : 'camera') + ': ' + e, true);
+    return;
+  }
+  const video = document.getElementById('visaoVideo');
+  video.srcObject = visaoStream;
+  video.classList.remove('hidden');
+  document.getElementById('visaoBtn').textContent = '🙈 Fechar olho';
+  estado.textContent = 'olhando: ' + fonte + ' (frame a cada 3s)';
+  visaoStream.getVideoTracks().forEach(t => { t.onended = pararVisao; });
+  enviarFrameVisao();
+  visaoTimer = setInterval(enviarFrameVisao, 3000);
+}
+function pararVisao() {
+  if (visaoTimer) clearInterval(visaoTimer);
+  visaoTimer = null;
+  if (visaoStream) visaoStream.getTracks().forEach(t => t.stop());
+  visaoStream = null;
+  const video = document.getElementById('visaoVideo');
+  video.srcObject = null;
+  video.classList.add('hidden');
+  document.getElementById('visaoBtn').textContent = '👁️ Olho';
+  document.getElementById('visaoEstado').textContent = '';
+  fetchApi('/api/visao/limpar', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => {});
+}
+async function enviarFrameVisao() {
+  if (!visaoStream || visaoEnviando) return;
+  const video = document.getElementById('visaoVideo');
+  if (!video.videoWidth) return;
+  visaoEnviando = true;
+  try {
+    const escala = Math.min(1, 512 / video.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(video.videoWidth * escala);
+    canvas.height = Math.round(video.videoHeight * escala);
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.7));
+    if (!blob) return;
+    const fonte = document.getElementById('visaoFonte').value;
+    const r = await fetchApi('/api/visao/sinal', {
+      method: 'POST',
+      headers: {'Content-Type': 'image/jpeg', 'X-Luna-Fonte': fonte},
+      body: blob});
+    const d = await r.json().catch(() => ({}));
+    const estado = document.getElementById('visaoEstado');
+    if (r.ok) estado.textContent = 'olhando: ' + fonte + ' ✓ ' + d.largura + 'x' + d.altura;
+    else {
+      estado.textContent = 'nao esta vendo: ' + (d.error || r.status);
+      showStatus('visao: ' + (d.error || r.status), true);
+      pararVisao();
+    }
+  } catch (e) { /* rede piscou: proximo frame tenta de novo */ }
+  visaoEnviando = false;
 }
 
 // ===== cliente de ligação (frentes-ligacao/cliente/ligacao.js) =====
@@ -1584,6 +1697,8 @@ struct HttpRequest {
     std::string method, path, body;
     std::string authorization, content_type, host, origin;
     std::string luna_sessao, luna_turno;  // X-Luna-* (cliente ligacao)
+    std::string luna_fonte;  // X-Luna-Fonte (plugin de visao)
+    bool peer_loopback = false;  // getpeername: 127.0.0.0/8 ou ::1
 };
 
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
@@ -1648,6 +1763,7 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         else if (lower.rfind("origin:", 0) == 0) req.origin = valor_header(7);
         else if (lower.rfind("x-luna-sessao:", 0) == 0) req.luna_sessao = valor_header(14);
         else if (lower.rfind("x-luna-turno:", 0) == 0) req.luna_turno = valor_header(13);
+        else if (lower.rfind("x-luna-fonte:", 0) == 0) req.luna_fonte = valor_header(13);
         else if (lower.rfind("content-length:", 0) == 0) {
             long long v = std::atoll(line.c_str() + 15);
             if (v < 0) return false;
@@ -1776,6 +1892,24 @@ static std::string g_whisper_erro;
 static std::unique_ptr<tts::ISintetizadorFala> g_tts;
 static std::string g_tts_rota;
 static constexpr int kMaxConexoes = 8;
+// Sinais de visao (plugin/camera): frame mais recente por fonte +
+// rate limit. Mutex proprio: receber frame nao trava o chat; o turno
+// consome sob g_mutex (codifica + injeta embeddings).
+static std::mutex g_visao_mutex;
+static visao::GuardaSinais g_visao_guarda;
+static visao::LimitadorTaxa g_visao_taxa;
+static void preparar_sinal_visual();  // definida junto as rotas /api/visao/*
+// Jogo: fila de acoes (opt-in) + memoria de demonstracoes.
+static std::mutex g_jogo_mutex;
+static jogo::FilaAcoes g_jogo_fila;
+static jogo::MemoriaDemonstracoes g_jogo_demos;
+// Memoria tipo Obsidian (app guarda, modelo nao salva): cofre de
+// notas markdown locais. Mutex proprio; turno injeta sinal minimo e
+// registra a conversa depois da resposta.
+static std::mutex g_memoria_mutex;
+static std::unique_ptr<memoria::Cofre> g_memoria;
+static bool visao_ok(const HttpRequest& req, sock_t fd, bool escrita,
+                     bool exigir_json = true);
 // Geracao do /api/generate em voo (cliente de ligacao): a rota
 // /api/ligacao/cancelar liga esta flag e o motor para no proximo
 // token (barge-in de verdade, nao so parar de enviar). Um generate
@@ -1862,6 +1996,20 @@ static openai::Erro erro_auth() {
     e.message = "chave de API ausente ou errada (Authorization: Bearer <chave>)";
     e.code = "invalid_api_key"; return e;
 }
+// Turno confiavel p/ memoria/visao (ALTA): so loopback (mesmo
+// aparelho) ou pedido autenticado com a chave. Turno da LAN sem
+// chave conversa com o modelo, mas NAO recebe o sinal de memoria
+// (perfil/notas nao vazam pela resposta), NAO registra turno no
+// cofre (nao envenena o Perfil.md) e NAO consome o frame visual
+// pendente (nao rouba a imagem do dono). As rotas /api/memoria/* e
+// /api/visao/* ja tinham essa trava (visao_ok); o turno do chat/
+// ligacao precisava da mesma — legado_ok sozinho deixava a LAN
+// aberta injetar/registrar/consumir.
+static bool turno_confiavel(const HttpRequest& req) {
+    return req.peer_loopback ||
+           (!g_api_key.empty() &&
+            openai::bearer_confere(req.authorization, g_api_key));
+}
 
 // Rotas legadas /api/* (models/identity/history/generate/model/reset/
 // save) eram abertas com CORS *: qualquer site aberto no navegador
@@ -1923,6 +2071,155 @@ static bool legado_ok(const HttpRequest& req, sock_t fd, bool escrita,
     return true;
 }
 
+
+// ---------- memoria tipo Obsidian (/api/memoria/*) ----------
+// Quem guarda e o APP (notas .md locais ligadas por [[links]]); o
+// modelo nao salva nada. Sinal minimo entra no turno rotulado
+// "memoria:app-notas". Mesma trava sensivel da visao: sem chave, so
+// loopback — nota do usuario nao sai pela rede local aberta.
+// Estado de sinal de turno anterior nunca vaza p/ o proximo: limpa
+// antes de preparar (confiavel) ou de gerar sem sinal (LAN sem
+// chave). Nao mexe na guarda de frames: frame pendente continua
+// esperando um turno confiavel (ou expirar).
+static void limpar_sinais_turno() {
+    g_state.memoria_sinal.clear();
+    g_state.memoria_rota.clear();
+    g_state.visual_pendente.limpar();
+    g_state.visual_rota.clear();
+    g_state.visual_nota.clear();
+}
+static void preparar_memoria(const std::string& pergunta, bool confiavel) {
+    g_state.memoria_sinal.clear();
+    g_state.memoria_rota.clear();
+    if (!confiavel) return;
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    if (!g_memoria || !g_memoria->ativo()) return;
+    std::string rota;
+    g_state.memoria_sinal = g_memoria->sinal_para(pergunta, rota);
+    g_state.memoria_rota = rota;
+}
+static int registrar_memoria(const std::string& pergunta,
+                             const std::string& resposta,
+                             const std::string& origem, bool confiavel) {
+    if (!confiavel) return 0;  // LAN sem chave nao envenena o cofre
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    if (!g_memoria || !g_memoria->ativo()) return 0;
+    return (int)g_memoria->registrar_turno(pergunta, resposta, origem).size();
+}
+static std::string memoria_campo_rota() {
+    if (g_state.memoria_rota.empty()) return "";
+    return ",\"rota_memoria\":\"" + json_escape(g_state.memoria_rota) + "\"";
+}
+static void handle_memoria_status(sock_t fd) {
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    bool ativo = g_memoria && g_memoria->ativo();
+    std::string body = "{\"ativo\":" + std::string(ativo ? "true" : "false") +
+        ",\"rota\":\"memoria:app-notas (app guarda; modelo nao salva)\"" +
+        ",\"cofre\":\"" + json_escape(ativo ? g_memoria->dir() : "") + "\"" +
+        ",\"notas\":" + std::to_string(ativo ? g_memoria->listar().size() : 0) +
+        ",\"fatos\":" + std::to_string(ativo ? g_memoria->perfil().size() : 0) + "}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+static void handle_memoria_notas(sock_t fd) {
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    std::string body = "{\"notas\":[";
+    if (g_memoria && g_memoria->ativo()) {
+        auto notas = g_memoria->listar();
+        for (size_t i = 0; i < notas.size(); ++i) {
+            if (i) body += ",";
+            body += "{\"caminho\":\"" + json_escape(notas[i].caminho) +
+                    "\",\"titulo\":\"" + json_escape(notas[i].titulo) +
+                    "\",\"tamanho\":" + std::to_string(notas[i].tamanho) + "}";
+        }
+    }
+    body += "]}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+static std::string memoria_param(const HttpRequest& req, const char* nome) {
+    std::string chave = std::string(nome) + "=";
+    size_t p = req.path.find(chave);
+    if (p == std::string::npos) return "";
+    std::string v = req.path.substr(p + chave.size());
+    size_t amp = v.find('&');
+    if (amp != std::string::npos) v = v.substr(0, amp);
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '%' && i + 2 < v.size()) {
+            auto hex = [](char c) {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int a = hex(v[i+1]), b = hex(v[i+2]);
+            if (a >= 0 && b >= 0) { out += (char)(a * 16 + b); i += 2; continue; }
+        }
+        out += (v[i] == '+') ? ' ' : v[i];
+    }
+    return out;
+}
+static void handle_memoria_nota_get(const HttpRequest& req, sock_t fd) {
+    std::string caminho = memoria_param(req, "caminho");
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    std::string conteudo, erro;
+    if (!g_memoria || !g_memoria->ativo() ||
+        !g_memoria->ler(caminho, conteudo, erro)) {
+        send_response(fd, 404, "Not Found", "application/json",
+            "{\"error\":\"" + json_escape(erro.empty() ? "memoria desligada" : erro) + "\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+        "{\"caminho\":\"" + json_escape(caminho) + "\",\"conteudo\":\"" +
+        json_escape(conteudo) + "\"}");
+}
+static void handle_memoria_nota_post(const HttpRequest& req, sock_t fd) {
+    std::string caminho, conteudo;
+    json::get_string(req.body, "caminho", caminho);
+    json::get_string(req.body, "conteudo", conteudo);
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    std::string erro;
+    if (!g_memoria || !g_memoria->ativo() ||
+        !g_memoria->escrever(caminho, conteudo, erro)) {
+        send_response(fd, 400, "Bad Request", "application/json",
+            "{\"error\":\"" + json_escape(erro.empty() ? "memoria desligada" : erro) + "\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true}");
+}
+static void handle_memoria_apagar(const HttpRequest& req, sock_t fd) {
+    std::string caminho;
+    json::get_string(req.body, "caminho", caminho);
+    if (caminho.empty()) caminho = memoria_param(req, "caminho");
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    std::string erro;
+    if (!g_memoria || !g_memoria->ativo() ||
+        !g_memoria->apagar(caminho, erro)) {
+        send_response(fd, 404, "Not Found", "application/json",
+            "{\"error\":\"" + json_escape(erro.empty() ? "memoria desligada" : erro) + "\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  "{\"ok\":true}");
+}
+static void handle_memoria_busca(const HttpRequest& req, sock_t fd) {
+    std::string q = memoria_param(req, "q");
+    std::lock_guard<std::mutex> lk(g_memoria_mutex);
+    std::string body = "{\"resultados\":[";
+    if (g_memoria && g_memoria->ativo()) {
+        auto res = g_memoria->buscar(q, 5);
+        for (size_t i = 0; i < res.size(); ++i) {
+            if (i) body += ",";
+            body += "{\"caminho\":\"" + json_escape(res[i].caminho) +
+                    "\",\"titulo\":\"" + json_escape(res[i].titulo) +
+                    "\",\"trecho\":\"" + json_escape(res[i].trecho) +
+                    "\",\"pontos\":" + std::to_string(res[i].pontos) + "}";
+        }
+    }
+    body += "]}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
 // Resposta é um stream de linhas JSON (newline-delimited JSON, "ndjson"):
 // uma linha por token assim que ele é gerado — {"type":"token",...} — e
 // uma linha final {"type":"done",...} com o resumo. É assim que o
@@ -1969,11 +2266,18 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
         return;
     }
     if (reset) reset_conversation(g_state);   // apaga a conversa em memória
+    const bool confiavel = turno_confiavel(req);
+    limpar_sinais_turno();
+    if (confiavel) {
+        preparar_sinal_visual();  // frame de plugin/camera entra neste turno
+        preparar_memoria(prompt, confiavel);  // sinal minimo das notas
+    }
     g_state.sampling.temperature = (float)temp;
     g_state.sampling.repeat_penalty = 1.25f;
     g_state.max_tokens = (int)max_tokens;
     chat_init(g_state, false);
 
+    std::string nota_visual_pre = g_state.visual_nota;
     send_chunked_headers(fd);
     bool conn_alive = true;
     int generated_tokens = 0;
@@ -1992,6 +2296,10 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
             if (!conn_alive) cancelar_geracao->store(true);
         }, cancelar_geracao.get());
     limpar_geracao(cancelar_geracao);
+    if (!cancelar_geracao->load() && !text.empty())
+        registrar_memoria(prompt, text,
+                          req.luna_sessao.empty() ? "conversa" : "ligacao",
+                          confiavel);
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::string saved_field;
@@ -2010,6 +2318,14 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     int approx_tokens = generated_tokens;
     // Ramificação (1.8.4): a página mostra a marca quando o turno trocou
     // de ramificação (o resumo + últimos turnos foram herdados).
+    if (g_state.visual_nota.empty()) g_state.visual_nota = nota_visual_pre;
+    std::string visual_field;
+    if (!g_state.visual_rota.empty())
+        visual_field += ",\"rota_visual\":\"" +
+                        json_escape(g_state.visual_rota) + "\"";
+    if (!g_state.visual_nota.empty())
+        visual_field += ",\"nota_visual\":\"" +
+                        json_escape(g_state.visual_nota) + "\"";
     std::string branch_field = ",\"branch\":" + std::to_string(g_state.branch);
     if (!g_state.branch_note.empty())
         branch_field += ",\"branch_note\":\"" + json_escape(g_state.branch_note) + "\"";
@@ -2019,7 +2335,8 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
                              "\"tokens\":" + std::to_string(approx_tokens) + ","
                              "\"elapsed_s\":" + std::to_string(el) + ","
                              "\"tok_per_s\":" + std::to_string(el > 0 ? approx_tokens/el : 0.0) +
-                             branch_field + saved_field + "}\n";
+                             branch_field + visual_field +
+                             memoria_campo_rota() + saved_field + "}\n";
     if (conn_alive) send_chunk(fd, done_line);
     send_chunked_end(fd);
 }
@@ -2363,6 +2680,391 @@ static void handle_agente(const HttpRequest& req, sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body, /*cors=*/false);
 }
 
+
+// ---------- visao por plugin/camera (/api/visao/*) ----------
+// Plugin externo (captura de tela, outro app) ou a camera da pagina
+// manda frames; o mais recente entra como sinal visual no proximo
+// turno do chat/ligacao (embeddings SigLIP2+LFM2 no contexto).
+// Seguranca: mesma trava legado_ok (chave/origem) E, sem chave,
+// so loopback — frame de tela/camera e dado sensivel, nao entra
+// pela rede local aberta. Com chave, a chave manda (plugin remoto
+// na LAN continua possivel, assumido pelo usuario).
+static bool visao_ok(const HttpRequest& req, sock_t fd, bool escrita,
+                     bool exigir_json) {
+    if (!legado_ok(req, fd, escrita, exigir_json)) return false;
+    if (g_api_key.empty() && !req.peer_loopback) {
+        send_response(fd, 403, "Forbidden", "application/json",
+            "{\"error\":\"sinal de visao sem chave so aceita de "
+            "127.0.0.1 (mesmo aparelho); defina LUNA_SERVE_API_KEY "
+            "para plugin em outro aparelho\"}");
+        return false;
+    }
+    return true;
+}
+
+// mmproj: flag --mmproj manda; sem flag, procura nas pastas de
+// modelo um *mmproj*.gguf. Com varios, prefere o que compartilha o
+// tamanho no nome com o modelo carregado (450m/1.6b...); a
+// compatibilidade de verdade e conferida em codificar_frame.
+static std::string achar_mmproj() {
+    if (!g_opts.modelo_mmproj.empty()) return g_opts.modelo_mmproj;
+    std::vector<std::string> cands;
+    for (const auto& m : discover_models(g_models_dir)) {
+        std::string nome = m.filename;
+        for (auto& c : nome) c = (char)std::tolower((unsigned char)c);
+        if (nome.find("mmproj") != std::string::npos) cands.push_back(m.path);
+    }
+    if (cands.empty()) return "";
+    if (cands.size() == 1) return cands[0];
+    std::string modelo = modelo_carregado_id();
+    for (auto& c : modelo) c = (char)std::tolower((unsigned char)c);
+    for (const char* tok : {"450m", "1.6b", "1.2b", "0.8b", "2b", "4b"}) {
+        if (modelo.find(tok) == std::string::npos) continue;
+        for (const auto& c : cands) {
+            std::string baixo = c;
+            for (auto& ch : baixo) ch = (char)std::tolower((unsigned char)ch);
+            if (baixo.find(tok) != std::string::npos) return c;
+        }
+    }
+    return "";  // ambiguo: --mmproj decide, nao chute
+}
+
+static void handle_visao_status(const HttpRequest& req, sock_t fd) {
+    (void)req;
+    std::string mmproj, motivo;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        mmproj = achar_mmproj();
+        motivo = visao::motivo_sem_visao(g_state, mmproj);
+    }
+    visao::FrameSinal f;
+    {
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        f = g_visao_guarda.espiar(agora_unix());
+    }
+    std::string body = "{\"ok\":true,\"visao_pronta\":" +
+        std::string(motivo.empty() ? "true" : "false") +
+        ",\"motivo\":\"" + json_escape(motivo) + "\"" +
+        ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
+        ",\"rota\":\"visao:siglip2+lfm2(mmproj)\"" +
+        ",\"sinal_pendente\":" + std::string(f.vazio() ? "false" : "true");
+    if (!f.vazio())
+        body += ",\"fonte\":\"" + json_escape(f.fonte) +
+                "\",\"formato\":\"" + f.formato +
+                "\",\"largura\":" + std::to_string(f.w) +
+                ",\"altura\":" + std::to_string(f.h) +
+                ",\"idade_s\":" +
+                std::to_string(agora_unix() - f.recebido_em);
+    body += ",\"limites\":{\"max_bytes\":" +
+            std::to_string(visao::kMaxFrameBytes) +
+            ",\"intervalo_min_ms\":" +
+            std::to_string(visao::kIntervaloMinMs) +
+            ",\"validade_s\":" + std::to_string(visao::kSinalValidadeS) +
+            ",\"max_fontes\":" + std::to_string(visao::kMaxFontes) +
+            "}}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
+// POST /api/visao/sinal
+//  - binario: Content-Type image/jpeg|png|... + corpo = bytes;
+//    fonte em X-Luna-Fonte ou ?fonte= (selfie|traseira|tela|plugin...)
+//  - JSON: {"fonte":"tela","imagem_base64":"..."} (data URI aceita)
+static void handle_visao_sinal(const HttpRequest& req, sock_t fd) {
+    visao::FrameSinal frame;
+    frame.fonte = req.luna_fonte;
+    // ?fonte= na query (plugin simples sem header customizado)
+    {
+        size_t q = req.path.find("fonte=");
+        if (frame.fonte.empty() && q != std::string::npos) {
+            std::string v = req.path.substr(q + 6);
+            size_t amp = v.find('&');
+            if (amp != std::string::npos) v = v.substr(0, amp);
+            frame.fonte = v;
+        }
+    }
+    const bool eh_json =
+        req.content_type.rfind("application/json", 0) == 0;
+    if (eh_json && frame.fonte.empty())
+        json::get_string(req.body, "fonte", frame.fonte);
+    if (frame.fonte.empty()) frame.fonte = "plugin";
+    frame.fonte = visao::sanear_fonte(frame.fonte);
+
+    // Rate limit ANTES de decodificar (base64 + pixels + inflate):
+    // frame recusado depois (sem visao, invalido) tambem consome o
+    // intervalo — e o preco de nao deixar a rede gastar CPU de
+    // decode em rajada. Fonte saneada tem teto de entradas no
+    // limitador e na guarda (rotacionar nome nao estoura memoria).
+    {
+        long long agora_ms = (long long)std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        if (!g_visao_taxa.permitir(frame.fonte, agora_ms)) {
+            send_response(fd, 429, "Too Many Requests",
+                "application/json; charset=utf-8",
+                "{\"ok\":false,\"error\":\"frames rapidos demais desta "
+                "fonte; espere ~1s entre frames\"}");
+            return;
+        }
+    }
+
+    if (eh_json) {
+        std::string b64;
+        if (!json::get_string(req.body, "imagem_base64", b64) &&
+            !json::get_string(req.body, "imagem", b64)) {
+            send_response(fd, 400, "Bad Request", "application/json",
+                "{\"error\":\"campo 'imagem_base64' obrigatorio no JSON\"}");
+            return;
+        }
+        if (!visao::base64_decode(b64, frame.bytes)) {
+            send_response(fd, 400, "Bad Request", "application/json",
+                "{\"error\":\"imagem_base64 invalido ou grande demais\"}");
+            return;
+        }
+    } else if (req.content_type.rfind("image/", 0) == 0 ||
+               req.content_type.rfind("application/octet-stream", 0) == 0) {
+        frame.bytes.assign(req.body.begin(), req.body.end());
+    } else {
+        send_response(fd, 415, "Unsupported Media Type",
+            "application/json",
+            "{\"error\":\"mande image/jpeg|png (binario) ou "
+            "application/json com imagem_base64\"}");
+        return;
+    }
+
+    // Sem visao pronta, recusa JA com o motivo: guardar frame que
+    // nunca vai ser visto so criaria ilusao de que o modelo enxerga.
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        std::string motivo =
+            visao::motivo_sem_visao(g_state, achar_mmproj());
+        if (!motivo.empty()) {
+            send_response(fd, 503, "Service Unavailable",
+                "application/json; charset=utf-8",
+                "{\"ok\":false,\"error\":\"" + json_escape(motivo) +
+                "\",\"rota\":\"sem-visao\"}");
+            return;
+        }
+    }
+    std::string erro;
+    if (!visao::validar_frame(frame, erro)) {
+        send_response(fd, 400, "Bad Request",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"" + json_escape(erro) + "\"}");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        frame.id = novo_id("vis_");
+        frame.recebido_em = agora_unix();
+        g_visao_guarda.guardar(frame);
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+        "{\"ok\":true,\"id\":\"" + frame.id +
+        "\",\"fonte\":\"" + json_escape(frame.fonte) +
+        "\",\"formato\":\"" + frame.formato +
+        "\",\"largura\":" + std::to_string(frame.w) +
+        ",\"altura\":" + std::to_string(frame.h) +
+        ",\"bytes\":" + std::to_string(frame.bytes.size()) +
+        ",\"rota\":\"visao:siglip2+lfm2(mmproj)\""
+        ",\"vale_para\":\"proximo turno do chat/ligacao\"}");
+}
+
+static void handle_visao_limpar(sock_t fd) {
+    {
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        g_visao_guarda.limpar();
+    }
+    send_response(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+// Consome o sinal pendente e codifica p/ o turno (chamar sob
+// g_mutex, antes de chat_reply). Sem sinal: nada. Com sinal mas
+// codificacao falhando: visual_nota honesta, turno segue sem imagem.
+static void preparar_sinal_visual() {
+    visao::FrameSinal f;
+    {
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        f = g_visao_guarda.consumir(agora_unix());
+    }
+    if (f.vazio()) return;
+    std::string erro;
+    SinalVisualPendente pend;
+    if (visao::codificar_frame(g_state, achar_mmproj(), f, pend, erro)) {
+        g_state.visual_pendente = std::move(pend);
+    } else {
+        g_state.visual_nota =
+            "sinal visual (" + f.fonte + ") nao entrou: " + erro;
+    }
+}
+
+
+// ---------- comandos de jogo + demonstracoes (/api/jogo/*) ----------
+// Opt-in (--acoes-jogo), desligado por padrao: sem a flag, propor
+// acao E registrar/ler demonstracao devolvem 403 (demonstracao
+// grava em disco e expoe padroes do usuario: mesmo opt-in das
+// acoes). Mesmo ligado e aprovado, NADA executa toque ou tecla
+// nesta rodada — a acao fica registrada p/ o plugin logar.
+// Demonstracoes sao memoria local (aprendizado por demonstracao),
+// nao treino do GGUF.
+static std::string acao_json(const jogo::Acao& a) {
+    char coords[160];
+    std::snprintf(coords, sizeof(coords),
+                  "\"x\":%.4f,\"y\":%.4f,\"x2\":%.4f,\"y2\":%.4f",
+                  a.x, a.y, a.x2, a.y2);
+    return std::string("{\"id\":\"") + a.id + "\",\"tipo\":\"" + a.tipo +
+           "\"," + coords + ",\"tecla\":\"" + json_escape(a.tecla) +
+           "\",\"duracao_ms\":" + std::to_string(a.duracao_ms) +
+           ",\"motivo\":\"" + json_escape(a.motivo) +
+           "\",\"estado\":\"" + a.estado +
+           "\",\"executada\":false"
+           ",\"rota\":\"acao:registrada-nao-executada\"}";
+}
+static bool jogo_ligado_ou_403(sock_t fd) {
+    if (g_opts.acoes_jogo) return true;
+    send_response(fd, 403, "Forbidden",
+        "application/json; charset=utf-8",
+        "{\"ok\":false,\"error\":\"comandos de jogo desligados "
+        "(opt-in): suba o serve com --acoes-jogo; mesmo ligado, "
+        "acao so e registrada apos aprovacao, nada executa toque\"}");
+    return false;
+}
+static void handle_jogo_acao(const HttpRequest& req, sock_t fd) {
+    if (!jogo_ligado_ou_403(fd)) return;
+    jogo::Acao a;
+    json::get_string(req.body, "tipo", a.tipo);
+    json::get_string(req.body, "tecla", a.tecla);
+    json::get_string(req.body, "motivo", a.motivo);
+    double v;
+    if (json::get_number(req.body, "x", v)) a.x = v;
+    if (json::get_number(req.body, "y", v)) a.y = v;
+    if (json::get_number(req.body, "x2", v)) a.x2 = v;
+    if (json::get_number(req.body, "y2", v)) a.y2 = v;
+    if (json::get_number(req.body, "duracao_ms", v)) a.duracao_ms = (int)v;
+    a.criada_em = agora_unix();
+    std::string erro;
+    if (!jogo::validar_acao(a, erro)) {
+        send_response(fd, 400, "Bad Request",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"" + json_escape(erro) + "\"}");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        if (!g_jogo_fila.propor(a, erro)) {
+            send_response(fd, 429, "Too Many Requests",
+                "application/json; charset=utf-8",
+                "{\"ok\":false,\"error\":\"" + json_escape(erro) + "\"}");
+            return;
+        }
+        a = g_jogo_fila.listar().back();
+    }
+    send_response(fd, 202, "Accepted", "application/json; charset=utf-8",
+        "{\"ok\":true,\"acao\":" + acao_json(a) +
+        ",\"aviso\":\"aguardando aprovacao do usuario; nada foi executado\"}");
+}
+static void handle_jogo_acoes(sock_t fd) {
+    std::string body = "{\"ok\":true,\"ligado\":" +
+        std::string(g_opts.acoes_jogo ? "true" : "false") + ",\"acoes\":[";
+    {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        bool primeiro = true;
+        for (const auto& a : g_jogo_fila.listar()) {
+            if (!primeiro) body += ",";
+            primeiro = false;
+            body += acao_json(a);
+        }
+    }
+    body += "]}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+static void handle_jogo_aprovar(const HttpRequest& req, sock_t fd) {
+    if (!jogo_ligado_ou_403(fd)) return;
+    std::string id;
+    bool aprovar = false;
+    json::get_string(req.body, "id", id);
+    json_get_bool(req.body, "aprovar", aprovar);
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        ok = g_jogo_fila.decidir(id, aprovar);
+    }
+    if (!ok) {
+        send_response(fd, 404, "Not Found",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"acao nao encontrada ou ja decidida\"}");
+        return;
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+        std::string("{\"ok\":true,\"estado\":\"") +
+        (aprovar ? "aprovada_registrada" : "recusada") +
+        "\",\"executada\":false,\"aviso\":\"registrada apenas; "
+        "nenhum toque/tecla foi executado\"}");
+}
+static void handle_jogo_demonstracao(const HttpRequest& req, sock_t fd) {
+    if (!jogo_ligado_ou_403(fd)) return;
+    jogo::Demonstracao d;
+    json::get_string(req.body, "fonte", d.fonte);
+    json::get_string(req.body, "comando", d.comando);
+    json::get_string(req.body, "acao_tipo", d.acao_tipo);
+    json::get_string(req.body, "resultado", d.resultado);
+    json::get_string(req.body, "nota", d.nota);
+    if (d.fonte.empty()) d.fonte = req.luna_fonte.empty() ? "tela" : req.luna_fonte;
+    d.fonte = visao::sanear_fonte(d.fonte);
+    d.criada_em = agora_unix();
+    // Liga o sinal visual atual (metadados; nao consome o frame).
+    {
+        std::lock_guard<std::mutex> lock(g_visao_mutex);
+        auto f = g_visao_guarda.espiar(agora_unix());
+        if (!f.vazio()) {
+            d.frame_fonte = f.fonte;
+            d.frame_w = f.w;
+            d.frame_h = f.h;
+        }
+    }
+    std::string erro;
+    {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        if (!g_jogo_demos.registrar(d, g_opts.demonstracoes_path, erro)) {
+            send_response(fd, 400, "Bad Request",
+                "application/json; charset=utf-8",
+                "{\"ok\":false,\"error\":\"" + json_escape(erro) + "\"}");
+            return;
+        }
+        d = g_jogo_demos.recentes(1).front();
+    }
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+        "{\"ok\":true,\"demonstracao\":" +
+        jogo::MemoriaDemonstracoes::para_json(d) +
+        ",\"aprendizado\":\"demonstracao/memoria local (nao e treino do GGUF)\"}");
+}
+static void handle_jogo_demonstracoes(sock_t fd) {
+    if (!jogo_ligado_ou_403(fd)) return;
+    std::string body = "{\"ok\":true,\"aprendizado\":\"demonstracao/"
+        "memoria local (nao e treino do GGUF)\",\"demonstracoes\":[";
+    std::map<std::string, int> padroes;
+    {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        bool primeiro = true;
+        for (const auto& d : g_jogo_demos.recentes(50)) {
+            if (!primeiro) body += ",";
+            primeiro = false;
+            body += jogo::MemoriaDemonstracoes::para_json(d);
+        }
+        padroes = g_jogo_demos.padroes();
+    }
+    body += "],\"padroes\":{";
+    bool primeiro = true;
+    for (const auto& kv : padroes) {
+        if (!primeiro) body += ",";
+        primeiro = false;
+        body += "\"" + json_escape(kv.first) + "\":" +
+                std::to_string(kv.second);
+    }
+    body += "}}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
 // ---------- voz no navegador (/api/voz/*) ----------
 // Microfone da pagina manda WAV PCM16 (a pagina grava e reamostra pra
 // 16 kHz em JS); aqui o Whisper transcreve. A resposta do chat volta
@@ -2655,7 +3357,7 @@ static void talvez_parcial(const std::shared_ptr<SessaoVoz>& s) {
 static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
                               std::vector<float> audio,
                               std::string texto_direto, int max_tokens,
-                              double temp) {
+                              double temp, bool confiavel) {
     auto t_turno = std::chrono::steady_clock::now();
     auto fim_erro = [&](const std::string& msg) {
         if (!s->cancelado(geracao)) {
@@ -2774,6 +3476,12 @@ static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
         }
     };
     auto t_llm = std::chrono::steady_clock::now();
+    limpar_sinais_turno();
+    if (confiavel) {
+        preparar_sinal_visual();  // frame da camera/tela entra neste turno
+        preparar_memoria(pergunta, confiavel);  // sinal minimo das notas
+    }
+    std::string nota_visual_pre = g_state.visual_nota;
     std::string resposta = chat_reply(
         g_state, pergunta, /*stream_stdout=*/false, /*live_stats=*/false,
         [&](const std::string& pedaco, int n, double) {
@@ -2786,6 +3494,12 @@ static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
         },
         flag.get());
     double llm_ms = ms_desde(t_llm);
+    if (g_state.visual_nota.empty()) g_state.visual_nota = nota_visual_pre;
+    std::string rota_visual = g_state.visual_rota;
+    std::string nota_visual = g_state.visual_nota;
+    std::string rota_memoria = g_state.memoria_rota;
+    if (!flag->load() && !resposta.empty())
+        registrar_memoria(pergunta, resposta, "ligacao", confiavel);
     bool cancelado = s->cancelado(geracao) || flag->load();
     if (!cancelado)
         for (const auto& frase : cortador.finalizar()) enfileirar(frase);
@@ -2803,7 +3517,13 @@ static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
                      ",\"llm_ms\":" + fmt_num(llm_ms) +
                      ",\"primeiro_audio_ms\":" +
                      (pa < 0 ? std::string("null") : std::to_string(pa)) +
-                     ",\"total_ms\":" + fmt_num(ms_desde(t_turno)));
+                     ",\"total_ms\":" + fmt_num(ms_desde(t_turno)) +
+                     (rota_visual.empty() ? std::string()
+                         : "," + campo_texto("rota_visual", rota_visual)) +
+                     (nota_visual.empty() ? std::string()
+                         : "," + campo_texto("nota_visual", nota_visual)) +
+                     (rota_memoria.empty() ? std::string()
+                         : "," + campo_texto("rota_memoria", rota_memoria)));
     }
     s->turno_concluido(geracao);
 }
@@ -2928,8 +3648,11 @@ static void handle_sessao_finalizar(const HttpRequest& req, sock_t fd) {
     uint64_t geracao = texto.empty() ? s->fechar_turno(audio, erro)
                                      : s->fechar_turno_texto(erro);
     if (geracao == 0) { erro_json(fd, 409, "Conflict", erro); return; }
+    // Memoria/visao neste turno: so se o finalizar veio de loopback
+    // ou autenticado (turno_confiavel) — sessao criada pela LAN sem
+    // chave nao injeta perfil, nao registra e nao consome frame.
     std::thread(trabalhador_turno, s, geracao, std::move(audio), texto,
-                (int)max_tokens, temp)
+                (int)max_tokens, temp, turno_confiavel(req))
         .detach();
     send_response(fd, 202, "Accepted", "application/json; charset=utf-8",
                   "{\"ok\":true,\"geracao\":" + std::to_string(geracao) +
@@ -2961,6 +3684,18 @@ static void handle_sessao_encerrar(const HttpRequest& req, sock_t fd) {
 
 static void handle_connection(sock_t fd) {
     HttpRequest req;
+    {
+        sockaddr_in peer{};
+#if defined(_WIN32)
+        int plen = sizeof(peer);
+#else
+        socklen_t plen = sizeof(peer);
+#endif
+        if (getpeername(fd, (sockaddr*)&peer, &plen) == 0) {
+            uint32_t ip = ntohl(peer.sin_addr.s_addr);
+            req.peer_loopback = (ip >> 24) == 127;  // 127.0.0.0/8
+        }
+    }
     if (read_request(fd, req)) {
         std::string path = req.path;
         size_t qm = path.find('?');
@@ -2986,6 +3721,35 @@ static void handle_connection(sock_t fd) {
             handle_v1_models(req, fd);
         } else if (req.method == "POST" && path == "/v1/chat/completions") {
             handle_v1_chat(req, fd);
+        } else if (req.method == "GET" && path == "/api/visao/status") {
+            if (visao_ok(req, fd, false)) handle_visao_status(req, fd);
+        } else if (req.method == "POST" && path == "/api/visao/sinal") {
+            if (visao_ok(req, fd, true, /*exigir_json=*/false))
+                handle_visao_sinal(req, fd);
+        } else if (req.method == "POST" && path == "/api/visao/limpar") {
+            if (visao_ok(req, fd, true)) handle_visao_limpar(fd);
+        } else if (req.method == "POST" && path == "/api/jogo/acao") {
+            if (visao_ok(req, fd, true)) handle_jogo_acao(req, fd);
+        } else if (req.method == "GET" && path == "/api/jogo/acoes") {
+            if (visao_ok(req, fd, false)) handle_jogo_acoes(fd);
+        } else if (req.method == "POST" && path == "/api/jogo/aprovar") {
+            if (visao_ok(req, fd, true)) handle_jogo_aprovar(req, fd);
+        } else if (req.method == "POST" && path == "/api/jogo/demonstracao") {
+            if (visao_ok(req, fd, true)) handle_jogo_demonstracao(req, fd);
+        } else if (req.method == "GET" && path == "/api/jogo/demonstracoes") {
+            if (visao_ok(req, fd, false)) handle_jogo_demonstracoes(fd);
+        } else if (req.method == "GET" && path == "/api/memoria/status") {
+            if (visao_ok(req, fd, false)) handle_memoria_status(fd);
+        } else if (req.method == "GET" && path == "/api/memoria/notas") {
+            if (visao_ok(req, fd, false)) handle_memoria_notas(fd);
+        } else if (req.method == "GET" && path == "/api/memoria/nota") {
+            if (visao_ok(req, fd, false)) handle_memoria_nota_get(req, fd);
+        } else if (req.method == "POST" && path == "/api/memoria/nota") {
+            if (visao_ok(req, fd, true)) handle_memoria_nota_post(req, fd);
+        } else if (req.method == "POST" && path == "/api/memoria/apagar") {
+            if (visao_ok(req, fd, true)) handle_memoria_apagar(req, fd);
+        } else if (req.method == "GET" && path == "/api/memoria/busca") {
+            if (visao_ok(req, fd, false)) handle_memoria_busca(req, fd);
         } else if (req.method == "POST" && path == "/api/voz/transcrever") {
             // audio/wav nao e "simple request": cross-site cai no
             // preflight sem CORS; mesma trava de origem/chave do legado.
@@ -3034,6 +3798,35 @@ int run_http_server(const ServeOptions& opts) {
     // lugares padrao (~/Modelos/...), pra o comando de sempre ja
     // subir com microfone funcionando.
     g_opts.modelo_whisper = expandir_home(g_opts.modelo_whisper);
+    g_opts.modelo_mmproj = expandir_home(g_opts.modelo_mmproj);
+    g_opts.demonstracoes_path = expandir_home(g_opts.demonstracoes_path);
+    if (g_opts.demonstracoes_path.empty())
+        g_opts.demonstracoes_path =
+            expandir_home("~/.luna/demonstracoes.jsonl");
+    if (g_opts.acoes_jogo) {
+        std::lock_guard<std::mutex> lock(g_jogo_mutex);
+        int n = g_jogo_demos.carregar(g_opts.demonstracoes_path);
+        if (n > 0)
+            std::fprintf(stderr, "[serve] demonstracoes de jogo: %d "
+                                 "recuperadas da memoria local\n", n);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_memoria_mutex);
+        g_memoria = std::make_unique<memoria::Cofre>(
+            expandir_home(g_opts.memoria_dir));
+        if (!g_opts.memoria) g_memoria->desativar();
+        std::string erro_mem;
+        if (g_memoria->ativo() && !g_memoria->garantir(erro_mem))
+            std::fprintf(stderr, "[serve] memoria: %s (segue sem)\n",
+                         erro_mem.c_str());
+        std::fprintf(stderr, "[serve] memoria notas (app guarda, "
+                             "modelo nao salva): %s cofre=%s\n",
+                     g_memoria->ativo() ? "LIGADA" : "desligada (--sem-memoria)",
+                     g_memoria->dir().c_str());
+    }
+    std::fprintf(stderr, "[serve] comandos de jogo: %s (acao so "
+                         "registrada apos aprovacao; nada executa)\n",
+                 g_opts.acoes_jogo ? "LIGADO (--acoes-jogo)" : "desligado");
     g_opts.modelo_tts = expandir_home(g_opts.modelo_tts);
     if (g_opts.modelo_whisper.empty())
         g_opts.modelo_whisper = procurar_voz_padrao(
@@ -3042,6 +3835,11 @@ int run_http_server(const ServeOptions& opts) {
     if (g_opts.modelo_tts.empty())
         g_opts.modelo_tts = procurar_voz_padrao(
             {"pt_BR-faber-medium.onnx"});
+    std::fprintf(stderr, "[serve] visao plugin/camera: mmproj=%s "
+                         "(sinal em POST /api/visao/sinal)\n",
+                 g_opts.modelo_mmproj.empty()
+                     ? "(auto: procura *mmproj* nas pastas de modelo)"
+                     : g_opts.modelo_mmproj.c_str());
     std::fprintf(stderr, "[serve] voz navegador: whisper=%s piper=%s\n",
                  g_opts.modelo_whisper.empty() ? "(nao achado)"
                                                : g_opts.modelo_whisper.c_str(),

@@ -29,6 +29,28 @@ struct ServeOptions {
     // X-Luna-Rota), nunca disfarcado de neural.
     std::string modelo_whisper;
     std::string modelo_tts;
+    // Visao por plugin/camera: projetor mmproj do modelo VL carregado.
+    // Vazio = procura mmproj compativel nas pastas de modelo na hora
+    // do sinal; sem mmproj/modelo VL, /api/visao/sinal recusa com o
+    // motivo (nunca finge que viu). Ver docs/VISAO-PLUGINS.md.
+    std::string modelo_mmproj;
+    // Comandos de jogo: OPT-IN, desligado por padrao. Ligado, acoes
+    // propostas ficam aguardando aprovacao do usuario e mesmo
+    // aprovadas so sao REGISTRADAS (nada executa toque/tecla nesta
+    // rodada). Demonstracoes (aprendizado por memoria, nao treino)
+    // ficam atras do MESMO opt-in (registrar/ler sem a flag = 403) e
+    // gravam em demonstracoes_path (vazio = ~/.luna/demonstracoes.jsonl).
+    // Memoria/visao no turno: so loopback ou autenticado com chave;
+    // turno da LAN sem chave nao injeta perfil, nao registra no
+    // cofre e nao consome frame pendente.
+    bool acoes_jogo = false;
+    std::string demonstracoes_path;
+    // Memoria tipo Obsidian no aplicativo (memoria_notas.h): notas
+    // markdown locais, app guarda (modelo nao salva). Ligada por
+    // padrao no serve; --sem-memoria desliga, --memoria <pasta>
+    // escolhe o cofre (vazio = ~/.luna/memoria).
+    bool memoria = true;
+    std::string memoria_dir;
 };
 
 // Sobe um servidor HTTP minimalista (sockets puros, sem dependencia

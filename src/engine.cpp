@@ -526,6 +526,11 @@ void reset_conversation(ChatState& S) {
     S.branch_starts = {0};
     S.branch_summaries = {""};
     S.branch_note.clear();
+    S.visual_pendente.limpar();
+    S.visual_rota.clear();
+    S.visual_nota.clear();
+    S.memoria_sinal.clear();
+    S.memoria_rota.clear();
     if (S.backend) S.backend->reset();
 }
 
@@ -721,6 +726,9 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         const std::atomic<bool>* cancelar) {
     S.branch_note.clear();   // só vale se ESTE turno trocar de ramificação
     S.grammar_note.clear();
+    S.visual_rota.clear();
+    S.visual_nota.clear();
+    // memoria_rota so vale se ESTE turno injetou sinal (abaixo).
     chat_init(S, live_stats);
     const Tokenizer& tok = S.backend->tokenizer();
 
@@ -763,6 +771,17 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // automático foi removido na 1.8.2 junto com o cérebro inteiro —
     // a resposta usa só a pergunta e o histórico em memória).
     std::string user_msg = user_msg_in;
+    // 1b) memoria do aplicativo (notas locais tipo Obsidian): sinal
+    // minimo antes da pergunta, rotulado. O historico guarda so a
+    // pergunta original — numa recomposicao de janela o sinal antigo
+    // nao volta (limite honesto, igual a imagem). Consome o sinal.
+    if (!S.memoria_sinal.empty()) {
+        user_msg = S.memoria_sinal + "\n\n" + user_msg_in;
+        if (S.memoria_rota.empty()) S.memoria_rota = "memoria:app-notas";
+        S.memoria_sinal.clear();
+    } else {
+        S.memoria_rota.clear();
+    }
     auto encode_user = [&](const std::string& msg) {
         return tok.encode(user_chunk_for(S, msg));
     };
@@ -776,17 +795,123 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         if (live_stats) std::fprintf(stderr, "[ctx] mensagem maior que a janela -- encurtada pra caber\n");
     }
 
+    // 2b) sinal visual pendente (plugin/camera): embeddings de imagem
+    // entram DENTRO do turno do usuario, antes da pergunta, com os
+    // marcadores do LFM2.5-VL — mesmo formato do `luna describe`.
+    // Sem backend com forward_embd, template nao-ChatML ou janela sem
+    // espaco, o sinal e DESCARTADO com nota honesta (nunca finge que
+    // viu). O sinal vale p/ UM turno: consumido ou descartado, limpa.
+    SinalVisualPendente vis = std::move(S.visual_pendente);
+    S.visual_pendente.limpar();
+    struct ItemVisual { int32_t id; const float* emb; };
+    std::vector<ItemVisual> feed_visual;
+    std::vector<int32_t> pre_ids, pos_ids;
+    bool usa_visual = false;
+    if (vis.ativo && vis.n_tokens() > 0) {
+        int hidden_modelo = 0;
+        if (const TensorInfo* te = S.gguf.tensor("token_embd.weight"))
+            hidden_modelo = (int)te->dims[0];
+        if (!S.backend->supports_forward_embd())
+            S.visual_nota = "sinal visual descartado: backend '" +
+                S.identity.arch + "' nao injeta embeddings de imagem "
+                "(visao so com LFM2/LFM3 + mmproj)";
+        else if (is_plain_model(S) || is_inst_model(S) ||
+                 chat_tmpl(S) == "llama3")
+            S.visual_nota = "sinal visual descartado: template deste "
+                            "modelo nao tem marcador de imagem";
+        else if (hidden_modelo > 0 && vis.hidden != hidden_modelo)
+            S.visual_nota = "sinal visual descartado: embeddings com " +
+                std::to_string(vis.hidden) + " dims, modelo espera " +
+                std::to_string(hidden_modelo) + " (mmproj de outro modelo?)";
+        else {
+            pre_ids = tok.encode("<|im_start|>user\n");
+            pos_ids = tok.encode(user_msg + "<|im_end|>\n<|im_start|>assistant\n" +
+                (empty_think_needed(S) ? "<think>\n\n</think>\n\n" : ""));
+            auto marcador = [&](const std::string& nome) {
+                int32_t id = tok.id_of(nome);
+                if (id >= 0) feed_visual.push_back({id, nullptr});
+            };
+            marcador("<|image_start|>");
+            size_t off = 0;
+            for (size_t vi = 0; vi < vis.view_tokens.size(); ++vi) {
+                if (vis.tiled) {
+                    if (vi < vis.view_thumb.size() && vis.view_thumb[vi])
+                        marcador("<|img_thumbnail|>");
+                    else {
+                        char buf[40];
+                        std::snprintf(buf, sizeof(buf),
+                                      "<|img_row_%d_col_%d|>",
+                                      vi < vis.view_row.size() ? vis.view_row[vi] : 1,
+                                      vi < vis.view_col.size() ? vis.view_col[vi] : 1);
+                        marcador(buf);
+                    }
+                }
+                for (int t = 0; t < vis.view_tokens[vi]; ++t)
+                    feed_visual.push_back(
+                        {-1, &vis.emb[(off + (size_t)t) * (size_t)vis.hidden]});
+                off += (size_t)vis.view_tokens[vi];
+            }
+            marcador("<|image_end|>");
+            usa_visual = true;
+        }
+    }
+    const int custo_visual = usa_visual
+        ? (int)pre_ids.size() + (int)feed_visual.size() + (int)pos_ids.size()
+        : (int)user_ids.size();
+
     // 3) janela cheia: nova ramificação (resumo + últimos turnos
     // herdados) em vez de descartar os turnos antigos.
-    if ((int)S.tokens_seen.size() + (int)user_ids.size() + reserve > budget)
-        maybe_branch(S, (int)user_ids.size(), live_stats);
-
-    S.tokens_seen.insert(S.tokens_seen.end(), user_ids.begin(), user_ids.end());
-    const int new_tok = (int)S.tokens_seen.size() - S.cached_pos;
+    if ((int)S.tokens_seen.size() + custo_visual + reserve > budget)
+        maybe_branch(S, custo_visual, live_stats);
+    if (usa_visual &&
+        (int)S.tokens_seen.size() + custo_visual + reserve > budget) {
+        // Mesmo apos ramificar nao cabe (imagem grande + janela curta):
+        // responde sem imagem e diz isso, em vez de estourar o KV.
+        usa_visual = false;
+        feed_visual.clear();
+        S.visual_nota = "sinal visual descartado: imagem (" +
+            std::to_string(vis.n_tokens()) +
+            " tokens) nao cabe na janela de contexto atual";
+    }
 
     auto t0 = std::chrono::steady_clock::now();
-    prefill(S, S.tokens_seen, S.cached_pos, (int)S.tokens_seen.size());
-    S.cached_pos = (int)S.tokens_seen.size();
+    int new_tok = 0;
+    if (usa_visual) {
+        // Prefill em 3 partes: abertura do turno, imagem (marcadores +
+        // forward_embd) e pergunta. tokens_seen guarda -1 nas posicoes
+        // de imagem (sampler ignora id negativo; a contagem de janela
+        // continua certa). Historico guarda so texto: se a janela
+        // recompor depois, a imagem antiga nao volta (limite honesto).
+        auto alimenta = [&](const std::vector<int32_t>& ids, bool ultimo) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                S.tokens_seen.push_back(ids[i]);
+                if (ultimo && i + 1 == ids.size())
+                    S.backend->forward(ids[i], S.cached_pos);
+                else
+                    S.backend->forward_no_logits(ids[i], S.cached_pos);
+                ++S.cached_pos;
+                ++new_tok;
+            }
+        };
+        alimenta(pre_ids, false);
+        for (auto& it : feed_visual) {
+            S.tokens_seen.push_back(it.id);
+            if (it.emb) S.backend->forward_embd(it.emb, S.cached_pos);
+            else S.backend->forward_no_logits(it.id, S.cached_pos);
+            ++S.cached_pos;
+            ++new_tok;
+        }
+        alimenta(pos_ids, true);
+        S.visual_rota = vis.rota.empty()
+            ? "visao:siglip2+lfm2(mmproj)" : vis.rota;
+        if (!vis.fonte.empty()) S.visual_rota += " fonte=" + vis.fonte;
+        S.visual_rota += " tokens_imagem=" + std::to_string(vis.n_tokens());
+    } else {
+        S.tokens_seen.insert(S.tokens_seen.end(), user_ids.begin(), user_ids.end());
+        new_tok = (int)S.tokens_seen.size() - S.cached_pos;
+        prefill(S, S.tokens_seen, S.cached_pos, (int)S.tokens_seen.size());
+        S.cached_pos = (int)S.tokens_seen.size();
+    }
     int pos = S.cached_pos;
     if (live_stats) {
         double t_pref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -949,7 +1074,13 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // (barge-in): o parcial que ja foi falado entra no historico, mas a
     // janela recompoe no proximo turno — sem <|im_end|> o KV esta aberto.
     if (!out.empty()) {
-        Turn turn{user_msg_in, out};
+        // Com imagem no turno, o historico (so texto) anota que houve
+        // imagem: numa recomposicao de janela o modelo sabe que viu
+        // algo, sem fingir que os embeddings voltaram.
+        std::string user_hist = S.visual_rota.empty()
+            ? user_msg_in
+            : "[imagem enviada ao modelo: " + S.visual_rota + "] " + user_msg_in;
+        Turn turn{user_hist, out};
         S.history.push_back(turn);
     }
     if (cancelado || (cancelar && cancelar->load())) S.initialized = false;

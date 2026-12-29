@@ -293,7 +293,8 @@ bool decode_scan(Jpeg& j, std::string& err) {
 
 }  // namespace
 
-bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out, std::string& err) {
+bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out,
+                 std::string& err, int max_lado, long long max_pixels) {
     init_cos();
     if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
         err = "nao e um JPEG (falta o marcador SOI).";
@@ -401,12 +402,13 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, ImagePixels& out, std::strin
                 j.h = (seg[1] << 8) | seg[2];
                 j.w = (seg[3] << 8) | seg[4];
                 j.ncomp = seg[5];
-                if (j.w <= 0 || j.h <= 0 || j.w > 8192 || j.h > 8192) {
+                if (j.w <= 0 || j.h <= 0 || j.w > max_lado ||
+                    j.h > max_lado) {
                     err = "dimensoes do JPEG invalidas.";
                     return false;
                 }
-                if ((int64_t)j.w * j.h > 16LL * 1024 * 1024) {
-                    err = "JPEG grande demais (mais de 16M pixels) para este decodificador.";
+                if ((int64_t)j.w * j.h > max_pixels) {
+                    err = "JPEG grande demais (pixels acima do teto) para este decodificador.";
                     return false;
                 }
                 if (j.ncomp != 1 && j.ncomp != 3) {
