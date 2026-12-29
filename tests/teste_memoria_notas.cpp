@@ -19,6 +19,13 @@ static bool tem_fato(const std::vector<Fato>& v, const std::string& cat,
     return false;
 }
 
+// Nome EXATO (substring esconderia o bug de engolir o resto da frase).
+static bool nome_exato(const std::string& texto, const std::string& nome) {
+    for (auto& f : extrair_fatos(texto, "conversa", "2026-12-29"))
+        if (f.categoria == "nome") return f.valor == nome;
+    return nome.empty();
+}
+
 int main() {
     // Extracao por regra (so do que o usuario disse).
     // Nome/cidade FICTICIOS de teste (nada de dado real no repo).
@@ -42,6 +49,42 @@ int main() {
     auto f5 = extrair_fatos("prefiro respostas curtas", "conversa",
                             "2026-12-29");
     CHECK(tem_fato(f5, "preferencia", "curtas"), "extrai preferencia");
+
+    // Nome sem acento e frase continuando depois dele: o nome para
+    // onde a continuacao comeca, nao engole o resto da frase.
+    CHECK(nome_exato("meu nome e paula", "paula"), "nome sem acento");
+    CHECK(nome_exato("oi meu nome e paula gostaria de saber uma coisa",
+                     "paula"), "nome nao engole gostaria");
+    CHECK(nome_exato("oi, meu nome e paula, gostaria de ajuda", "paula"),
+          "nome para na virgula");
+    CHECK(nome_exato("meu nome \xc3\xa9 paula gostaria de ajuda", "paula"),
+          "nome com acento continua");
+    CHECK(nome_exato("meu nome e paula silva e tenho 30 anos",
+                     "paula silva"), "nome com sobrenome para no e");
+    CHECK(nome_exato("meu nome e paula e gosto de gatos", "paula"),
+          "nome para antes de gosto");
+    CHECK(nome_exato("meu nome e paula tenho 30 anos", "paula"),
+          "nome para antes de tenho");
+    CHECK(nome_exato("ola meu nome e ana maria quero saber", "ana maria"),
+          "nome composto");
+    CHECK(nome_exato("meu nome e maria de lourdes e moro em vila exemplo",
+                     "maria de lourdes"), "nome com particula de");
+    CHECK(nome_exato("me chamo paula gostaria de ajuda", "paula"),
+          "me chamo com continuacao");
+    CHECK(nome_exato("pode me chamar de paula por favor", "paula"),
+          "pode me chamar de");
+    CHECK(nome_exato("meu nome e: paula", "paula"), "nome com dois-pontos");
+    CHECK(nome_exato("qual e o meu nome?", ""), "pergunta nao vira nome");
+    CHECK(nome_exato("voce sabe meu nome e idade?", ""),
+          "pergunta sobre dado nao vira nome");
+    CHECK(nome_exato("nao me chamo paula, me chamo marina", "marina"),
+          "negacao nao vira nome");
+    // "amo" dentro de "me chamo" nao e gosto.
+    auto f6 = extrair_fatos("me chamo paula gostaria de ajuda", "conversa",
+                            "2026-12-29");
+    CHECK(!tem_fato(f6, "gosto", "paula"), "chamo nao vira gosto amo");
+    CHECK(tem_fato(extrair_fatos("amo gatos", "conversa", "2026-12-29"),
+                   "gosto", "gatos"), "amo de verdade continua gosto");
 
     // Cofre em pasta temporaria.
     std::string dir = (fs::temp_directory_path() / "luna-memoria-teste").string();
@@ -83,14 +126,106 @@ int main() {
             achou_link = true;
     CHECK(achou_link, "nota de conversa liga [[Perfil]]");
 
-    // Sinal minimo rotulado.
+    // Sinal curto e direto p/ modelo pequeno (Qwen 0.5B).
     std::string rota;
     std::string sinal = cofre.sinal_para("voce lembra meu nome?", rota);
-    CHECK(sinal.find("marina") != std::string::npos, "sinal traz nome");
-    CHECK(sinal.find("modelo nao salvou") != std::string::npos,
+    CHECK(sinal.find("Memória do app") != std::string::npos,
           "sinal rotula app guarda");
+    // Nome em destaque: linha propria, antes dos outros fatos.
+    size_t pos_nome = sinal.find("Nome do usuário: marina");
+    CHECK(pos_nome != std::string::npos, "sinal destaca nome");
+    CHECK(pos_nome < sinal.find("idade"), "nome antes dos outros fatos");
+    // Regras imperativas no fim: so fatos guardados, admitir o que
+    // nao sabe, nao inventar, nunca dizer que esta sem acesso.
+    CHECK(sinal.find("Use só estes fatos") != std::string::npos,
+          "sinal manda usar so fatos guardados");
+    CHECK(sinal.find("diga que não sabe") != std::string::npos,
+          "sinal manda admitir o que nao sabe");
+    CHECK(sinal.find("Não invente") != std::string::npos,
+          "sinal proibe inventar");
+    CHECK(sinal.find("Não diga que está sem acesso à memória") !=
+              std::string::npos,
+          "sinal proibe dizer sem acesso");
+    CHECK(sinal.find("Use so se ajudar") == std::string::npos,
+          "sinal nao e mais opcional");
     CHECK(rota.rfind("memoria:app-notas", 0) == 0, "rota rotulada");
-    CHECK(sinal.size() <= 710, "sinal com teto");
+    CHECK(sinal.size() <= 700, "sinal com teto");
+
+    // So o nome guardado: sinal admite que so sabe o nome.
+    {
+        std::string dir2 =
+            (fs::temp_directory_path() / "luna-memoria-teste-so-nome").string();
+        fs::remove_all(dir2);
+        Cofre so_nome(dir2);
+        CHECK(so_nome.garantir(erro), "garante cofre so-nome");
+        so_nome.registrar_turno("meu nome e Marina", "Prazer!", "conversa");
+        std::string rota_sn;
+        std::string sinal_sn =
+            so_nome.sinal_para("o que voce sabe sobre mim?", rota_sn);
+        CHECK(sinal_sn.find("Nome do usuário: marina") != std::string::npos,
+              "so-nome destaca nome");
+        CHECK(sinal_sn.find("Você sabe só o nome dele: marina") !=
+                  std::string::npos,
+              "so-nome admite so saber o nome");
+        CHECK(sinal_sn.find("sem acesso") != std::string::npos,
+              "so-nome proibe dizer sem acesso");
+        CHECK(sinal_sn.size() < 450, "so-nome sinal curto");
+        fs::remove_all(dir2);
+    }
+
+    // Nome registrado depois de outro fato ainda vem em destaque.
+    {
+        std::string dir3 =
+            (fs::temp_directory_path() / "luna-memoria-teste-ordem").string();
+        fs::remove_all(dir3);
+        Cofre ordem(dir3);
+        CHECK(ordem.garantir(erro), "garante cofre ordem");
+        ordem.registrar_turno("tenho 30 anos", "ok", "conversa");
+        ordem.registrar_turno("meu nome e Marina", "ok", "conversa");
+        std::string rota_o;
+        std::string sinal_o = ordem.sinal_para("meu nome?", rota_o);
+        CHECK(sinal_o.find("Nome do usuário: marina") <
+                  sinal_o.find("idade"),
+              "nome fora de ordem ainda em destaque");
+        fs::remove_all(dir3);
+    }
+
+    // Turno ATUAL: fato dito agora entra no sinal do MESMO turno,
+    // antes de qualquer registro (cofre vazio: sem isto, sinal vazio
+    // e a resposta nao saberia o nome que acabou de ouvir).
+    {
+        std::string dir2 =
+            (fs::temp_directory_path() / "luna-memoria-teste-turno").string();
+        fs::remove_all(dir2);
+        Cofre novo(dir2);
+        CHECK(novo.garantir(erro), "garante cofre do turno atual");
+        std::string rota_t;
+        std::string sinal_t = novo.sinal_para_turno(
+            "meu nome e Marina. Qual e meu nome?", "conversa", rota_t);
+        CHECK(sinal_t.find("Nome do usuário: marina") != std::string::npos,
+              "nome dito agora entra no sinal do mesmo turno");
+        CHECK(rota_t.find("memoria:app-notas") == 0 &&
+                  rota_t.find("turno_atual=1") != std::string::npos,
+              "rota marca fato do turno atual");
+        CHECK(novo.perfil().empty(),
+              "extracao do turno nao persiste antes da resposta");
+        // Depois da resposta, registrar grava uma vez so.
+        novo.registrar_turno("meu nome e Marina. Qual e meu nome?",
+                             "Marina!", "conversa");
+        int nomes = 0;
+        for (auto& f : novo.perfil()) if (f.categoria == "nome") ++nomes;
+        CHECK(nomes == 1 && tem_fato(novo.perfil(), "nome", "marina"),
+              "registro pos-resposta grava o nome uma vez");
+        // Correcao no turno atual substitui ja no sinal (sem o velho).
+        std::string sinal_c = novo.sinal_para_turno(
+            "meu nome e Joana. Qual e meu nome?", "conversa", rota_t);
+        CHECK(sinal_c.find("Nome do usuário: joana") != std::string::npos &&
+                  sinal_c.find("marina") == std::string::npos,
+              "nome corrigido agora substitui no sinal do mesmo turno");
+        CHECK(tem_fato(novo.perfil(), "nome", "marina"),
+              "perfil em disco so muda apos registrar o turno");
+        fs::remove_all(dir2);
+    }
 
     // Busca.
     auto res = cofre.buscar("programar", 5);
@@ -118,6 +253,17 @@ int main() {
     CHECK(cofre.perfil().size() <= 200, "perfil com teto de fatos");
     CHECK(tem_fato(cofre.perfil(), "nome", "marina"),
           "teto de fatos nao apaga categoria unica");
+    // Teto do sinal corta fatos extras, nunca nome nem regras do fim.
+    {
+        std::string rota_t;
+        std::string sinal_t = cofre.sinal_para("meu nome?", rota_t, 320);
+        CHECK(sinal_t.size() <= 320, "sinal respeita teto apertado");
+        CHECK(sinal_t.find("Nome do usuário: marina") != std::string::npos,
+              "teto apertado preserva nome");
+        CHECK(sinal_t.find("Não invente") != std::string::npos &&
+                  sinal_t.find("sem acesso") != std::string::npos,
+              "teto apertado preserva regras");
+    }
 
     // Desligado: nao registra nem injeta.
     Cofre desligado(dir);
@@ -127,6 +273,9 @@ int main() {
     std::string rota2;
     CHECK(desligado.sinal_para("nome?", rota2).empty() && rota2.empty(),
           "desligado nao injeta");
+    CHECK(desligado.sinal_para_turno("meu nome e Outro", "conversa", rota2)
+                  .empty() && rota2.empty(),
+          "desligado nao extrai do turno atual");
 
     fs::remove_all(dir);
     std::printf("%d checks, %d falhas\n", checks, falhas);

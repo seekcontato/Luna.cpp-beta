@@ -13,9 +13,12 @@ namespace memoria {
 // ligadas por [[links]] num cofre (vault) no aparelho; o importante
 // sobre o usuario (nome, idade, o que faz, gostos, projetos,
 // preferencias) e extraido por REGRA do app a partir do que o
-// usuario disse, com origem e data, e volta como sinal minimo no
-// proximo turno. Rota rotulada: "memoria:app-notas" — nunca fingir
-// que o modelo lembrou sozinho.
+// usuario disse, com origem e data. A extracao do turno ATUAL roda
+// ANTES de responder: o nome dito agora ja entra no sinal deste
+// mesmo turno (sinal_para_turno); a persistencia (Perfil.md + nota)
+// continua depois da resposta (registrar_turno), entao turno
+// cancelado nao grava nada. Rota rotulada: "memoria:app-notas" —
+// nunca fingir que o modelo lembrou sozinho.
 //
 // Privacidade: tudo local, nenhum envio p/ rede. O usuario pode ver,
 // editar e apagar qualquer nota (API /api/memoria/* e os arquivos
@@ -71,10 +74,27 @@ public:
     std::vector<Fato> perfil() const;
 
     // Sinal minimo p/ injetar no turno: perfil + notas relevantes a
-    // pergunta, com teto de caracteres. Vazio se nada guardado.
+    // pergunta, com teto de caracteres. Curto e direto p/ modelo
+    // pequeno: nome em destaque, regras imperativas no fim (usar so
+    // os fatos guardados, admitir o que nao sabe, nunca dizer que
+    // esta sem acesso); o teto corta fatos/notas, nao nome/regras.
+    // Vazio se nada guardado.
     // rota (saida): "memoria:app-notas fatos=N notas=M".
     std::string sinal_para(const std::string& pergunta, std::string& rota,
                            size_t teto_chars = 700) const;
+
+    // Sinal do turno ATUAL: extrai os fatos do que o usuario acabou
+    // de dizer e funde com o perfil guardado (categoria unica nova
+    // substitui a velha ja neste sinal; fato do turno vai na frente
+    // p/ nao cair no teto) + notas relevantes. NAO persiste nada —
+    // quem grava e registrar_turno depois da resposta (re-extrai e
+    // deduplica/substitui igual). rota (saida):
+    // "memoria:app-notas fatos=N notas=M turno_atual=K" (K = fatos
+    // extraidos deste turno). Vazio se nada guardado nem extraido.
+    std::string sinal_para_turno(const std::string& pergunta,
+                                 const std::string& origem,
+                                 std::string& rota,
+                                 size_t teto_chars = 700) const;
 
     // Busca por palavras nas notas (titulo pesa mais). Sem rede.
     std::vector<ResultadoBusca> buscar(const std::string& consulta,

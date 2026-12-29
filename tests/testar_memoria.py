@@ -71,10 +71,15 @@ def main():
         checa(st == 200 and d["ativo"] and "app guarda" in d["rota"],
               "status ativo, rota rotulada")
         # Turno 1: usuario diz quem e; app guarda nota + perfil.
+        # Cofre vazio: a rota no done prova que a extracao do turno
+        # ATUAL rodou antes de responder (sinal do mesmo turno).
         st, corpo = pedir("/api/generate", json.dumps({
             "prompt": "meu nome e Marina e gosto de gatos",
             "max_tokens": 8}).encode())
         checa(st == 200 and '"done"' in corpo, "generate responde")
+        checa("rota_memoria" in corpo and "turno_atual=" in corpo
+              and "turno_atual=0" not in corpo,
+              "turno 1 ja injeta fato dito agora (rota turno_atual)")
         st, corpo = pedir("/api/memoria/nota?caminho=Perfil.md")
         d = json.loads(corpo)
         checa("nome: marina" in d["conteudo"] and "gosto: gatos" in d["conteudo"],
@@ -83,6 +88,16 @@ def main():
         d = json.loads(corpo)
         checa(any(n["caminho"].startswith("Conversas/") for n in d["notas"]),
               "nota de conversa criada")
+        # Historico/nota limpos: guarda a pergunta original, nunca o
+        # sinal injetado ("[Memoria do aplicativo ...]").
+        conv = [n["caminho"] for n in d["notas"]
+                if n["caminho"].startswith("Conversas/")][0]
+        st, corpo_nota = pedir("/api/memoria/nota?caminho=" +
+                               urllib.parse.quote(conv))
+        nota = json.loads(corpo_nota)["conteudo"]
+        checa("meu nome e Marina" in nota
+              and "Memoria do aplicativo" not in nota,
+              "nota guarda pergunta original, sem o sinal injetado")
         # Turno 2: sinal de memoria entra e rota aparece no done.
         st, corpo = pedir("/api/generate", json.dumps({
             "prompt": "qual e meu nome?", "max_tokens": 8}).encode())

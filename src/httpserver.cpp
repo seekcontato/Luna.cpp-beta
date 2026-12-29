@@ -2250,14 +2250,20 @@ static void limpar_sinais_turno() {
     g_state.visual_rota.clear();
     g_state.visual_nota.clear();
 }
-static void preparar_memoria(const std::string& pergunta, bool confiavel) {
+// Extrai os fatos do turno ATUAL antes de gerar (nome dito agora ja
+// entra no sinal deste turno); a gravacao segue depois da resposta
+// em registrar_memoria. So turno confiavel: LAN sem chave nao
+// recebe sinal nem tem fato extraido/guardado.
+static void preparar_memoria(const std::string& pergunta, bool confiavel,
+                             const std::string& origem) {
     g_state.memoria_sinal.clear();
     g_state.memoria_rota.clear();
     if (!confiavel) return;
     std::lock_guard<std::mutex> lk(g_memoria_mutex);
     if (!g_memoria || !g_memoria->ativo()) return;
     std::string rota;
-    g_state.memoria_sinal = g_memoria->sinal_para(pergunta, rota);
+    g_state.memoria_sinal =
+        g_memoria->sinal_para_turno(pergunta, origem, rota);
     g_state.memoria_rota = rota;
 }
 static int registrar_memoria(const std::string& pergunta,
@@ -2432,7 +2438,8 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     limpar_sinais_turno();
     if (confiavel) {
         preparar_sinal_visual();  // frame de plugin/camera entra neste turno
-        preparar_memoria(prompt, confiavel);  // sinal minimo das notas
+        preparar_memoria(prompt, confiavel,
+                         req.luna_sessao.empty() ? "conversa" : "ligacao");
     }
     g_state.sampling.temperature = (float)temp;
     g_state.sampling.repeat_penalty = 1.25f;
@@ -3671,7 +3678,7 @@ static void trabalhador_turno(std::shared_ptr<SessaoVoz> s, uint64_t geracao,
     limpar_sinais_turno();
     if (confiavel) {
         preparar_sinal_visual();  // frame da camera/tela entra neste turno
-        preparar_memoria(pergunta, confiavel);  // sinal minimo das notas
+        preparar_memoria(pergunta, confiavel, "ligacao");
     }
     std::string nota_visual_pre = g_state.visual_nota;
     std::string resposta = chat_reply(

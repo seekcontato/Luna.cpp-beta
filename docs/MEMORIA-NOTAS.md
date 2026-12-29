@@ -1,8 +1,8 @@
 # Memória tipo Obsidian (notas locais)
 
 Quem guarda é o **aplicativo**, não o modelo. Os pesos do GGUF não
-mudam e o modelo não "salva" nada — o app anota, e no turno seguinte
-entrega um sinal mínimo pro modelo usar. Rota rotulada:
+mudam e o modelo não "salva" nada — o app anota e entrega um sinal
+mínimo pro modelo usar. Rota rotulada:
 `memoria:app-notas` (aparece no `done` do chat e da ligação).
 
 ## Como funciona
@@ -17,10 +17,7 @@ entrega um sinal mínimo pro modelo usar. Rota rotulada:
   duplicar.
 - `Conversas/AAAA-MM-DD-HH-MM.md`: cada sessão vira nota, turno a
   turno, ligando `[[Perfil]]` e marcando o que foi guardado.
-- Sinal no turno: perfil + até 3 notas relevantes à pergunta,
-  teto de ~700 caracteres, antes da pergunta. O histórico guarda só
-  a pergunta original — sinal antigo não volta em recomposição de
-  janela (limite honesto, igual à imagem).
+- Sinal no turno: extração do dito agora antes de responder (nome já entra no mesmo turno, rota `turno_atual=K`), sinal curto/direto pro modelo pequeno: nome em destaque, regras usar só fatos/admitir não saber/não dizer sem acesso; teto corta extras, nunca nome/regras. Gravação depois da resposta; histórico só pergunta original.
 
 ## Ligar/desligar
 

@@ -74,6 +74,95 @@ std::string valor_apos(const std::string& dobrado, const std::string& marcador,
     return resto;
 }
 
+// Nome e curto e a frase continua depois dele ("oi meu nome e paula
+// gostaria de saber..."): valor_apos engoliria o resto da frase como
+// se fosse nome. Aqui o nome sao 1-3 palavras (nome composto/sobrenome,
+// particula de/da/do no meio nao conta), parando em pontuacao, na
+// conjuncao "e" e em verbos/palavras que comecam a continuacao.
+bool palavra_para_nome(const std::string& w) {
+    static const char* paradas[] = {
+        "e", "gostaria", "quero", "queria", "preciso", "tenho", "moro",
+        "mora", "sou", "estou", "estava", "trabalho", "trabalha",
+        "gosto", "adoro", "amo", "odeio", "detesto", "por", "pra",
+        "para", "obrigado", "obrigada", "prazer", "tudo", "bem", "oi",
+        "ola", "pode", "poderia", "voce", "vc", "me", "te", "ajuda",
+        "ajudar", "saber", "conversar", "falar", "vim", "venho",
+        "nasci", "faco", "estudo", "atualmente", "hoje", "agora",
+        "entao", "mas", "porque", "que", "como", "qual", "quando",
+        "onde", "quem", "nao", "sim", "muito", "um", "uma", "o", "a",
+        "os", "as", "ao", "aos", "ser", "estar", "ir", "vou", "vai",
+        "tambem", "aqui", "ai", "la", "favor", "com", "sem", "sobre",
+        "depois", "antes", "sempre", "nunca", "ja", "ainda", "so",
+        // Pergunta sobre o dado nao e apresentacao ("meu nome e idade?").
+        "idade", "nome", "endereco", "cidade", "trabalho", "profissao",
+        "telefone", "email", "aniversario",
+    };
+    for (const char* p : paradas) if (w == p) return true;
+    return false;
+}
+
+std::string extrair_nome(const std::string& d) {
+    static const char* marcadores[] = {
+        "meu nome e: ", "meu nome e ", "me chamo ",
+        "pode me chamar de ", "me chama de ",
+    };
+    for (const char* m : marcadores) {
+        std::string marcador = m;
+        for (size_t p = d.find(marcador); p != std::string::npos;
+             p = d.find(marcador, p + 1)) {
+            // Negacao logo antes nao e apresentacao ("nao me chamo X").
+            std::string antes = d.substr(0, p);
+            if ((antes.size() >= 4 &&
+                 antes.compare(antes.size() - 4, 4, "nao ") == 0) ||
+                (antes.size() >= 6 &&
+                 antes.compare(antes.size() - 6, 6, "nunca ") == 0))
+                continue;
+            size_t i = p + marcador.size();
+            std::string nome;
+            int palavras_nome = 0;
+            while (i < d.size() && palavras_nome < 3) {
+                while (i < d.size() && d[i] == ' ') ++i;
+                // Pontuacao encerra o nome ("paula, gostaria...").
+                if (i >= d.size() ||
+                    std::string(",.;!?:\n").find(d[i]) != std::string::npos)
+                    break;
+                size_t j = i;
+                while (j < d.size() &&
+                       (std::isalpha((unsigned char)d[j]) ||
+                        (d[j] == '-' && j > i && j + 1 < d.size() &&
+                         std::isalpha((unsigned char)d[j + 1]))))
+                    ++j;
+                if (j == i) break;  // digito/simbolo: nao e nome
+                std::string w = d.substr(i, j - i);
+                bool particula = (w == "de" || w == "da" || w == "do" ||
+                                  w == "das" || w == "dos");
+                if (particula) {
+                    // So entra no meio ("maria de lourdes"), nunca
+                    // abrindo nem fechando o nome.
+                    if (palavras_nome == 0) break;
+                    size_t k = j;
+                    while (k < d.size() && d[k] == ' ') ++k;
+                    size_t l = k;
+                    while (l < d.size() &&
+                           std::isalpha((unsigned char)d[l])) ++l;
+                    std::string prox = d.substr(k, l - k);
+                    if (prox.size() < 2 || palavra_para_nome(prox)) break;
+                    nome += " " + w;
+                    i = j;
+                    continue;
+                }
+                if (w.size() < 2 || palavra_para_nome(w)) break;
+                if (!nome.empty()) nome += " ";
+                nome += w;
+                ++palavras_nome;
+                i = j;
+            }
+            if (palavras_nome > 0) return nome;
+        }
+    }
+    return "";
+}
+
 bool valor_valido(const std::string& v) {
     if (v.size() < 2 || v.size() > 60) return false;
     // Recusa restos de pergunta/negacao que nao sao fato.
@@ -130,6 +219,98 @@ bool categoria_unica(const std::string& c) {
     return c == "nome" || c == "idade" || c == "cidade" || c == "trabalho";
 }
 
+// Funde fatos novos nos atuais: categoria unica substitui, multipla
+// acumula sem duplicar; teto de fatos (sai o mais velho nao-unico).
+// Mesma regra p/ persistir (registrar_turno) e p/ o sinal do turno
+// atual (sinal_para_turno) — o sinal nunca mostra o que o perfil
+// nao guardaria.
+void fundir_fatos(std::vector<Fato>& atuais,
+                  const std::vector<Fato>& novos) {
+    for (auto& n : novos) {
+        if (categoria_unica(n.categoria))
+            atuais.erase(std::remove_if(atuais.begin(), atuais.end(),
+                [&](const Fato& f) { return f.categoria == n.categoria; }),
+                atuais.end());
+        bool ja = false;
+        for (auto& f : atuais)
+            if (f.categoria == n.categoria && f.valor == n.valor) ja = true;
+        if (!ja) atuais.push_back(n);
+    }
+    while (atuais.size() > kMaxFatosPerfil) {
+        auto it = std::find_if(atuais.begin(), atuais.end(),
+            [](const Fato& f) { return !categoria_unica(f.categoria); });
+        atuais.erase(it != atuais.end() ? it : atuais.begin());
+    }
+}
+
+// Monta o sinal minimo rotulado. turno_atual >= 0 entra na rota
+// (fatos extraidos do turno que esta sendo respondido).
+std::string montar_sinal(const std::vector<Fato>& fatos,
+                         const std::vector<ResultadoBusca>& notas,
+                         std::string& rota, size_t teto_chars,
+                         long long turno_atual) {
+    if (fatos.empty() && notas.empty()) return "";
+    // Sinal CURTO e DIRETO p/ modelo pequeno (Qwen 0.5B): o texto
+    // antigo era longo, meta ("o modelo nao salvou isto") e opcional
+    // ("use so se ajudar") — o modelo ignorava, inventava ou dizia
+    // estar sem acesso a memoria. Agora: nome em destaque na 1a
+    // linha, fatos em lista curta e regras imperativas no fim (logo
+    // antes da pergunta, onde o modelo pequeno mais presta atencao).
+    // A honestidade "quem guarda e o app" fica no cabecalho e na
+    // rota rotulada, nao numa explicacao dentro do sinal.
+    std::string nome;
+    for (auto& f : fatos)
+        if (f.categoria == "nome") { nome = f.valor; break; }
+    const bool so_nome = fatos.size() == 1 && !nome.empty() &&
+                         notas.empty();
+
+    std::string cabeca = "[Memória do app — fatos guardados sobre o usuário]\n";
+    if (!nome.empty()) cabeca += "Nome do usuário: " + nome + ".\n";
+
+    std::string corpo;
+    for (auto& f : fatos) {
+        if (f.categoria == "nome") continue;  // ja em destaque acima
+        corpo += f.categoria + ": " + f.valor + "; ";
+    }
+    for (auto& n : notas)
+        if (!n.trecho.empty())
+            corpo += "Nota [[" + n.titulo + "]]: " + n.trecho + "; ";
+    if (!corpo.empty()) corpo += "\n";
+
+    std::string regras;
+    if (so_nome)
+        regras = "Você sabe só o nome dele: " + nome +
+                 ". Se perguntarem o que sabe sobre ele, diga só isso. ";
+    regras += "Use só estes fatos sobre o usuário. O que não estiver "
+              "aqui, você não sabe: diga que não sabe. Não invente. "
+              "Não diga que está sem acesso à memória: estes fatos "
+              "foram entregues a você agora.";
+
+    // Teto corta o CORPO (fatos extras/notas), nunca o nome nem as
+    // regras do fim — cortar o fim era o que apagava a instrucao.
+    std::string s = cabeca + corpo + regras;
+    if (s.size() > teto_chars) {
+        size_t orcamento = teto_chars > cabeca.size() + regras.size() + 4
+            ? teto_chars - cabeca.size() - regras.size() - 4 : 0;
+        std::string corpo_curto = corpo.substr(0, orcamento);
+        // Nao partir um caractere UTF-8 no meio.
+        while (!corpo_curto.empty() &&
+               (unsigned char)corpo_curto.back() >= 0x80 &&
+               ((unsigned char)corpo_curto.back() & 0xC0) == 0x80)
+            corpo_curto.pop_back();
+        if (!corpo_curto.empty() &&
+            (unsigned char)corpo_curto.back() >= 0xC0)
+            corpo_curto.pop_back();
+        s = cabeca + corpo_curto + "...\n" + regras;
+        if (s.size() > teto_chars) s = s.substr(0, teto_chars);
+    }
+    rota = "memoria:app-notas fatos=" + std::to_string(fatos.size()) +
+           " notas=" + std::to_string(notas.size());
+    if (turno_atual >= 0)
+        rota += " turno_atual=" + std::to_string(turno_atual);
+    return s;
+}
+
 }  // namespace
 
 std::string data_hoje() {
@@ -162,11 +343,9 @@ std::vector<Fato> extrair_fatos(const std::string& texto_usuario,
             if (f.categoria == cat && f.valor == valor) return;
         out.push_back({cat, valor, origem, data});
     };
-    // nome
-    for (const char* m : {"meu nome e ", "me chamo ", "pode me chamar de "}) {
-        std::string v = valor_apos(d, m, 40);
-        if (!v.empty()) { add("nome", v); break; }
-    }
+    // nome (com ou sem acento: dobrar() ja virou "e" de "é";
+    // extrair_nome corta onde a frase continua)
+    add("nome", extrair_nome(d));
     // idade: "tenho N anos"
     {
         size_t p = d.find("tenho ");
@@ -202,12 +381,13 @@ std::vector<Fato> extrair_fatos(const std::string& texto_usuario,
             if (!v.empty()) { add("trabalho", v); break; }
         }
     // gostos (nao_gosto antes p/ nao casar "gosto" dentro da negacao)
-    for (const char* m : {"nao gosto de ", "odeio ", "detesto "}) {
+    // Espaco antes: sem ele "amo " casa dentro de "me chamo ".
+    for (const char* m : {"nao gosto de ", " odeio ", " detesto "}) {
         std::string v = valor_apos(d, m);
         if (!v.empty()) { add("nao_gosto", v); break; }
     }
     if (d.find("nao gosto") == std::string::npos)
-        for (const char* m : {"eu gosto de ", "gosto de ", "adoro ", "amo "}) {
+        for (const char* m : {"eu gosto de ", "gosto de ", " adoro ", " amo "}) {
             std::string v = valor_apos(d, m);
             if (!v.empty()) { add("gosto", v); break; }
         }
@@ -318,22 +498,7 @@ std::vector<Fato> Cofre::registrar_turno(const std::string& usuario,
     // Perfil: categoria unica substitui, multipla acumula sem duplicar.
     if (!novos.empty()) {
         std::vector<Fato> atuais = perfil();
-        for (auto& n : novos) {
-            if (categoria_unica(n.categoria))
-                atuais.erase(std::remove_if(atuais.begin(), atuais.end(),
-                    [&](const Fato& f) { return f.categoria == n.categoria; }),
-                    atuais.end());
-            bool ja = false;
-            for (auto& f : atuais)
-                if (f.categoria == n.categoria && f.valor == n.valor) ja = true;
-            if (!ja) atuais.push_back(n);
-        }
-        // Teto de fatos: sai o mais velho nao-unico primeiro.
-        while (atuais.size() > kMaxFatosPerfil) {
-            auto it = std::find_if(atuais.begin(), atuais.end(),
-                [](const Fato& f) { return !categoria_unica(f.categoria); });
-            atuais.erase(it != atuais.end() ? it : atuais.begin());
-        }
+        fundir_fatos(atuais, novos);
         std::string conteudo =
             "---\ntipo: perfil\norigem: aplicativo luna (memoria local)\n---\n\n"
             "# Perfil\n\n"
@@ -451,19 +616,38 @@ std::string Cofre::sinal_para(const std::string& pergunta, std::string& rota,
         [&](const ResultadoBusca& n) {
             return n.caminho == "Perfil.md" || n.caminho == nota_conversa_;
         }), notas.end());
-    if (fatos.empty() && notas.empty()) return "";
-    std::string s = "[Memoria do aplicativo — notas locais do usuario, "
-                    "guardadas pelo app (o modelo nao salvou isto):";
-    for (auto& f : fatos)
-        s += " " + f.categoria + "=" + f.valor + ";";
-    for (auto& n : notas)
-        if (!n.trecho.empty())
-            s += " nota [[" + n.titulo + "]]: " + n.trecho + ";";
-    s += " Use so se ajudar; nao invente alem disto.]";
-    if (s.size() > teto_chars) s = s.substr(0, teto_chars) + "...]";
-    rota = "memoria:app-notas fatos=" + std::to_string(fatos.size()) +
-           " notas=" + std::to_string(notas.size());
-    return s;
+    return montar_sinal(fatos, notas, rota, teto_chars, -1);
+}
+
+std::string Cofre::sinal_para_turno(const std::string& pergunta,
+                                    const std::string& origem,
+                                    std::string& rota,
+                                    size_t teto_chars) const {
+    rota.clear();
+    if (!ativo_) return "";
+    // Extrai ANTES de responder: o fato dito agora (ex: o nome) ja
+    // entra no sinal deste turno, nao so no proximo. Nao persiste:
+    // registrar_turno grava depois da resposta, com a mesma fusao.
+    std::vector<Fato> novos = extrair_fatos(
+        pergunta.substr(0, kMaxTextoTurno), origem, data_hoje());
+    std::vector<Fato> fatos = perfil();
+    fundir_fatos(fatos, novos);
+    // Fato do turno atual na frente: o teto do sinal corta o fim, e
+    // o que o usuario acabou de dizer nao pode ser o cortado.
+    std::stable_partition(fatos.begin(), fatos.end(),
+        [&](const Fato& f) {
+            for (auto& n : novos)
+                if (f.categoria == n.categoria && f.valor == n.valor)
+                    return true;
+            return false;
+        });
+    std::vector<ResultadoBusca> notas = buscar(pergunta, 3);
+    notas.erase(std::remove_if(notas.begin(), notas.end(),
+        [&](const ResultadoBusca& n) {
+            return n.caminho == "Perfil.md" || n.caminho == nota_conversa_;
+        }), notas.end());
+    return montar_sinal(fatos, notas, rota, teto_chars,
+                        (long long)novos.size());
 }
 
 std::vector<NotaInfo> Cofre::listar() const {

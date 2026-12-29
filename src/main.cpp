@@ -807,9 +807,13 @@ static int chat_loop(ChatState& S, bool memoria_on,
             continue;
         }
 
+        // Limpa o turno anterior e extrai o fato dito AGORA antes de
+        // responder (entra no sinal deste turno); grava depois.
+        S.memoria_sinal.clear();
+        S.memoria_rota.clear();
         if (cofre.ativo()) {
             std::string rota;
-            S.memoria_sinal = cofre.sinal_para(line, rota);
+            S.memoria_sinal = cofre.sinal_para_turno(line, "conversa", rota);
             S.memoria_rota = rota;
         }
         std::printf("\033[32mluna > \033[0m");
