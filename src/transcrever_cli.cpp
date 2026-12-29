@@ -72,9 +72,10 @@ std::string json_escape(const std::string& s) {
 void imprimir_resultado(const TranscribeResult& r, bool json, bool tempos) {
     if (json) {
         std::printf("{\"texto\":\"%s\",\"idioma\":\"%s\",\"idioma_prob\":%.3f,"
-                    "\"no_speech_prob\":%.4f,\"sintetico\":%s,\"segmentos\":[",
+                    "\"no_speech_prob\":%.4f,\"avg_logprob\":%.3f,"
+                    "\"sintetico\":%s,\"segmentos\":[",
                     json_escape(r.text).c_str(), json_escape(r.language).c_str(),
-                    r.language_prob, r.no_speech_prob,
+                    r.language_prob, r.no_speech_prob, r.avg_logprob,
                     r.synthetic ? "true" : "false");
         for (size_t i = 0; i < r.segments.size(); ++i) {
             const Segment& s = r.segments[i];

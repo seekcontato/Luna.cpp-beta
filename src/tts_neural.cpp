@@ -345,7 +345,13 @@ AudioFala SintetizadorNeural::sintetizar(const std::string& texto,
         if (!sessao_ort_) {
             static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "luna-tts");
             Ort::SessionOptions so;
-            so.SetIntraOpNumThreads(0);  // padrão do runtime
+            // 2 threads, nao "todos os nucleos" (0): no celular a
+            // sintese roda DURANTE o decode do LLM (chat em streaming)
+            // e o ORT com 8 threads disputa CPU com o motor e com o
+            // navegador — decode cai, a proxima frase atrasa e o audio
+            // trava. Piper medium satura bem antes de 8 threads.
+            so.SetIntraOpNumThreads(2);
+            so.SetInterOpNumThreads(1);
             sessao_ort_ = new Ort::Session(env, info_.caminho_onnx.c_str(), so);
         }
         auto* sessao = static_cast<Ort::Session*>(sessao_ort_);

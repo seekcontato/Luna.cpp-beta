@@ -154,6 +154,25 @@ struct TranscribeOptions {
     // quem separa é o no_speech. -200 = desligado.
     float vad_rms_db = -75.0f;
     float vad_peak_db = -65.0f;
+    // Não-fala não vira texto: suprime no decoder os tokens de
+    // colchete/nota musical ("[música]", "♪" — o suppress_tokens do
+    // Whisper original, que faltava aqui) e remove tags de não-fala
+    // do texto montado (filtrar_nao_fala). Medido no base q5_1:
+    // música pura gerava "[música]" com p_no_speech 0,525 — abaixo
+    // do portão 0,6, ou seja, o portão sozinho não segura. Desligar
+    // só p/ transcrever legenda com tags de propósito.
+    bool suprimir_nao_fala = true;
+    // Rejeição final da janela (depois do retry de temperatura —
+    // escolher "o melhor mesmo ruim" sem rejeitar foi o que deixou
+    // alucinação em inglês passar na ligação): com idioma FORÇADO,
+    // janela cuja prob. do idioma forçado ficar abaixo disto E com
+    // avg_logprob abaixo de rejeicao_logprob é descartada como
+    // não-fala (texto vazio -> quem chama trata como sem_fala).
+    // Medido: fala pt real, mesmo a SNR -5 dB, fica com prob. pt
+    // >= 0,83 e avg_logprob >= -0,62; "[música]"/alucinação ficam
+    // com prob. pt <= 0,04 e avg_logprob <= -0,83. 0 = desligado.
+    float min_language_prob = 0.05f;
+    float rejeicao_logprob = -0.7f;
 };
 
 // Valida as opções antes de qualquer backend rodar. Devolve "" se
@@ -175,6 +194,7 @@ struct TranscribeResult {
     std::string language;          // idioma usado/detectado ("pt", ...)
     float language_prob = 0.0f;    // prob. do idioma (0 = não informado/fixo)
     float no_speech_prob = 0.0f;   // maior prob. de não-fala entre as janelas
+    float avg_logprob = 0.0f;      // menor avg_logprob entre as janelas com texto
     std::vector<Segment> segments;
     std::vector<int32_t> tokens;   // todos os tokens gerados, em ordem
     bool synthetic = false;        // true SÓ no backend sintético de teste
@@ -193,6 +213,16 @@ AudioEnergy energia_audio(const AudioBuffer& a);
 // ~2.4, texto normal fica bem abaixo. É o sinal que o Whisper
 // original usa pra disparar o fallback de temperatura.
 float razao_compressao(const std::string& texto);
+
+// Remove tags de não-fala do texto transcrito: "[música]",
+// "[MÚSICA DE FUNDO]", "(risos)", "[music]", "♪" solto etc. Só cai
+// o trecho entre colchetes/parênteses cujo conteúdo normalizado
+// (minúsculas, sem acento) é um marcador conhecido de não-fala —
+// fala real ao redor fica ("oi [música] tudo bem" -> "oi tudo
+// bem"), e colchete com conteúdo qualquer ("[capítulo 2]") fica.
+// Texto que é só tag vira "" (quem chama trata como sem fala).
+// Função pura: serve, CLI e testes usam a mesma.
+std::string filtrar_nao_fala(const std::string& texto);
 
 // Saída do encoder: a fronteira encoder -> decoder. Um backend pode
 // expor só transcribe(), mas a interface pede as duas metades

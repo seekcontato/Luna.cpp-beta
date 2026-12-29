@@ -2,6 +2,7 @@
 #include "luna/whisper.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -351,6 +352,10 @@ std::string validar_opcoes(const TranscribeOptions& o) {
     if (o.vad_rms_db < -200.0f || o.vad_rms_db > 0.0f ||
         o.vad_peak_db < -200.0f || o.vad_peak_db > 0.0f)
         return "limiares de energia (vad) fora do intervalo (-200..0 dBFS)";
+    if (o.min_language_prob < 0.0f || o.min_language_prob > 1.0f)
+        return "min_language_prob fora do intervalo (0..1); 0 = desligado";
+    if (o.rejeicao_logprob < -10.0f || o.rejeicao_logprob > 0.0f)
+        return "rejeicao_logprob fora do intervalo (-10..0)";
     return std::string();
 }
 
@@ -396,6 +401,116 @@ float razao_compressao(const std::string& texto) {
         }
     }
     return comprimido ? (float)n / (float)comprimido : 1.0f;
+}
+
+namespace {
+
+// Normaliza p/ comparar tag: minúsculas ASCII, acento latino fora,
+// espaços colapsados e pontas aparadas. Só p/ o CONTEÚDO da tag —
+// o texto ao redor nunca passa por aqui.
+std::string normalizar_tag(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            char ch = (char)std::tolower(c);
+            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                if (!out.empty() && out.back() != ' ') out += ' ';
+            } else if (ch != '.' && ch != '!' && ch != '?' && ch != ',') {
+                out += ch;
+            }
+            ++i;
+            continue;
+        }
+        // Sequência UTF-8 de 2 bytes (latino-1 suplementar: á, ç, ñ...)
+        if (c == 0xC3 && i + 1 < s.size()) {
+            unsigned char d = (unsigned char)s[i + 1];
+            char base = 0;
+            if ((d >= 0x80 && d <= 0x85) || (d >= 0xA0 && d <= 0xA5)) base = 'a';
+            else if (d == 0x87 || d == 0xA7) base = 'c';
+            else if ((d >= 0x88 && d <= 0x8B) || (d >= 0xA8 && d <= 0xAB)) base = 'e';
+            else if ((d >= 0x8C && d <= 0x8F) || (d >= 0xAC && d <= 0xAF)) base = 'i';
+            else if (d == 0x91 || d == 0xB1) base = 'n';
+            else if ((d >= 0x92 && d <= 0x96) || (d >= 0xB2 && d <= 0xB6)) base = 'o';
+            else if ((d >= 0x99 && d <= 0x9C) || (d >= 0xB9 && d <= 0xBC)) base = 'u';
+            if (base) out += base;
+            i += 2;
+            continue;
+        }
+        // Outro multibyte (♪, 【...): pula a sequência inteira.
+        size_t n = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : 2;
+        i += std::min(n, s.size() - i);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool eh_tag_nao_fala(const std::string& conteudo) {
+    // Marcadores que o Whisper emite p/ não-fala (pt/en/es). Lista
+    // fechada de propósito: conteúdo fora dela é fala e fica.
+    static const char* kTags[] = {
+        "musica", "musica de fundo", "musica tocando", "music",
+        "background music", "musica de fondo", "som", "sons",
+        "ruido", "ruido de fundo", "noise", "background noise",
+        "silencio", "silence", "pausa", "aplausos", "aplauso",
+        "applause", "risos", "risadas", "riso", "laughter",
+        "laughing", "tosse", "cough", "coughing", "suspiro",
+        "sigh", "inaudivel", "inaudible", "ininteligivel",
+        "unintelligible", "gritos", "grito", "screaming",
+        "choro", "crying", "latidos", "latido", "campainha",
+        "telefone tocando", "buzina", "vento", "chuva",
+        "barulho", "barulho de fundo", "som de fundo",
+        "audio inaudivel", "trecho inaudivel", "sem fala",
+        "no speech", "blank audio", "audio em branco",
+    };
+    std::string n = normalizar_tag(conteudo);
+    if (n.empty()) return true;  // "[]", "[♪]": tag vazia não é fala
+    for (const char* t : kTags)
+        if (n == t) return true;
+    return false;
+}
+
+}  // namespace
+
+std::string filtrar_nao_fala(const std::string& texto) {
+    std::string out;
+    for (size_t i = 0; i < texto.size();) {
+        char c = texto[i];
+        // Nota musical solta (♪ U+266A, ♫ U+266B): nunca é fala.
+        if ((unsigned char)c == 0xE2 && i + 2 < texto.size() &&
+            (unsigned char)texto[i + 1] == 0x99 &&
+            ((unsigned char)texto[i + 2] == 0xAA ||
+             (unsigned char)texto[i + 2] == 0xAB)) {
+            i += 3;
+            continue;
+        }
+        if (c == '[' || c == '(') {
+            char fecha = (c == '[') ? ']' : ')';
+            size_t fim = texto.find(fecha, i + 1);
+            // Tag curta e sem abertura aninhada: candidata a não-fala.
+            if (fim != std::string::npos && fim - i <= 42 &&
+                texto.find(c, i + 1) > fim) {
+                if (eh_tag_nao_fala(texto.substr(i + 1, fim - i - 1))) {
+                    i = fim + 1;  // descarta a tag, mantém o resto
+                    continue;
+                }
+            }
+        }
+        out += c;
+        ++i;
+    }
+    // Colapsa espaços que a remoção deixou e apara as pontas.
+    std::string limpo;
+    bool espaco_pendente = false;
+    for (char c : out) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            espaco_pendente = !limpo.empty();
+            continue;
+        }
+        if (espaco_pendente) { limpo += ' '; espaco_pendente = false; }
+        limpo += c;
+    }
+    return limpo;
 }
 
 // ====================== registro de arquiteturas ===========================

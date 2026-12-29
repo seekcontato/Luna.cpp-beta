@@ -85,6 +85,33 @@ double logsumexp(const std::vector<float>& logits) {
 
 float gelu(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865475f)); }
 
+// Rejeição final de janela (depois do retry de temperatura): o
+// retry escolhe a melhor tentativa, mas "a melhor" de um áudio sem
+// fala continua sendo alucinação — sem este portão ela ia pro LLM
+// como se fosse a fala do usuário ("Queen size." na ligação).
+// Dois sinais combinados, nenhum sozinho apaga fala real:
+//  1. avg_logprob abaixo do limiar de qualidade E p_no_speech
+//     relevante (> 0,25): o modelo não acredita no que escreveu
+//     nem que havia fala.
+//  2. idioma forçado com prob. quase zero E avg_logprob ruim: o
+//     áudio não soa como o idioma forçado (música/ruído/outra
+//     língua) — medido: fala pt real a SNR -5 dB tem prob. pt
+//     0,84; "[música]" tem 0,03. Limiares em TranscribeOptions,
+//     ajustáveis no aparelho sem recompilar via ambiente.
+bool janela_rejeitada(const TranscribeOptions& opts, float language_prob,
+                      float avg_logprob, float no_speech_prob) {
+    if (avg_logprob < opts.logprob_threshold && no_speech_prob > 0.25f)
+        return true;
+    float min_lang = (float)env_double("LUNA_WHISPER_MIN_LANG_PROB",
+                                       opts.min_language_prob);
+    float rej_lp = (float)env_double("LUNA_WHISPER_REJEITA_LP",
+                                     opts.rejeicao_logprob);
+    if (!opts.language.empty() && min_lang > 0.0f &&
+        language_prob < min_lang && avg_logprob < rej_lp)
+        return true;
+    return false;
+}
+
 class WhisperBackend : public ITranscriptionBackend {
 public:
     const char* name() const override { return "whisper"; }
@@ -265,6 +292,7 @@ public:
         float avg_logprob = 0.0f;
         float compression_ratio = 0.0f;
         bool pulada_no_speech = false;
+        bool rejeitada = false;  // rejeição final pós-retry (ver transcribe)
         int tokens_gerados = 0;
         double decode_ms = 0.0;
     };
@@ -279,6 +307,14 @@ public:
             return false;
         out.language_prob = info.language_prob;
         out.no_speech_prob = info.no_speech_prob;
+        out.avg_logprob = info.avg_logprob;
+        if (!out.text.empty() && !info.pulada_no_speech &&
+            janela_rejeitada(opts, info.language_prob, info.avg_logprob,
+                             info.no_speech_prob)) {
+            out.text.clear();
+            out.segments.clear();
+            out.tokens.clear();
+        }
         return true;
     }
 
@@ -384,6 +420,33 @@ public:
             parcial = melhor;
             info = melhor_info;
             out.no_speech_prob = std::max(out.no_speech_prob, info.no_speech_prob);
+            if (info.tokens_gerados > 0 &&
+                (out.avg_logprob == 0.0f ||
+                 info.avg_logprob < out.avg_logprob))
+                out.avg_logprob = info.avg_logprob;
+            if (!parcial.text.empty()) {
+                // Portão final: nem a melhor tentativa passa se os
+                // sinais dizem não-fala. Texto vazio = sem_fala p/
+                // quem chama (ligação volta a ouvir, não responde
+                // alucinação). Métricas ficam no resultado/debug.
+                if (!info.pulada_no_speech &&
+                    janela_rejeitada(opts_janela, info.language_prob,
+                                     info.avg_logprob,
+                                     info.no_speech_prob)) {
+                    info.rejeitada = true;
+                    if (whisper_debug())
+                        std::fprintf(stderr,
+                            "[whisper] janela %.1fs REJEITADA como "
+                            "nao-fala: texto \"%s\", idioma %s (%.3f), "
+                            "avg_logprob %.3f, p_no_speech %.4f\n",
+                            ini / 16000.0, parcial.text.c_str(),
+                            info.language.c_str(), info.language_prob,
+                            info.avg_logprob, info.no_speech_prob);
+                    parcial.text.clear();
+                    parcial.segments.clear();
+                    parcial.tokens.clear();
+                }
+            }
             // Idioma detectado na 1a janela COM fala vale pras demais
             // (nao troca de idioma no meio do audio).
             if (opts_janela.language.empty() && !info.pulada_no_speech) {
@@ -424,6 +487,10 @@ private:
     std::unordered_map<std::string, Tensor> tensors_;
     std::vector<float> mel_filters_;       // [n_mels x 201]
     std::vector<std::string> vocab_;       // tokens base (bytes crus)
+    // Tokens de não-fala p/ suprimir no decode (peça com '[', ']',
+    // '【', '】', '♪' ou '♫'): sem isto o modelo escreve "[música]"
+    // em vez de calar — é o suppress_tokens=-1 do Whisper original.
+    std::vector<char> suprimir_token_;
 
     const Tensor* tensor(const std::string& nome) const {
         auto it = tensors_.find(nome);
@@ -492,6 +559,16 @@ private:
             }
             vocab_.emplace_back((const char*)data_.data() + o, (size_t)len);
             o += (size_t)len;
+        }
+        suprimir_token_.assign(vocab_.size(), 0);
+        for (size_t i = 0; i < vocab_.size(); ++i) {
+            const std::string& p = vocab_[i];
+            if (p.find_first_of("[]") != std::string::npos ||
+                p.find("\xE2\x99\xAA") != std::string::npos ||  // ♪
+                p.find("\xE2\x99\xAB") != std::string::npos ||  // ♫
+                p.find("\xE3\x80\x90") != std::string::npos ||  // 【
+                p.find("\xE3\x80\x91") != std::string::npos)    // 】
+                suprimir_token_[i] = 1;
         }
         // tensores até o fim do arquivo
         while (o < data_.size()) {
@@ -926,12 +1003,32 @@ private:
         if (max_tokens <= 0) { err = "max_tokens pequeno demais pro prompt"; return false; }
 
         // Prepara logits p/ escolha: suprime especiais (exceto EOT e
-        // timestamps pedidos) e bloqueia fechar 8-grama repetido.
+        // timestamps pedidos), tokens de não-fala (colchete/nota
+        // musical) e bloqueia fechar 8-grama repetido. Com
+        // timestamps: o 1o token é timestamp ou EOT (texto solto sem
+        // âncora de tempo é onde a alucinação começa), timestamp não
+        // volta no tempo nem passa da duração do áudio (+1 s).
         auto preparar = [&](std::vector<float>& lg,
                             const std::vector<int32_t>& gerados) {
             for (int t = eot + 1; t < hp_.n_vocab; ++t) {
                 if (opts.timestamps && t >= timestamp_begin) continue;
                 lg[t] = -1e30f;
+            }
+            if (opts.suprimir_nao_fala)
+                for (size_t t = 0; t < suprimir_token_.size(); ++t)
+                    if (suprimir_token_[t]) lg[t] = -1e30f;
+            if (opts.timestamps) {
+                int ultimo_ts = -1;
+                for (int32_t g : gerados)
+                    if (g >= timestamp_begin) ultimo_ts = g;
+                int ts_max = hp_.n_vocab - 1;
+                if (duracao_s > 0.0)
+                    ts_max = std::min(ts_max, timestamp_begin +
+                        (int)((duracao_s + 1.0) / 0.02));
+                for (int t = timestamp_begin; t < hp_.n_vocab; ++t)
+                    if (t < ultimo_ts || t > ts_max) lg[t] = -1e30f;
+                if (gerados.empty())
+                    for (int t = 0; t < eot; ++t) lg[t] = -1e30f;
             }
             if (gerados.size() >= 8) {
                 const int N = 8;
@@ -1118,8 +1215,25 @@ private:
             fechar_seg();
         }
         if (out.segments.empty() && !seg.text.empty()) fechar_seg();
-        for (auto& sg : out.segments) out.text += sg.text;
+        // Rede de segurança do texto: tag de não-fala que escapou da
+        // supressão de tokens ("(risos)", "[music]") sai aqui; fala
+        // real ao redor fica. Segmento que era só tag some.
+        if (opts.suprimir_nao_fala) {
+            std::vector<Segment> limpos;
+            for (auto& sg : out.segments) {
+                sg.text = filtrar_nao_fala(sg.text);
+                if (!sg.text.empty()) limpos.push_back(std::move(sg));
+            }
+            out.segments = std::move(limpos);
+        }
+        for (auto& sg : out.segments) {
+            if (!out.text.empty() && out.text.back() != ' ' &&
+                !sg.text.empty() && sg.text.front() != ' ')
+                out.text += ' ';
+            out.text += sg.text;
+        }
         info.avg_logprob = n_lp_total ? (float)(soma_lp_total / n_lp_total) : 0.0f;
+        out.avg_logprob = info.avg_logprob;
         info.compression_ratio = razao_compressao(out.text);
         for (auto& sg : out.segments)
             sg.compression_ratio = info.compression_ratio;

@@ -13,6 +13,7 @@
 #include "luna/visao_sinal.h"
 #include "luna/jogo_acoes.h"
 #include "luna/memoria_notas.h"
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <cstdio>
@@ -176,7 +177,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   </label>
   <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
   <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
-  <label><input id="ouvirInput" type="checkbox" checked> ouvir respostas</label>
+  <label><input id="ouvirInput" type="checkbox" checked onchange="if (!this.checked) pararFalaChat();"> ouvir respostas</label>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
   <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
   <button class="ghost" onclick="saveLast()">salvar &uacute;ltima</button>
@@ -446,6 +447,7 @@ async function saveLast() {
 }
 
 function stopGeneration() {
+  pararFalaChat(); // parar = parar de gerar E de falar
   if (abortCtrl) abortCtrl.abort();
 }
 
@@ -461,6 +463,7 @@ async function send(promptOverride, skipUserBubble) {
   const box = document.getElementById('prompt');
   const text = (promptOverride !== undefined ? promptOverride : box.value).trim();
   if (!text || generating) return;
+  pararFalaChat(); // mensagem nova interrompe a fala da resposta anterior
   if (promptOverride === undefined) box.value = '';
   lastUserPrompt = text;
   if (!skipUserBubble) addMsg('user', text);
@@ -490,6 +493,12 @@ async function send(promptOverride, skipUserBubble) {
   let accumulated = '';
   let gotToken = false;
   let aborted = false;
+  // "Ouvir respostas" em streaming: frase a frase DURANTE a geração
+  // (ver iniciarFalaChat). Sem AudioContext, cai no falarResposta
+  // antigo no 'done' — nunca os dois (não refala a resposta).
+  const ouvir = document.getElementById('ouvirInput').checked;
+  const falaGen = ouvir ? iniciarFalaChat() : null;
+  let restoFala = '';
 
   try {
     const resp = await fetchApi('/api/generate', {
@@ -527,6 +536,8 @@ async function send(promptOverride, skipUserBubble) {
         if (ev.type === 'token') {
           if (!gotToken) { gotToken = true; body.innerHTML = ''; }
           accumulated += ev.text;
+          if (falaGen !== null)
+            restoFala = alimentarFalaChat(falaGen, restoFala + ev.text, false);
           body.textContent = accumulated;  // durante o stream: texto puro
           statSpan.textContent = ev.n + ' tok | último: ' + ev.dt_ms.toFixed(0) + 'ms | ' + ev.tok_per_s.toFixed(1) + ' tok/s';
           aiDiv.scrollIntoView({block: 'nearest'});
@@ -557,14 +568,25 @@ async function send(promptOverride, skipUserBubble) {
           copyBtn.onclick = () => copyText(aiDiv.dataset.raw, copyBtn);
           actions.appendChild(copyBtn);
           aiDiv.appendChild(actions);
-          if (document.getElementById('ouvirInput').checked) falarResposta(ev.text);
+          if (falaGen !== null) {
+            // Só o resto que ainda não foi falado — o 'done' NÃO
+            // refala a resposta inteira (era o atraso de 3-5s).
+            let resto = restoFala;
+            if (ev.text && ev.text.length > accumulated.length)
+              resto += ev.text.slice(accumulated.length);
+            alimentarFalaChat(falaGen, resto, true);
+          } else if (ouvir) {
+            falarResposta(ev.text); // fallback sem AudioContext
+          }
         } else if (ev.error) {
+          pararFalaChat();
           body.textContent = '[erro] ' + ev.error;
           statSpan.textContent = '';
         }
       }
     }
   } catch (e) {
+    pararFalaChat(); // abort/erro de rede: não segue falando sozinho
     aborted = (e && e.name === 'AbortError');
     if (aborted) {
       statSpan.textContent = accumulated ? '(interrompido)' : '(interrompido antes do primeiro token)';
@@ -687,6 +709,114 @@ async function falarResposta(texto) {
     audioTocando = new Audio(URL.createObjectURL(blob));
     audioTocando.play().catch(e => showStatus('nao consegui tocar: ' + e, true));
   } catch (e) { showStatus('erro de rede na voz: ' + e, true); }
+}
+
+// ---- "ouvir respostas" em streaming (chat de texto) ----
+// Antes era só falarResposta(ev.text) no 'done': texto inteiro num
+// POST só, áudio começando segundos DEPOIS da resposta completa
+// (medido no moto g05: 3-5s). Agora reusa o divisor de frases e a
+// fila gapless da ligação (LunaLigacaoPuro, definido abaixo nesta
+// mesma página): cada frase/cláusula completa durante a geração vai
+// pro Piper e toca enquanto a próxima sintetiza e o LLM segue
+// gerando. Pedidos serializados por cadeia de promessas (ordem das
+// frases; o mutex do servidor não garante ordem de aquisição).
+let falaCtx = null, falaFila = null, falaGeracao = 0;
+let falaCadeia = Promise.resolve(), falaCaracteres = 0, falaAvisou = false;
+// min/max menores que os da ligação (14/320): trecho curto sintetiza
+// rápido e a fila anda; clausula* corta em , ; : quando o buffer já
+// tem 64+ caracteres sem fim de frase, pra 1ª fala não esperar a
+// frase inteira a ~5 tok/s.
+const FALA_OPCOES_CHAT = {min: 14, max: 150, clausulaMin: 34, clausulaApos: 64};
+const FALA_MAX_CARACTERES = 1600; // teto falado por resposta
+
+function iniciarFalaChat() {
+  const puro = window.LunaLigacaoPuro;
+  if (!puro || !(window.AudioContext || window.webkitAudioContext)) return null;
+  try {
+    if (!falaCtx) {
+      falaCtx = new (window.AudioContext || window.webkitAudioContext)();
+      falaFila = new puro.FilaFala({agora: () => falaCtx.currentTime});
+    }
+    // send() nasce de gesto (clique/Enter): resume aqui destrava o
+    // autoplay. Se ficar suspenso, decode/enfileirar ainda funcionam
+    // e o som sai quando o contexto acordar.
+    if (falaCtx.state === 'suspended') falaCtx.resume().catch(() => {});
+  } catch (e) { return null; }
+  falaGeracao++;
+  falaCaracteres = 0;
+  falaAvisou = false;
+  falaCadeia = Promise.resolve();
+  return falaGeracao;
+}
+
+function pararFalaChat() {
+  falaGeracao++; // invalida fetch/decode atrasados
+  falaCadeia = Promise.resolve();
+  if (falaFila) falaFila.pararTudo();
+  if (audioTocando) { audioTocando.pause(); audioTocando = null; }
+}
+
+// Alimenta o divisor com o buffer acumulado; devolve o resto que
+// ainda não virou frase. final=true despeja o resto no 'done'.
+function alimentarFalaChat(gen, buffer, final) {
+  const puro = window.LunaLigacaoPuro;
+  if (!puro || gen !== falaGeracao) return '';
+  const ex = puro.extrairFrases(buffer, final, FALA_OPCOES_CHAT);
+  ex.frases.forEach(f => pedirFalaChat(f, gen));
+  return ex.resto;
+}
+
+function pedirFalaChat(frase, gen) {
+  const limpo = window.LunaLigacaoPuro.limparParaFala(frase);
+  if (!limpo || gen !== falaGeracao) return;
+  if (falaCaracteres >= FALA_MAX_CARACTERES) return;
+  const primeira = falaCaracteres === 0;
+  falaCaracteres += limpo.length;
+  falaCadeia = falaCadeia.then(async () => {
+    if (gen !== falaGeracao) return;
+    if (!document.getElementById('ouvirInput').checked) return;
+    const r = await fetchApi('/api/voz/falar', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({texto: limpo.slice(0, 600)})
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      if (!falaAvisou) { falaAvisou = true; showStatus('voz: ' + (d.error || r.status), true); }
+      return;
+    }
+    const rota = r.headers.get('X-Luna-Rota') || '';
+    if (rota.indexOf('formante') >= 0 && !falaAvisou) {
+      falaAvisou = true;
+      showStatus('voz formante (robo): Piper nao achado/compilado neste build');
+    }
+    const bytes = await r.arrayBuffer();
+    if (gen !== falaGeracao || !falaCtx) return;
+    const buffer = await falaCtx.decodeAudioData(bytes);
+    if (gen !== falaGeracao) return;
+    falaFila.enfileirar({
+      duracaoSeg: buffer.duration,
+      // Respiro entre trechos colados (o Piper já alonga o fim da
+      // frase; 0,22s evita a sensação de corrida/travada). Se a
+      // síntese atrasou e já há buraco, a fila não soma pausa.
+      pausaAntesSeg: primeira ? 0 : 0.22,
+      tocar: (quando, aoTerminar) => {
+        const fonte = falaCtx.createBufferSource();
+        fonte.buffer = buffer;
+        fonte.connect(falaCtx.destination);
+        fonte.onended = aoTerminar;
+        fonte.start(quando);
+        return {parar: () => {
+          fonte.onended = null;
+          try { fonte.stop(); } catch (e) {}
+        }};
+      }
+    }, falaFila.geracao);
+  }).catch(e => {
+    if (gen === falaGeracao && !falaAvisou) {
+      falaAvisou = true;
+      showStatus('erro de rede na voz: ' + e, true);
+    }
+  });
 }
 
 
@@ -873,11 +1003,19 @@ async function enviarFrameVisao() {
   // Frase curta demais ("Oi.") espera a próxima pra não picar o Piper
   // em pedidos minúsculos — a menos que seja o fim (final=true).
   // Não corta decimal (3.14) nem reticências no meio.
-  function extrairFrases(buffer, final) {
+  // opcoes (chat de texto; ligação usa o padrão): {min, max,
+  // clausulaMin, clausulaApos} — com clausulaApos > 0, buffer sem fim
+  // de frase mas já com clausulaApos+ caracteres corta na última
+  // cláusula (, ; :) depois de clausulaMin, pra primeira fala não
+  // esperar a frase inteira num aparelho a ~5 tok/s.
+  function extrairFrases(buffer, final, opcoes) {
     const frases = [];
     let resto = buffer;
-    const MIN = 14;   // caracteres mínimos pra valer um pedido de TTS
-    const MAX = 320;  // acima disso corta na vírgula/espaço mais perto
+    const o = opcoes || {};
+    const MIN = o.min || 14;   // caracteres mínimos pra valer um pedido de TTS
+    const MAX = o.max || 320;  // acima disso corta na vírgula/espaço mais perto
+    const CLAUSULA_MIN = o.clausulaMin || 0;
+    const CLAUSULA_APOS = o.clausulaApos || 0;
     function acharCorte(desde) {
       for (let i = desde; i < resto.length; i++) {
         const c = resto[i];
@@ -900,6 +1038,26 @@ async function enviarFrameVisao() {
         const proximo = acharCorte(corte);
         if (proximo < 0) { corte = -1; break; }
         corte = proximo;
+      }
+      if (corte > MAX) {
+        // Frase gigante já fechada: corta antes, em cláusula/espaço,
+        // senão um pedido só de TTS trava a fila inteira.
+        const janela = resto.slice(0, MAX);
+        const c = Math.max(janela.lastIndexOf(', '), janela.lastIndexOf('; '),
+                           janela.lastIndexOf(': '), janela.lastIndexOf(' '));
+        if (c > 40) corte = c + 1;
+      }
+      if (corte < 0 && CLAUSULA_APOS && resto.length >= CLAUSULA_APOS) {
+        // Sem fim de frase ainda: última cláusula (, ; :) seguida de
+        // espaço depois do mínimo. Decimal/vírgula de número ("3,14")
+        // e hora ("14:30") não cortam (não têm espaço depois).
+        let c = -1;
+        for (let i = CLAUSULA_MIN; i < resto.length; i++) {
+          const ch = resto[i];
+          if ((ch === ',' || ch === ';' || ch === ':') &&
+              /\s/.test(resto[i + 1] || '')) c = i;
+        }
+        if (c > 0) corte = c + 1;
       }
       if (corte < 0 && resto.length > MAX) {
         const janela = resto.slice(0, MAX);
@@ -1046,7 +1204,11 @@ async function enviarFrameVisao() {
   }
   FilaFala.prototype.enfileirar = function (item, geracao) {
     if (geracao !== undefined && geracao !== this.geracao) return false;
-    const inicio = Math.max(this.agora() + 0.03, this.proximoInicio);
+    // pausaAntesSeg (opcional): respiro entre trechos colados. Só
+    // conta se já há algo tocando/agendado — se a síntese atrasou e
+    // a fila esvaziou, não soma pausa em cima do buraco.
+    const pausa = (this.ativos.length && item.pausaAntesSeg) ? item.pausaAntesSeg : 0;
+    const inicio = Math.max(this.agora() + 0.03, this.proximoInicio + pausa);
     this.proximoInicio = inicio + item.duracaoSeg;
     const self = this;
     let handle = null;
@@ -3166,7 +3328,10 @@ static void handle_voz_transcrever(const HttpRequest& req, sock_t fd,
                   "{\"ok\":true,\"parcial\":" +
                   std::string(parcial ? "true" : "false") +
                   ",\"texto\":\"" + json_escape(r.text) +
-                  "\",\"idioma\":\"" + json_escape(r.language) + "\"}");
+                  "\",\"idioma\":\"" + json_escape(r.language) +
+                  "\",\"idioma_prob\":" + std::to_string(r.language_prob) +
+                  ",\"no_speech_prob\":" + std::to_string(r.no_speech_prob) +
+                  ",\"avg_logprob\":" + std::to_string(r.avg_logprob) + "}");
 }
 
 static std::string wav_bytes(const tts::AudioFala& audio) {
@@ -3188,10 +3353,20 @@ static std::string wav_bytes(const tts::AudioFala& audio) {
     return out;
 }
 
+// Velocidade padrao da fala no serve, num lugar so (chat, ligacao e
+// sessao passam por aqui). Ninguem passava velocidade: valia 1.0 e o
+// length_scale do json da voz (faber: 1.0) — medido na VM com o
+// faber-medium, 209 caracteres/40 palavras em 12,4s = ~193
+// palavras/min, rapido demais (Sergio, moto g05). 0.8 => 14,3s,
+// ~168 palavras/min; 0.85 => ~175, 0.75 => ~160. Ajuste fino e' so
+// esta constante. (O formante de fallback tambem fala a 0.8.)
+static constexpr float kVelocidadeFalaPadrao = 0.8f;
+
 // Sintetiza com o Piper em cache (ou formante rotulado). Serializado:
 // o motor de TTS nao e thread-safe p/ chamadas concorrentes.
 static bool sintetizar_texto(const std::string& texto, tts::AudioFala& audio,
-                             std::string& rota, std::string& erro) {
+                             std::string& rota, std::string& erro,
+                             float velocidade = kVelocidadeFalaPadrao) {
     std::lock_guard<std::mutex> lock(g_tts_mutex);
     if (!g_tts) {
         auto criado = tts::criar_sintetizador(
@@ -3202,7 +3377,9 @@ static bool sintetizar_texto(const std::string& texto, tts::AudioFala& audio,
         g_tts_rota = criado.rota;
     }
     rota = g_tts_rota;
-    audio = g_tts->sintetizar(texto, tts::OpcoesFala{});
+    tts::OpcoesFala opcoes;
+    opcoes.velocidade = velocidade;
+    audio = g_tts->sintetizar(texto, opcoes);
     if (audio.amostras.empty()) { erro = "TTS nao gerou audio"; return false; }
     return true;
 }
@@ -3214,10 +3391,25 @@ static void handle_voz_falar(const HttpRequest& req, sock_t fd) {
                       "{\"error\":\"campo 'texto' obrigatorio\"}");
         return;
     }
-    if (texto.size() > 1200) texto.resize(1200);
+    if (texto.size() > 1200) {
+        texto.resize(1200);
+        // Nao corta caractere UTF-8 no meio.
+        while (!texto.empty() &&
+               (static_cast<unsigned char>(texto.back()) & 0xC0) == 0x80)
+            texto.pop_back();
+        if (!texto.empty() &&
+            (static_cast<unsigned char>(texto.back()) & 0xC0) == 0xC0)
+            texto.pop_back();
+    }
+    // Velocidade opcional por pedido (1.0 = length_scale da voz);
+    // sem o campo vale kVelocidadeFalaPadrao.
+    double velocidade = kVelocidadeFalaPadrao;
+    if (json::get_number(req.body, "velocidade", velocidade))
+        velocidade = std::min(1.4, std::max(0.6, velocidade));
     tts::AudioFala audio;
     std::string rota, erro;
-    if (!sintetizar_texto(texto, audio, rota, erro)) {
+    if (!sintetizar_texto(texto, audio, rota, erro,
+                          static_cast<float>(velocidade))) {
         send_response(fd, 503, "Service Unavailable", "application/json",
                       "{\"error\":\"" + json_escape(erro) + "\"}");
         return;
@@ -3932,6 +4124,27 @@ int run_http_server(const ServeOptions& opts) {
                 "trafegam em claro; nunca faca port-forward p/ internet, use tunel.\n");
     }
     std::fprintf(stderr, "Ctrl+C pra parar.\n\n");
+
+    // Aquecimento do Piper: a sessao ONNX (63 MB) so era criada no
+    // 1o /api/voz/falar, somando segundos ao 1o audio. Sintetiza um
+    // "Oi." descartavel em thread separada ja na subida (serve ocioso
+    // nesse instante); se a pessoa gerar na hora, o mutex serializa
+    // e o aquecimento termina antes da 1a frase dela.
+    if (!g_opts.modelo_tts.empty()) {
+        std::thread([] {
+            auto t0 = std::chrono::steady_clock::now();
+            tts::AudioFala audio;
+            std::string rota, erro;
+            bool ok = sintetizar_texto("Oi.", audio, rota, erro);
+            long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+            std::fprintf(stderr, "[serve] piper aquecido em %lld ms (rota %s%s)\n",
+                         ms, rota.c_str(), ok ? "" : ", falhou: ");
+            if (!ok) std::fprintf(stderr, "[serve] aquecimento TTS: %s\n",
+                                  erro.c_str());
+        }).detach();
+    }
 
     while (true) {
         sockaddr_in cli{};
