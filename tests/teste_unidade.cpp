@@ -3054,7 +3054,7 @@ private:
 // os especiais do Qwen3. O merge "z z" existe só para não cair no
 // modo por caractere (que não tem token único para <|im_end|>);
 // "zz" está no vocab, então nenhum merge produz token fora do vocab.
-static Tokenizer tokenizer_roteiro() {
+static Tokenizer tokenizer_roteiro(bool marcadores_visao = true) {
     std::vector<std::string> tokens;
     for (int c = 33; c <= 126; ++c) tokens.push_back(std::string(1, (char)c));
     // Espaço no BPE byte-level: o byte 32 vira U+0120 ("Ġ") na
@@ -3068,6 +3068,22 @@ static Tokenizer tokenizer_roteiro() {
     tokens.push_back("<|im_end|>");
     tokens.push_back("<|image_start|>");
     tokens.push_back("<|image_end|>");
+    // Marcadores por familia (template_visual.h) + headers/[INST]:
+    // com marcadores_visao=false o vocab fica sem vision_start/end
+    // e <|image|>, p/ testar a recusa por marcador ausente.
+    if (marcadores_visao) {
+        tokens.push_back("<|vision_start|>");
+        tokens.push_back("<|vision_end|>");
+        tokens.push_back("<|image|>");
+    }
+    tokens.push_back("<|begin_of_text|>");
+    tokens.push_back("<|start_header_id|>");
+    tokens.push_back("<|end_header_id|>");
+    tokens.push_back("<|eot_id|>");
+    tokens.push_back("<s>");
+    tokens.push_back("</s>");
+    tokens.push_back("[INST]");
+    tokens.push_back("[/INST]");
     tokens.push_back("<|endoftext|>");
     Tokenizer tok;
     int32_t eos = (int32_t)tokens.size() - 1;  // <|endoftext|>
@@ -3608,6 +3624,150 @@ static void teste_visao_contexto() {
         CHECA(lfm2_janela_por_ram(1024, 4096, kv) == 1024);
         CHECA(lfm2_janela_por_ram(0, 0, kv) == 2048);
         CHECA(lfm2_janela_por_ram(32768, 4096, 1ull << 22) == 512);
+    }
+    unsetenv("LUNA_SYS_PROMPT");
+}
+
+// ----------------------------------------------------------------------------
+// Template visual por familia no engine (frente projetor global):
+// a MESMA imagem pendente entra com os marcadores da familia do
+// modelo — Qwen vision_start/end, Llama 3 <|image|>, [INST]/plain
+// crus rotulados — e familia desconhecida ou marcador fora do
+// vocab vira recusa honesta, sem injetar. tokens_seen guarda -1
+// nas posicoes de embedding: a ordem marcador/-1/marcador e a prova.
+static void teste_template_visual_engine() {
+    Tokenizer tok = tokenizer_roteiro();
+    setenv("LUNA_SYS_PROMPT", "sys", 1);
+    auto imagem4 = []() {
+        SinalVisualPendente v;
+        v.ativo = true;
+        v.hidden = 8;
+        v.emb.assign((size_t)4 * 8, 0.5f);
+        v.view_tokens = {4};
+        v.view_row = {0}; v.view_col = {0}; v.view_thumb = {1};
+        v.fonte = "tela";
+        v.rota = "visao:teste(template)";
+        return v;
+    };
+    auto estado = [&](const Tokenizer& tk, const char* arch,
+                      const char* tmpl, BackendRoteiro** bp) {
+        std::vector<int32_t> roteiro;
+        for (int k = 0; k < 4; ++k) {
+            auto p = tk.encode("resposta");
+            roteiro.insert(roteiro.end(), p.begin(), p.end());
+            roteiro.push_back(tk.eos_id());
+        }
+        ChatState S;
+        auto b = std::make_unique<BackendRoteiro>(tk, roteiro, 4096, tmpl);
+        b->com_visao = true;
+        *bp = b.get();
+        S.backend = std::move(b);
+        S.identity = ModelIdentity{"modelo-teste", "m.gguf", arch,
+                                   "Q4_K_M", "0.5B", 0, 32768, 4096, 0};
+        S.ctx_budget = 2048;
+        S.max_tokens = 50;
+        S.sampling.temperature = 0.f;
+        S.visual_pendente = imagem4();
+        return S;
+    };
+    auto pos_de = [](const ChatState& S, int32_t id) {
+        for (size_t i = 0; i < S.tokens_seen.size(); ++i)
+            if (S.tokens_seen[i] == id) return (int)i;
+        return -1;
+    };
+    auto n_emb = [](const ChatState& S) {
+        int n = 0;
+        for (int32_t t : S.tokens_seen) if (t == -1) ++n;
+        return n;
+    };
+    // Subsequencia de ids depois da posicao `desde` (o fechamento do
+    // turno; primeira ocorrencia nao serve: o system llama3 ja tem
+    // <|eot_id|> e o [/INST] neste BPE falso codifica em caracteres).
+    auto seq_depois = [](const ChatState& S, int desde,
+                         const std::vector<int32_t>& seq) {
+        if (seq.empty()) return false;
+        for (size_t i = (size_t)std::max(0, desde);
+             i + seq.size() <= S.tokens_seen.size(); ++i) {
+            bool igual = true;
+            for (size_t j = 0; j < seq.size(); ++j)
+                if (S.tokens_seen[i + j] != seq[j]) igual = false;
+            if (igual) return true;
+        }
+        return false;
+    };
+
+    // 1) Qwen ChatML: vision_start antes, vision_end depois.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(tok, "qwen2", "chatml", &bp);
+        CHECA(chat_reply(S, "o que ve?", false, false) == "resposta");
+        CHECA(bp->embd_recebidos == 4 && n_emb(S) == 4);
+        int a = pos_de(S, tok.id_of("<|vision_start|>"));
+        int e = pos_de(S, -1);
+        int z = pos_de(S, tok.id_of("<|vision_end|>"));
+        CHECA(a >= 0 && e > a && z > e + 3);
+        CHECA(pos_de(S, tok.id_of("<|image_start|>")) < 0);
+        CHECA(S.visual_rota.find("template=qwen-chatml") !=
+              std::string::npos);
+    }
+    // 2) Llama 3: <|image|> antes dos embeddings, headers no turno.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(tok, "llama", "llama3", &bp);
+        CHECA(chat_reply(S, "o que ve?", false, false) == "resposta");
+        CHECA(bp->embd_recebidos == 4 && n_emb(S) == 4);
+        int a = pos_de(S, tok.id_of("<|image|>"));
+        CHECA(a >= 0 && pos_de(S, -1) == a + 1);
+        CHECA(seq_depois(S, a, tok.encode(
+            "o que ve?<|eot_id|><|start_header_id|>assistant"
+            "<|end_header_id|>\n\n")));
+        CHECA(S.visual_rota.find("template=llama3-image") !=
+              std::string::npos);
+    }
+    // 3) [INST] primeiro turno: cru dentro da instrucao aberta.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(tok, "llama", "inst", &bp);
+        CHECA(chat_reply(S, "o que ve?", false, false) == "resposta");
+        CHECA(bp->embd_recebidos == 4 && n_emb(S) == 4);
+        CHECA(seq_depois(S, pos_de(S, -1),
+                         tok.encode("o que ve? [/INST]")));
+        CHECA(S.visual_rota.find("template=inst(cru,sem-marcador)") !=
+              std::string::npos);
+    }
+    // 4) Plain: cru no texto, rotulado como cru.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(tok, "llama", "plain", &bp);
+        CHECA(chat_reply(S, "o que ve?", false, false) == "resposta");
+        CHECA(bp->embd_recebidos == 4 && n_emb(S) == 4);
+        CHECA(S.visual_rota.find("template=plain-cru(cru,sem-marcador)") !=
+              std::string::npos);
+    }
+    // 5) Familia desconhecida: recusa, nao injeta, nao gera cego.
+    {
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(tok, "gemma3", "chatml", &bp);
+        std::string r = chat_reply(S, "o que ve?", false, false);
+        CHECA(r.find("Não consegui ver a imagem") != std::string::npos);
+        CHECA(bp->embd_recebidos == 0 && n_emb(S) == 0);
+        CHECA(S.visual_nota.find("sem template visual conhecido") !=
+              std::string::npos);
+        CHECA(S.visual_rota.empty());
+    }
+    // 6) Qwen sem vision_start no vocab: recusa nomeando o
+    //    marcador (nada de cru silencioso como formato oficial).
+    {
+        Tokenizer sem = tokenizer_roteiro(false);
+        BackendRoteiro* bp = nullptr;
+        ChatState S = estado(sem, "qwen2", "chatml", &bp);
+        std::string r = chat_reply(S, "o que ve?", false, false);
+        CHECA(r.find("Não consegui ver a imagem") != std::string::npos);
+        CHECA(bp->embd_recebidos == 0);
+        CHECA(S.visual_nota.find("<|vision_start|>") !=
+              std::string::npos);
+        CHECA(S.visual_nota.find("nao existe no vocab") !=
+              std::string::npos);
     }
     unsetenv("LUNA_SYS_PROMPT");
 }
@@ -5226,6 +5386,7 @@ int main() {
     teste_sinal_memoria_papel();
     teste_ramificacoes();
     teste_visao_contexto();
+    teste_template_visual_engine();
     teste_httpserver();
     teste_agente();
     teste_api_openai_e_serve();

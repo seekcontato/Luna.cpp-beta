@@ -145,6 +145,11 @@ void Tokenizer::build_specials() {
         // <|image_end|> cercam a imagem; <|img_thumbnail|> marca o
         // thumbnail e <|img_row_R_col_C|> cada tile do tiling.
         "<image>", "<|image_start|>", "<|image_end|>", "<|img_thumbnail|>",
+        // Marcadores de visao por familia (template_visual.h): Qwen-VL
+        // cerca os embeddings com vision_start/end (image_pad e a
+        // posicao textual deles); Llama 3.2 Vision usa <|image|>.
+        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+        "<|image|>",
     };
     // <|img_row_R_col_C|> para R,C em 1..10 (grade máxima 10 tiles).
     for (int r = 1; r <= 10; ++r)

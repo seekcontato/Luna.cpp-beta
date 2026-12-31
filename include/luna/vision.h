@@ -132,15 +132,30 @@ std::vector<float> pixel_unshuffle(const std::vector<float>& tokens,
 
 class VisionEncoder {
 public:
-    // Carrega o encoder+projetor de um mmproj já validado (load_mmproj).
-    // Só o tipo de projetor "lfm2" é suportado (SigLIP2 + MLP GELU).
-    // `g` precisa continuar vivo enquanto o encoder existir (os tensores
-    // apontam para o mmap do arquivo).
+    // Carrega SO a torre SigLIP2 (tensores v.*), sem projetor: serve
+    // para o arquivo proprio luna-encoder (load_encoder_visual) e
+    // tambem para um mmproj quando so as features cruas interessam.
+    // Depois dela, tem_projetor() == false, llm_hidden() == 0 e
+    // encode() recusa apontando encode_cru(). So a torre do tipo
+    // "lfm2" e suportada. `g` precisa continuar vivo enquanto o
+    // encoder existir (os tensores apontam para o mmap do arquivo).
+    bool load_torre(GgufFile& g, const MmprojInfo& info, std::string& err);
+
+    // Carrega o encoder+projetor de um mmproj já validado (load_mmproj):
+    // e load_torre() + os tensores mm.* (mm.input_norm opcional,
+    // mm.1/mm.2 obrigatorios). Só o tipo de projetor "lfm2" é suportado
+    // (SigLIP2 + MLP GELU). `g` precisa continuar vivo enquanto o
+    // encoder existir (os tensores apontam para o mmap do arquivo).
     bool load(GgufFile& g, const MmprojInfo& info, std::string& err);
+
+    // true quando ha projetor mm.* carregado (load() completo). Com
+    // load_torre() e false: a saida e feature crua p/ outro projetor.
+    bool tem_projetor() const { return mm1_ != nullptr && mm2_ != nullptr; }
 
     // Codifica uma imagem já pré-processada (preprocess_image) em
     // embeddings do LLM: `out_tokens` sai com [n_tokens * llm_hidden],
-    // n_tokens = (w/patch/scale) * (h/patch/scale).
+    // n_tokens = (w/patch/scale) * (h/patch/scale). Sem projetor
+    // (load_torre) recusa: use encode_cru() + um projetor externo.
     bool encode(const std::vector<float>& norm_img, int w, int h,
                 std::vector<float>& out_tokens, std::string& err);
     // Features cruas pos pixel-unshuffle [n_tok, feature_dim()], sem o

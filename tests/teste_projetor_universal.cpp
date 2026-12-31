@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <random>
 using namespace luna;
 
@@ -112,6 +113,10 @@ int main() {
               "ridge dual aprende e promove com validacao");
 
         // 5) arquivo .lproj: roundtrip exato + corrupção recusada
+        // (a pasta precisa existir: sem ela salvar falha e o fopen
+        // abaixo devolvia NULL -> segfault no fseek)
+        std::error_code ec_dir;
+        std::filesystem::create_directories("/tmp/luna-projetor-frente3", ec_dir);
         ok = pr.salvar("/tmp/luna-projetor-frente3/teste.lproj", err);
         ProjetorUniversal pr2;
         ok = ok && pr2.carregar("/tmp/luna-projetor-frente3/teste.lproj", err);
@@ -126,7 +131,8 @@ int main() {
         check(ok && maxd == 0.f, "salvar/carregar .lproj exato");
         // corrompe 1 byte
         FILE* f = std::fopen("/tmp/luna-projetor-frente3/teste.lproj", "r+b");
-        std::fseek(f, 100, SEEK_SET); std::fputc(0xFF, f); std::fclose(f);
+        check(f != nullptr, "abre .lproj p/ corromper (sem segfault se faltar)");
+        if (f) { std::fseek(f, 100, SEEK_SET); std::fputc(0xFF, f); std::fclose(f); }
         ProjetorUniversal pr3;
         check(!pr3.carregar("/tmp/luna-projetor-frente3/teste.lproj", err),
               "CRC detecta corrupcao e recusa");

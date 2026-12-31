@@ -34,6 +34,17 @@ struct ServeOptions {
     // do sinal; sem mmproj/modelo VL, /api/visao/sinal recusa com o
     // motivo (nunca finge que viu). Ver docs/VISAO-PLUGINS.md.
     std::string modelo_mmproj;
+    // Rota do projetor visual (--projetor auto|mmproj|universal|
+    // desligado): auto prefere mmproj nativo compativel, senao o
+    // projetor universal da Luna (.lproj treinado) sobre encode_cru;
+    // desligado recusa o sinal sempre. modelo_lproj = --lproj
+    // explicito; modelo_encoder = --encoder-visao/--encoder
+    // (luna-encoder proprio; sem suporte neste build, cai no mmproj
+    // portador rotulado). Vazios = descoberta automatica
+    // *mmproj*.gguf/*.lproj nas pastas de modelo (ambiguo nao chuta).
+    std::string projetor = "auto";
+    std::string modelo_lproj;
+    std::string modelo_encoder;
     // Comandos de jogo: OPT-IN, desligado por padrao. Ligado, acoes
     // propostas ficam aguardando aprovacao do usuario e mesmo
     // aprovadas so sao REGISTRADAS (nada executa toque/tecla nesta

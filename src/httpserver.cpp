@@ -3113,41 +3113,43 @@ static bool visao_ok(const HttpRequest& req, sock_t fd, bool escrita,
     return true;
 }
 
-// mmproj: flag --mmproj manda; sem flag, procura nas pastas de
-// modelo um *mmproj*.gguf. Com varios, prefere o que compartilha o
-// tamanho no nome com o modelo carregado (450m/1.6b...); a
-// compatibilidade de verdade e conferida em codificar_frame.
-static std::string achar_mmproj() {
-    if (!g_opts.modelo_mmproj.empty()) return g_opts.modelo_mmproj;
-    std::vector<std::string> cands;
-    for (const auto& m : discover_models(g_models_dir)) {
-        std::string nome = m.filename;
-        for (auto& c : nome) c = (char)std::tolower((unsigned char)c);
-        if (nome.find("mmproj") != std::string::npos) cands.push_back(m.path);
-    }
-    if (cands.empty()) return "";
-    if (cands.size() == 1) return cands[0];
-    std::string modelo = modelo_carregado_id();
-    for (auto& c : modelo) c = (char)std::tolower((unsigned char)c);
-    for (const char* tok : {"450m", "1.6b", "1.2b", "0.8b", "2b", "4b"}) {
-        if (modelo.find(tok) == std::string::npos) continue;
-        for (const auto& c : cands) {
-            std::string baixo = c;
-            for (auto& ch : baixo) ch = (char)std::tolower((unsigned char)ch);
-            if (baixo.find(tok) != std::string::npos) return c;
-        }
-    }
-    return "";  // ambiguo: --mmproj decide, nao chute
+// Rota do projetor visual (--projetor auto|mmproj|universal|
+// desligado): flags explicitas mandam; sem flag, descoberta
+// automatica *mmproj*.gguf/*.lproj na pasta de modelos e na pasta
+// do modelo carregado (ambiguo nao chuta — ver visao_sinal.h).
+// A decisao vem do cache global: status, 503 do sinal e
+// codificacao do turno enxergam a mesma rota.
+static visao::ConfigProjetor config_projetor() {
+    visao::ConfigProjetor cfg;
+    visao::parse_modo_projetor(g_opts.projetor, cfg.modo);
+    cfg.mmproj_path = g_opts.modelo_mmproj;
+    cfg.mmproj_explicito = !g_opts.modelo_mmproj.empty();
+    cfg.lproj_path = g_opts.modelo_lproj;
+    cfg.lproj_explicito = !g_opts.modelo_lproj.empty();
+    cfg.encoder_path = g_opts.modelo_encoder;
+    cfg.encoder_explicito = !g_opts.modelo_encoder.empty();
+    std::vector<std::string> pastas;
+    if (!g_models_dir.empty()) pastas.push_back(g_models_dir);
+    std::string modelo = g_state.model_path;
+    size_t barra = modelo.find_last_of('/');
+    if (barra != std::string::npos && barra > 0)
+        pastas.push_back(modelo.substr(0, barra));
+    if (pastas.empty())
+        for (const auto& d : default_model_dirs()) pastas.push_back(d);
+    visao::descobrir_candidatos(pastas, cfg);
+    return cfg;
 }
 
 static void handle_visao_status(const HttpRequest& req, sock_t fd) {
     (void)req;
-    std::string mmproj, motivo;
+    visao::DecisaoProjetor decisao;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        mmproj = achar_mmproj();
-        motivo = visao::motivo_sem_visao(g_state, mmproj);
+        decisao = visao::avaliar_projetor_cache(g_state,
+                                                config_projetor());
     }
+    const std::string& mmproj = decisao.mmproj_path;
+    const std::string& motivo = decisao.motivo;
     visao::FrameSinal f;
     {
         std::lock_guard<std::mutex> lock(g_visao_mutex);
@@ -3157,7 +3159,14 @@ static void handle_visao_status(const HttpRequest& req, sock_t fd) {
         std::string(motivo.empty() ? "true" : "false") +
         ",\"motivo\":\"" + json_escape(motivo) + "\"" +
         ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
-        ",\"rota\":\"visao:siglip2+lfm2(mmproj)\"" +
+        ",\"projetor\":\"" +
+        std::string(visao::nome_modo_projetor(decisao.modo)) + "\"" +
+        ",\"efetivo\":\"" + json_escape(decisao.efetivo) + "\"" +
+        ",\"lproj\":\"" + json_escape(decisao.lproj_path) + "\"" +
+        ",\"encoder\":\"" + json_escape(decisao.encoder_path) + "\"" +
+        ",\"encoder_id\":\"" + json_escape(decisao.encoder_id) + "\"" +
+        ",\"modelo_id\":\"" + json_escape(decisao.modelo_id) + "\"" +
+        ",\"rota\":\"" + json_escape(decisao.rota) + "\"" +
         ",\"sinal_pendente\":" + std::string(f.vazio() ? "false" : "true");
     if (!f.vazio())
         body += ",\"fonte\":\"" + json_escape(f.fonte) +
@@ -3245,15 +3254,21 @@ static void handle_visao_sinal(const HttpRequest& req, sock_t fd) {
 
     // Sem visao pronta, recusa JA com o motivo: guardar frame que
     // nunca vai ser visto so criaria ilusao de que o modelo enxerga.
+    visao::DecisaoProjetor decisao;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        std::string motivo =
-            visao::motivo_sem_visao(g_state, achar_mmproj());
-        if (!motivo.empty()) {
+        decisao = visao::avaliar_projetor_cache(g_state,
+                                                config_projetor());
+        if (!decisao.pronta) {
             send_response(fd, 503, "Service Unavailable",
                 "application/json; charset=utf-8",
-                "{\"ok\":false,\"error\":\"" + json_escape(motivo) +
-                "\",\"rota\":\"sem-visao\"}");
+                "{\"ok\":false,\"error\":\"" +
+                json_escape(decisao.motivo) +
+                "\",\"rota\":\"" + json_escape(decisao.rota) +
+                "\",\"projetor\":\"" +
+                std::string(visao::nome_modo_projetor(decisao.modo)) +
+                "\",\"efetivo\":\"" + json_escape(decisao.efetivo) +
+                "\"}");
             return;
         }
     }
@@ -3277,7 +3292,8 @@ static void handle_visao_sinal(const HttpRequest& req, sock_t fd) {
         "\",\"largura\":" + std::to_string(frame.w) +
         ",\"altura\":" + std::to_string(frame.h) +
         ",\"bytes\":" + std::to_string(frame.bytes.size()) +
-        ",\"rota\":\"visao:siglip2+lfm2(mmproj)\""
+        ",\"rota\":\"" + json_escape(decisao.rota) + "\"" +
+        ",\"efetivo\":\"" + json_escape(decisao.efetivo) + "\"" +
         ",\"vale_para\":\"proximo turno do chat/ligacao\"}");
 }
 
@@ -3304,7 +3320,8 @@ static void preparar_sinal_visual() {
     if (f.vazio()) return;
     std::string erro;
     SinalVisualPendente pend;
-    if (visao::codificar_frame(g_state, achar_mmproj(), f, pend, erro)) {
+    if (visao::codificar_frame(g_state, config_projetor(), f, pend,
+                               erro)) {
         g_state.visual_pendente = std::move(pend);
     } else {
         g_state.visual_falha_pendente =
@@ -4253,6 +4270,8 @@ int run_http_server(const ServeOptions& opts) {
     // subir com microfone funcionando.
     g_opts.modelo_whisper = expandir_home(g_opts.modelo_whisper);
     g_opts.modelo_mmproj = expandir_home(g_opts.modelo_mmproj);
+    g_opts.modelo_lproj = expandir_home(g_opts.modelo_lproj);
+    g_opts.modelo_encoder = expandir_home(g_opts.modelo_encoder);
     g_opts.demonstracoes_path = expandir_home(g_opts.demonstracoes_path);
     if (g_opts.demonstracoes_path.empty())
         g_opts.demonstracoes_path =

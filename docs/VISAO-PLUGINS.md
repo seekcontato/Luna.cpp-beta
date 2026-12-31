@@ -3,23 +3,66 @@
 O Luna enxerga durante o chat/ligação recebendo **sinais visuais**:
 frames (print de tela, câmera) que um aplicativo/plugin manda pela
 porta local do serve. O frame mais recente entra no próximo turno:
-o encoder SigLIP2 + projetor LFM2 (mmproj) transforma a imagem em
-embeddings e eles entram no contexto do modelo, igual ao
-`luna describe`. A resposta continua sendo do modelo.
+o encoder SigLIP2 + projetor transforma a imagem em embeddings e
+eles entram no contexto do modelo, igual ao `luna describe`. A
+resposta continua sendo do modelo — e quem se apresenta é o modelo
+de texto carregado (Qwen é Qwen rodando no Luna), não o encoder.
 
 ## Subir com visão
 
-Precisa de modelo VL (LFM2/LFM3, ex.: LFM2.5-VL-450M ou 1.6B) +
-mmproj do mesmo modelo:
+A rota do projetor é escolhida por `--projetor
+auto|mmproj|universal|desligado` (serve e describe; padrão
+`auto`), avaliada **antes** do frame: sem rota válida o sinal é
+recusado com `503` + motivo — nunca finge que viu.
+
+- **auto** — prefere o **mmproj nativo compatível** com o modelo
+  carregado (família + hidden + encoder implementado, hoje
+  lfm2/SigLIP2); sem ele, usa o **projetor universal da Luna**
+  (`.lproj` treinado/destilado/transplantado) sobre os embeddings
+  crus da torre (`encode_cru`).
+- **mmproj** — só a rota nativa (modelo VL LFM2/LFM3 + mmproj do
+  mesmo modelo).
+- **universal** — só `.lproj` + encoder: o encoder pode ser o
+  **luna-encoder próprio** (`--encoder-visao <arquivo>`, alias
+  `--encoder`) ou um **mmproj portador** da torre SigLIP2
+  (`--mmproj`, só o encoder dele é usado). Famílias que recebem o
+  projetor universal via `forward_embd`: **qwen2, llama, qwen3,
+  lfm2, lfm3**. Sem `.lproj` utilizável, recusa — projetor não
+  treinado ou só calibrado em escala nunca entra como visão.
+- **desligado** — visão recusada sempre, com o motivo.
 
 ```
 ./build/luna serve -m ~/storage/shared/Modelos/LFM2.5-VL-450M-Q4_K_M.gguf --mmproj ~/storage/shared/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf --port 8090 --host 127.0.0.1
+./build/luna serve -m ~/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --projetor universal --lproj ~/Modelos/qwen2-h896.lproj --mmproj ~/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf --port 8090 --host 127.0.0.1
+./build/luna describe -m ~/Modelos/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --projetor universal --lproj ~/Modelos/qwen2-h896.lproj --mmproj ~/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf --image foto.jpg "o que tem na foto?"
 ```
 
-Sem `--mmproj`, o serve procura um `*mmproj*.gguf` nas pastas de
-modelo (com vários, prefere o do mesmo tamanho no nome; ambíguo =
-não chuta). Sem modelo VL ou sem mmproj, o sinal é **recusado com o
-motivo** — nunca finge que viu.
+Sem `--mmproj`/`--lproj`, o serve/describe procura `*mmproj*.gguf`
+e `*.lproj` nas pastas de modelo (e na pasta do modelo carregado).
+**Ambíguo não chuta:** só entra candidato único que valida de
+verdade (compatibilidade/amarração conferidas); dois válidos =
+recusa pedindo a flag explícita. Arquivo explícito inválido também
+recusa nomeando o arquivo, sem fallback silencioso.
+
+**Amarração do `.lproj`:** estado só
+treinado/destilado/transplantado; `d_in` = torre × scale²,
+`d_out` = hidden do modelo; `encoder_id` =
+`siglip2-<hidden-da-torre>x<scale²>` (ex.: `siglip2-768x4`) e
+`modelo_id` = `<família>-h<hidden>` (ex.: `qwen2-h896`) ou o nome
+do modelo. `.lproj` **descoberto** exige os dois IDs; **explícito**
+sem IDs entra rotulado `id-nao-amarrado` na rota; ID presente e
+errado recusa nos dois casos.
+
+**Encoder próprio:** `--encoder-visao` aceita o arquivo
+luna-encoder quando o suporte está neste build; sem ele, a rota
+cai no mmproj portador e a rota sai rotulada
+`encoder-proprio-sem-suporte(fallback-portador)` — sem portador,
+recusa com o motivo. Nunca finge que leu o arquivo.
+
+A avaliação (decisão + `.lproj` carregado) fica em **cache**
+(máx. 8 entradas; chave = modo + modelo/arquivos com
+caminho+tamanho+mtime): frame a frame não relê `.lproj` nem
+revalida mmproj, e arquivo trocado no disco reavalia.
 
 ## Fontes (alternar durante a ligação)
 
@@ -69,8 +112,12 @@ Ou JSON com base64 (data URI aceita):
 
 `fonte`: `selfie`, `traseira`, `tela` ou nome do plugin
 (`[a-z0-9._-]`). Resposta: `{ok, id, fonte, formato, largura,
-altura, rota: "visao:siglip2+lfm2(mmproj)", vale_para: "proximo
-turno do chat/ligacao"}`.
+altura, rota, efetivo, vale_para: "proximo turno do
+chat/ligacao"}` — `rota` é a da decisão (ex.:
+`visao:siglip2+lfm2(mmproj)`,
+`visao:universal(lproj,mmproj-portador)`) e `efetivo` é
+`mmproj|universal`. Sem rota pronta: `503 {ok:false, error:
+<motivo>, rota, projetor, efetivo}` antes de guardar o frame.
 
 Limites: frame ≤ 2 MiB, lados entre 8 e 4096 px, no máximo ~1
 frame/s por fonte (429 se passar; o limite é conferido **antes**
@@ -97,14 +144,17 @@ registra nada no cofre de notas.
 
 ### Status e limpar
 
-- `GET /api/visao/status` — visão pronta? motivo se não, mmproj,
-  sinal pendente, limites.
+- `GET /api/visao/status` — visão pronta? motivo se não, e os
+  campos da rota: `projetor` (modo pedido), `efetivo`
+  (`mmproj|universal|desligado`), `mmproj`, `lproj`, `encoder`,
+  `encoder_id`, `modelo_id`, `rota`, sinal pendente, limites.
 - `POST /api/visao/limpar` — descarta o frame pendente.
 
-No turno, a resposta traz `rota_visual` (ex.:
-`visao:siglip2+lfm2(mmproj) fonte=tela tokens_imagem=256`) ou
-`nota_visual` quando o sinal foi descartado e por quê. Na ligação
-SSE, os mesmos campos vão no evento `done`.
+No turno, a resposta traz `rota_visual` com a rota que de fato
+codificou (ex.: `visao:siglip2+lfm2(mmproj) fonte=tela
+tokens_imagem=256`, ou `visao:universal(lproj,mmproj-portador)
+...`) ou `nota_visual` quando o sinal foi descartado e por quê.
+Na ligação SSE, os mesmos campos vão no evento `done`.
 
 ### Plugin de exemplo
 
@@ -154,8 +204,15 @@ usuário costuma fazer naquela situação.
 
 ## Limites honestos
 
-- Visão só com LFM2/LFM3 + mmproj compatível (backend com
-  `forward_embd`). Modelo de texto (Qwen etc.) recusa o sinal.
+- Rota nativa só com mmproj de encoder implementado (hoje
+  lfm2/SigLIP2) compatível com o modelo. Modelo de texto
+  (Qwen/Llama) enxerga pela rota universal — e só com `.lproj`
+  treinado/destilado/transplantado amarrado a ele; sem isso,
+  recusa com o motivo. Qualidade da rota universal depende do
+  treino do `.lproj`, não da dimensão casar.
+- O turno do chat injeta os embeddings no template do modelo;
+  template sem marcador de imagem pode descartar o sinal com
+  `nota_visual` (nunca responde cego fingindo que viu).
 - Uma imagem por turno (a mais recente). A imagem antiga não volta
   se a janela de contexto recompor — o histórico guarda só a
   anotação em texto de que houve imagem.

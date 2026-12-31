@@ -1,5 +1,6 @@
 #include <map>
 #include "luna/engine.h"
+#include "luna/template_visual.h"
 #include "luna/identidade_modelo.h"
 #include "luna/gpu.h"
 #include "luna/sysinfo.h"
@@ -943,18 +944,25 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     }
 
     // 2b) sinal visual pendente (plugin/camera): embeddings de imagem
-    // entram DENTRO do turno do usuario, antes da pergunta, com os
-    // marcadores do LFM2.5-VL — mesmo formato do `luna describe`.
-    // Sem backend com forward_embd, template nao-ChatML ou janela sem
-    // espaco (mesmo depois de ramificar), o turno vira RECUSA
-    // honesta do aplicativo — nunca gera texto cego fingindo que
-    // viu. O sinal vale p/ UM turno: consumido ou recusado, limpa.
+    // entram DENTRO do turno do usuario, antes da pergunta, no
+    // template visual DA FAMILIA do modelo (template_visual.h):
+    // Qwen ChatML <|vision_start|>/<|vision_end|>, LFM oficial
+    // <|image_start|>...+tiles+<|image_end|> (mesmo formato do
+    // `luna describe`), Llama 3 <|image|>, [INST]/plain crus
+    // rotulados. Familia/template desconhecido, marcador exigido
+    // fora do vocab, backend sem forward_embd ou janela sem espaco
+    // (mesmo depois de ramificar): RECUSA honesta do aplicativo —
+    // nunca gera texto cego fingindo que viu, nem injeta cru em
+    // silencio rotulando como formato oficial. O sinal vale p/ UM
+    // turno: consumido ou recusado, limpa.
     SinalVisualPendente vis = std::move(S.visual_pendente);
     S.visual_pendente.limpar();
     struct ItemVisual { int32_t id; const float* emb; };
     std::vector<ItemVisual> feed_visual;
     std::vector<int32_t> pre_ids, pos_ids;
     bool usa_visual = false;
+    TemplateVisual tmpl_vis = resolver_template_visual(
+        S.identity.arch, chat_tmpl(S), S.history.empty());
     if (vis.ativo && vis.n_tokens() <= 0)
         S.visual_nota = "sinal visual vazio: encoder nao gerou tokens de imagem";
     if (vis.ativo && vis.n_tokens() > 0) {
@@ -964,45 +972,48 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         if (!S.backend->supports_forward_embd())
             S.visual_nota = "sinal visual descartado: backend '" +
                 S.identity.arch + "' nao injeta embeddings de imagem "
-                "(visao so com LFM2/LFM3 + mmproj)";
-        else if (is_plain_model(S) || is_inst_model(S) ||
-                 chat_tmpl(S) == "llama3")
-            S.visual_nota = "sinal visual descartado: template deste "
-                            "modelo nao tem marcador de imagem";
+                "(sem forward_embd)";
+        else if (!tmpl_vis.ok)
+            S.visual_nota = tmpl_vis.motivo_recusa;
         else if (hidden_modelo > 0 && vis.hidden != hidden_modelo)
             S.visual_nota = "sinal visual descartado: embeddings com " +
                 std::to_string(vis.hidden) + " dims, modelo espera " +
                 std::to_string(hidden_modelo) + " (mmproj de outro modelo?)";
         else {
-            pre_ids = tok.encode(bloco_sinal + "<|im_start|>user\n");
-            pos_ids = tok.encode(user_msg + "<|im_end|>\n<|im_start|>assistant\n" +
-                (empty_think_needed(S) ? "<think>\n\n</think>\n\n" : ""));
+            pre_ids = tok.encode(bloco_sinal + tmpl_vis.pre);
+            pos_ids = tok.encode(
+                tmpl_vis.pos(user_msg, empty_think_needed(S)));
+            std::string marcador_faltando;
             auto marcador = [&](const std::string& nome) {
+                if (nome.empty() || !marcador_faltando.empty()) return;
                 int32_t id = tok.id_of(nome);
-                if (id >= 0) feed_visual.push_back({id, nullptr});
+                if (id < 0) marcador_faltando = nome;
+                else feed_visual.push_back({id, nullptr});
             };
-            marcador("<|image_start|>");
+            marcador(tmpl_vis.marcador_inicio);
             size_t off = 0;
             for (size_t vi = 0; vi < vis.view_tokens.size(); ++vi) {
-                if (vis.tiled) {
-                    if (vi < vis.view_thumb.size() && vis.view_thumb[vi])
-                        marcador("<|img_thumbnail|>");
-                    else {
-                        char buf[40];
-                        std::snprintf(buf, sizeof(buf),
-                                      "<|img_row_%d_col_%d|>",
-                                      vi < vis.view_row.size() ? vis.view_row[vi] : 1,
-                                      vi < vis.view_col.size() ? vis.view_col[vi] : 1);
-                        marcador(buf);
-                    }
-                }
+                if (vis.tiled && tmpl_vis.marcadores_por_vista)
+                    marcador(tmpl_vis.marcador_vista(
+                        vi < vis.view_thumb.size() && vis.view_thumb[vi],
+                        vi < vis.view_row.size() ? vis.view_row[vi] : 1,
+                        vi < vis.view_col.size() ? vis.view_col[vi] : 1));
                 for (int t = 0; t < vis.view_tokens[vi]; ++t)
                     feed_visual.push_back(
                         {-1, &vis.emb[(off + (size_t)t) * (size_t)vis.hidden]});
                 off += (size_t)vis.view_tokens[vi];
             }
-            marcador("<|image_end|>");
-            usa_visual = true;
+            marcador(tmpl_vis.marcador_fim);
+            if (!marcador_faltando.empty()) {
+                S.visual_nota =
+                    "sinal visual descartado: marcador '" +
+                    marcador_faltando + "' do template " + tmpl_vis.nome +
+                    " nao existe no vocab deste modelo; nao injeto cru "
+                    "fingindo o formato oficial";
+                feed_visual.clear();
+            } else {
+                usa_visual = true;
+            }
         }
     }
     int custo_visual = usa_visual
@@ -1032,7 +1043,7 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         sinal == S.memoria_sinal_no_kv) {
         bloco_sinal.clear();
         user_ids = encode_user(user_msg, false);
-        if (usa_visual) pre_ids = tok.encode("<|im_start|>user\n");
+        if (usa_visual) pre_ids = tok.encode(tmpl_vis.pre);
         custo_visual = custo_atual();
     }
 
@@ -1111,6 +1122,7 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         S.visual_rota = vis.rota.empty()
             ? "visao:siglip2+lfm2(mmproj)" : vis.rota;
         if (!vis.fonte.empty()) S.visual_rota += " fonte=" + vis.fonte;
+        S.visual_rota += " template=" + tmpl_vis.rotulo();
         S.visual_rota += " tokens_imagem=" + std::to_string(vis.n_tokens());
     } else {
         S.tokens_seen.insert(S.tokens_seen.end(), user_ids.begin(), user_ids.end());

@@ -16,6 +16,8 @@
 #include "luna/pipeline.h"
 #include "luna/audio.h"
 #include "luna/memoria_notas.h"
+#include "luna/visao_sinal.h"
+#include "luna/encoder_visual.h"  // extrair_encoder_visual (comando encoder)
 #include "luna/identidade_modelo.h"
 #include <chrono>
 #include <cmath>
@@ -52,7 +54,7 @@ static void usage(const char* p) {
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
-        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP] [--mmproj <projetor-vl>] [--sem-memoria|--memoria <pasta>]\n"
+        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--host IP] [--mmproj <projetor-vl>] [--projetor auto|mmproj|universal|desligado] [--lproj <projetor.lproj>] [--encoder-visao <luna-encoder>] [--sem-memoria|--memoria <pasta>]\n"
         "  %s memoria listar|perfil|buscar <termo>|ver <nota.md>|apagar <nota.md> [--memoria <pasta>]  (notas locais tipo Obsidian; app guarda, modelo nao salva)\n"
         "             [--agente --pasta <dir-dedicada>] [--whisper ggml.bin] [--modelo-tts voz.onnx]\n"
         "             (API /v1 estilo OpenAI sempre; agente por rede SO LEITURA, exige\n"
@@ -71,10 +73,16 @@ static void usage(const char* p) {
         "  %s tokenize <modelo> \"texto\"\n"
         "  %s validate <modelo>           (diagnostico: GGUF, backend, tokenizer em portugues)\n"
         "  %s mmproj <arquivo> [--modelo <llm>]  (valida um projetor de visao .gguf)\n"
-        "  %s describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n"
+        "  %s encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]  (extrai a torre visual\n"
+        "             do mmproj para um luna-encoder proprio da Luna; 'luna encoder --help' explica)\n"
+        "  %s describe -m <modelo> [--mmproj <arquivo>] [--projetor auto|mmproj|universal|desligado] [--lproj <projetor.lproj>] [--encoder-visao <luna-encoder>] --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n"
         "             (visao: descreve a foto de verdade — PNG/JPEG/PPM/BMP (JPEG baseline).\n"
+        "              Rota auto: mmproj nativo compativel, senao projetor universal da Luna\n"
+        "              (.lproj treinado + encode_cru) p/ qwen2/llama/qwen3/lfm2/lfm3.\n"
+        "              Rota universal: --projetor universal --lproj <treinado.lproj>\n"
+        "              --encoder-visao <luna-encoder> (ou --mmproj portador da torre).\n"
         "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
-        "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
+        "              Sem rota valida recusa com o motivo — ver docs/VISAO-PLUGINS.md)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
         "  %s audio info|mel <arquivo.wav> [--alvo 16000] [--mels 80] [--fft 400] [--hop 160]\n"
         "             [--linhas N] [--out arq.bin]  (audio: WAV PCM16 mono/estereo + log-mel;\n"
@@ -121,11 +129,11 @@ static void usage(const char* p) {
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
         "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
-        // 26 "%s" no texto acima (23 + transcrever/falar/pipeline da
+        // 28 "%s" no texto acima (27 + encoder extrair; comentario dizia 26) (23 + transcrever/falar/pipeline da
         // integracao de audio; audio da frente A tinha levado 22 -> 23).
         // Contagem manual: linha nova com %s exige +1 argumento aqui,
         // senao le lixo da pilha (ja aconteceu com families/gpu).
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -538,6 +546,9 @@ struct Opts {
     std::string modelo_whisper;   // serve: voz navegador (transcrever)
     std::string modelo_tts;       // serve: voz navegador (falar/Piper)
     std::string modelo_mmproj;    // serve: visao plugin/camera (mmproj do VL)
+    std::string projetor = "auto";  // serve/describe: rota do projetor visual
+    std::string modelo_lproj;     // serve/describe: .lproj explicito
+    std::string modelo_encoder;   // serve/describe: luna-encoder explicito
     bool acoes_jogo = false;      // serve: comandos de jogo opt-in (so registra)
     bool memoria = true;          // serve/chat: notas locais (app guarda)
     std::string memoria_dir;      // --memoria <pasta> (vazio = ~/.luna/memoria)
@@ -566,6 +577,16 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--whisper")  o.modelo_whisper = next();
         else if (a == "--modelo-tts" || a == "--tts") o.modelo_tts = next();
         else if (a == "--mmproj")   o.modelo_mmproj = next();
+        else if (a == "--projetor") o.projetor = next();
+        else if (a.rfind("--projetor=", 0) == 0) o.projetor = a.substr(11);
+        else if (a == "--lproj")    o.modelo_lproj = next();
+        else if (a.rfind("--lproj=", 0) == 0) o.modelo_lproj = a.substr(8);
+        else if (a == "--encoder-visao" || a == "--encoder")
+            o.modelo_encoder = next();
+        else if (a.rfind("--encoder-visao=", 0) == 0)
+            o.modelo_encoder = a.substr(16);
+        else if (a.rfind("--encoder=", 0) == 0)
+            o.modelo_encoder = a.substr(10);
         else if (a == "--acoes-jogo") o.acoes_jogo = true;
         else if (a == "--sem-memoria") o.memoria = false;
         else if (a == "--memoria") { o.memoria = true; o.memoria_dir = next(); }
@@ -1188,17 +1209,210 @@ static int cmd_mmproj(int argc, char** argv) {
     return info.valid ? 0 : 2;
 }
 
-// Pipeline de visão (1.5.0/1.5.1): valida o modelo VL, o mmproj, o par e a
-// foto; decodifica a foto (PNG/JPEG/PPM/BMP), roda o encoder
-// SigLIP2 + projetor LFM2 e injeta os embeddings de imagem no LLM com
-// forward_embd(), no lugar do token <image> do template oficial do
-// LFM2.5-VL. A resposta é gerada pelo MODELO, não pelo luna — com pesos
-// sintéticos/zerados ela sai sem sentido, mas o pipeline roda; com o
-// modelo real do Sergio, a qualidade depende dos pesos reais (o mmproj
-// real dele não está nesta máquina, então a qualidade real só se testa
-// no Termux dele).
+// ---------- encoder: extrair a torre visual do mmproj ----------
+// `luna encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]`
+// Separa o ENCODER de visao (a torre ViT) do projetor do mmproj e
+// grava um arquivo proprio da Luna (luna-encoder), para a rota do
+// projetor universal: o encoder vira peca da Luna e quem casa com
+// cada modelo de texto e um .lproj treinado para o par. A CLI so
+// resolve/valida/recusa e chama extrair_encoder_visual (frente
+// encoder, ver o include no topo); ela nao copia tensor nenhum por
+// conta propria e nunca altera o mmproj de origem.
+static void ajuda_encoder(FILE* saida) {
+    std::fprintf(saida,
+        "luna encoder — torre visual propria da Luna (projetor global)\n"
+        "\n"
+        "Uso:\n"
+        "  luna encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]\n"
+        "  luna encoder --help\n"
+        "\n"
+        "O que faz:\n"
+        "  Le um mmproj (o projetor de visao .gguf que acompanha um modelo\n"
+        "  VL, ex: o do LFM2.5-VL) e extrai SO a torre visual (encoder)\n"
+        "  para <saida.gguf>, um luna-encoder da Luna. O mmproj original\n"
+        "  nao e alterado. O projetor que vinha no mmproj NAO vai junto:\n"
+        "  na rota universal quem traduz a imagem para cada modelo de\n"
+        "  texto e um arquivo .lproj treinado para o par encoder+modelo.\n"
+        "\n"
+        "Argumentos:\n"
+        "  <mmproj.gguf>  caminho completo OU pedaco do nome do arquivo;\n"
+        "                 nome parcial procura nas pastas de modelo\n"
+        "                 (./models, ./Modelos, ~/Modelos,\n"
+        "                 ~/storage/shared/Modelos, $LUNA_MODELS_DIR...)\n"
+        "                 e so aceita arquivo clip/mmproj.\n"
+        "  <saida.gguf>   onde gravar o luna-encoder (tem que terminar\n"
+        "                 em .gguf; a pasta de destino ja tem que existir).\n"
+        "  --forcar       sobrescreve <saida.gguf> se ele ja existir.\n"
+        "                 Sem --forcar, saida existente e recusada.\n"
+        "\n"
+        "Recusas (nada e gravado): mmproj nao achado ou ambiguo, arquivo\n"
+        "que nao e mmproj ou mmproj invalido, saida sem .gguf, saida\n"
+        "igual a entrada, pasta de destino inexistente, opcao\n"
+        "desconhecida, mmproj que nao seja lfm2.\n"
+        "\n"
+        "Como usar o arquivo extraido (rota universal):\n"
+        "  luna describe -m <modelo> --encoder-visao <saida.gguf> \\\n"
+        "      --projetor universal --lproj <projetor-treinado.lproj> \\\n"
+        "      --image <foto> \"pergunta\"\n"
+        "  --encoder-visao aponta o luna-encoder extraido aqui;\n"
+        "  --projetor universal escolhe a rota do projetor da Luna\n"
+        "  (auto|mmproj|universal|desligado); --lproj e o projetor\n"
+        "  TREINADO para esse encoder + esse modelo. Encoder extraido\n"
+        "  sozinho nao enxerga por modelo nenhum: sem .lproj treinado\n"
+        "  e compativel, a rota universal recusa em vez de responder\n"
+        "  sem ver a imagem.\n");
+}
+
+static bool termina_com_gguf(const std::string& caminho) {
+    if (caminho.size() < 5) return false;
+    std::string fim = caminho.substr(caminho.size() - 5);
+    for (char& c : fim) c = (char)std::tolower((unsigned char)c);
+    return fim == ".gguf";
+}
+
+static int cmd_encoder(int argc, char** argv) {
+    if (argc < 3 || std::string(argv[2]) == "--help" ||
+        std::string(argv[2]) == "-h" || std::string(argv[2]) == "help") {
+        ajuda_encoder(stdout);
+        return 0;
+    }
+    if (std::string(argv[2]) != "extrair") {
+        std::fprintf(stderr, "encoder: subcomando '%s' desconhecido (so existe 'extrair').\n\n",
+                     argv[2]);
+        ajuda_encoder(stderr);
+        return 1;
+    }
+    std::string entrada, saida;
+    bool forcar = false;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--help" || a == "-h") { ajuda_encoder(stdout); return 0; }
+        if (a == "--forcar") { forcar = true; continue; }
+        if (!a.empty() && a[0] == '-') {
+            std::fprintf(stderr, "encoder extrair: opcao '%s' desconhecida.\n", a.c_str());
+            std::fprintf(stderr, "uso: luna encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]\n");
+            return 1;
+        }
+        if (entrada.empty()) entrada = a;
+        else if (saida.empty()) saida = a;
+        else {
+            std::fprintf(stderr, "encoder extrair: argumento a mais '%s'.\n", a.c_str());
+            std::fprintf(stderr, "uso: luna encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]\n");
+            return 1;
+        }
+    }
+    if (entrada.empty() || saida.empty()) {
+        std::fprintf(stderr, "uso: luna encoder extrair <mmproj.gguf> <saida.gguf> [--forcar]\n");
+        std::fprintf(stderr, "detalhes: luna encoder --help\n");
+        return 1;
+    }
+    if (!termina_com_gguf(saida)) {
+        std::fprintf(stderr, "encoder extrair: a saida '%s' tem que terminar em .gguf "
+                             "(o luna-encoder e um GGUF da Luna).\n", saida.c_str());
+        return 1;
+    }
+    // Entrada: caminho ou nome parcial, nas pastas de modelo, so
+    // mmproj (clip) — igual ao --mmproj do describe.
+    std::string real;
+    if (!resolve_any(entrada, real, ResolveKind::Mmproj)) return 1;
+
+    std::error_code ec;
+    std::filesystem::path p_saida(saida);
+    std::filesystem::path pai = p_saida.parent_path();
+    if (!pai.empty() && !std::filesystem::is_directory(pai, ec)) {
+        std::fprintf(stderr, "encoder extrair: a pasta de destino '%s' nao existe "
+                             "(crie a pasta ou passe outro caminho de saida).\n",
+                     pai.string().c_str());
+        return 1;
+    }
+    // Saida == entrada destruiria o mmproj original: recusa sempre,
+    // mesmo com --forcar (compara caminho canonico e, se a saida ja
+    // existe, identidade fisica do arquivo).
+    auto canon = [](const std::string& p) {
+        std::error_code e;
+        auto c = std::filesystem::weakly_canonical(
+            std::filesystem::absolute(p, e), e);
+        return c.string();
+    };
+    bool mesma = canon(real) == canon(saida);
+    if (!mesma && std::filesystem::exists(p_saida, ec))
+        mesma = std::filesystem::equivalent(real, saida, ec) && !ec;
+    if (mesma) {
+        std::fprintf(stderr, "encoder extrair: a saida e o proprio mmproj de entrada "
+                             "('%s') — o original nunca e sobrescrito; escolha outro nome.\n",
+                     real.c_str());
+        return 1;
+    }
+    if (std::filesystem::exists(p_saida, ec) && !forcar) {
+        std::fprintf(stderr, "encoder extrair: '%s' ja existe — use --forcar para "
+                             "sobrescrever ou escolha outro nome.\n", saida.c_str());
+        return 1;
+    }
+
+    // Valida o mmproj antes de chamar a extracao: arquivo que nao e
+    // mmproj, ou mmproj com problema, recusa aqui com o motivo.
+    MmprojInfo info;
+    std::string err;
+    if (!load_mmproj(real, info, err)) {
+        std::fprintf(stderr, "encoder extrair: %s\n", err.c_str());
+        return 1;
+    }
+    if (!info.valid) {
+        std::fprintf(stderr, "encoder extrair: mmproj invalido, nao extraio dele:\n");
+        for (auto& p : info.problems)
+            std::fprintf(stderr, "  - %s\n", p.c_str());
+        std::fprintf(stderr, "diagnostico completo: luna mmproj '%s'\n", real.c_str());
+        return 2;
+    }
+
+    // Assinatura real da frente encoder (encoder_visual.h):
+    // extrair_encoder_visual(mmproj, saida, err), sem resumo;
+    // em falha nao deixa saida parcial (temporario + rename).
+    if (!extrair_encoder_visual(real, saida, err)) {
+        std::fprintf(stderr, "encoder extrair: %s\n",
+                     err.empty() ? "a extracao falhou sem dizer o motivo" : err.c_str());
+        return 2;
+    }
+    std::error_code ec2;
+    auto bytes = std::filesystem::file_size(p_saida, ec2);
+    if (ec2 || bytes == 0) {
+        std::fprintf(stderr, "encoder extrair: a extracao disse que deu certo, mas "
+                             "'%s' nao existe ou esta vazio — nao confio nesse resultado.\n",
+                     saida.c_str());
+        return 2;
+    }
+    std::printf("encoder extraido: %s\n", saida.c_str());
+    std::printf("  origem (mmproj intacto): %s\n", real.c_str());
+    std::printf("  torre: %s, projetor de origem '%s', %d camada(s), hidden %d, "
+                "patch %d, saida do projetor antigo %d dims\n",
+                info.encoder.c_str(), info.projector_type.c_str(),
+                info.vision.block_count, info.vision.embedding_length,
+                info.vision.patch_size, info.vision.projection_dim);
+    std::printf("  tamanho: %llu bytes\n", (unsigned long long)bytes);
+    std::printf("como usar (rota universal, precisa de .lproj treinado p/ o par):\n"
+                "  luna describe -m <modelo> --encoder-visao %s --projetor universal "
+                "--lproj <projetor-treinado.lproj> --image <foto> \"pergunta\"\n"
+                "sem .lproj treinado e compativel a rota universal recusa — "
+                "o encoder sozinho nao faz modelo nenhum enxergar.\n",
+                saida.c_str());
+    return 0;
+}
+
+// Pipeline de visão: a rota do projetor (--projetor
+// auto|mmproj|universal|desligado) é avaliada ANTES de codificar
+// (visao::avaliar_projetor): auto prefere o mmproj nativo
+// compatível; sem ele, o projetor universal da Luna (.lproj
+// treinado/destilado/transplantado) sobre encode_cru da torre
+// SigLIP2 (mmproj portador ou luna-encoder próprio) injeta em
+// qwen2/llama/qwen3/lfm2/lfm3 via forward_embd. Sem rota válida,
+// recusa com o motivo — nunca descreve cego. A identidade no
+// prompt é a do modelo de TEXTO carregado (system_prompt_text:
+// Qwen é Qwen rodando no Luna), não a do encoder/mmproj. A
+// resposta é gerada pelo MODELO; com pesos sintéticos ela sai sem
+// sentido, mas o pipeline roda e a rota sai rotulada.
 static int cmd_describe(int argc, char** argv) {
     std::string modelo, mmproj, imagem, pergunta;
+    std::string projetor = "auto", lproj, encoder;
     int max_tokens = 0;
     int tile_size = 0;  // 0 = o do mmproj (512 no LFM2.5-VL real)
     float temp = -1.f;
@@ -1212,6 +1426,10 @@ static int cmd_describe(int argc, char** argv) {
         if (a == "-m" || a == "--modelo") { if (i + 1 < argc) modelo = argv[++i]; continue; }
         std::string v;
         if (!(v = val("--mmproj")).empty()) { mmproj = v; continue; }
+        if (!(v = val("--projetor")).empty()) { projetor = v; continue; }
+        if (!(v = val("--lproj")).empty()) { lproj = v; continue; }
+        if (!(v = val("--encoder-visao")).empty()) { encoder = v; continue; }
+        if (!(v = val("--encoder")).empty()) { encoder = v; continue; }
         if (!(v = val("--image")).empty()) { imagem = v; continue; }
         if (!(v = val("--max")).empty()) { max_tokens = std::atoi(v.c_str()); continue; }
         if (!(v = val("--temp")).empty()) { temp = (float)std::atof(v.c_str()); continue; }
@@ -1219,146 +1437,148 @@ static int cmd_describe(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
         if (pergunta.empty() && a[0] != '-') pergunta = a;
     }
-    if (modelo.empty() || mmproj.empty() || imagem.empty()) {
-        std::fprintf(stderr, "uso: luna describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n");
+    visao::ModoProjetor modo;
+    if (!visao::parse_modo_projetor(projetor, modo)) {
+        std::fprintf(stderr, "--projetor '%s' invalido: use "
+                             "auto|mmproj|universal|desligado\n",
+                     projetor.c_str());
+        return 1;
+    }
+    if (modelo.empty() || imagem.empty()) {
+        std::fprintf(stderr, "uso: luna describe -m <modelo> [--mmproj <arquivo>] [--projetor auto|mmproj|universal|desligado] [--lproj <projetor.lproj>] [--encoder-visao <luna-encoder>] --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n");
         return 1;
     }
     if (pergunta.empty()) pergunta = "descreva a imagem em portugues";
 
-    // 1) LLM.
+    // 1) LLM (identidade dele manda no prompt e no modelo_id).
     std::string mpath;
     if (!resolve_any(modelo, mpath)) return 1;
     ChatState S;
     Opts o;
     if (!apply_opts(S, o)) return 1;
     if (!load_model_smart(S, mpath, false)) return 1;
-    if (!S.backend->supports_forward_embd()) {
-        std::fprintf(stderr, "visao: o backend '%s' nao tem injecao de embeddings (forward_embd) — "
-                             "a visao so funciona com LFM2 e LFM3 neste build.\n",
-                     S.gguf.arch().c_str());
-        return 2;
-    }
     if (temp >= 0.f) S.sampling.temperature = temp;
     if (max_tokens > 0) S.max_tokens = max_tokens;
     int hidden = 0;
     if (const TensorInfo* te = S.gguf.tensor("token_embd.weight")) hidden = (int)te->dims[0];
 
-    // 2) mmproj + par.
-    std::string ppath;
-    if (!resolve_any(mmproj, ppath, ResolveKind::Mmproj)) return 1;
-    MmprojInfo info;
-    std::string err;
-    if (!load_mmproj(ppath, info, err)) {
-        std::fprintf(stderr, "%s\n", err.c_str());
-        return 1;
+    // 2) Rota do projetor, antes de codificar qualquer pixel.
+    // Arquivo explícito resolve por nome nas pastas de modelo
+    // (mmproj) ou precisa existir (lproj/encoder); sem flag,
+    // descoberta automática *mmproj*.gguf/*.lproj (ambíguo não
+    // chuta, IDs do .lproj obrigatórios).
+    visao::ConfigProjetor cfg;
+    cfg.modo = modo;
+    if (!mmproj.empty()) {
+        if (!resolve_any(mmproj, cfg.mmproj_path, ResolveKind::Mmproj))
+            return 1;
+        cfg.mmproj_explicito = true;
     }
-    std::printf("%s", mmproj_report(info).c_str());
-    if (!info.valid) return 2;
-    std::string comp = mmproj_compat(info, S.gguf.arch(), hidden);
-    if (!comp.empty()) {
-        std::fprintf(stderr, "par modelo+mmproj: %s\n", comp.c_str());
+    if (!lproj.empty()) { cfg.lproj_path = lproj; cfg.lproj_explicito = true; }
+    if (!encoder.empty()) { cfg.encoder_path = encoder; cfg.encoder_explicito = true; }
+    {
+        std::vector<std::string> pastas = default_model_dirs();
+        size_t barra = mpath.find_last_of('/');
+        if (barra != std::string::npos && barra > 0)
+            pastas.push_back(mpath.substr(0, barra));
+        visao::descobrir_candidatos(pastas, cfg);
+    }
+    visao::DecisaoProjetor decisao = visao::avaliar_projetor(S, cfg);
+    if (!decisao.pronta) {
+        std::fprintf(stderr, "visao recusada (%s): %s\n",
+                     decisao.rota.c_str(), decisao.motivo.c_str());
         return 2;
     }
+    if (!decisao.mmproj_path.empty() && decisao.efetivo == "mmproj")
+        std::printf("%s", mmproj_report(decisao.mmproj_info).c_str());
+    std::printf("visao: rota %s (projetor=%s efetivo=%s encoder_id=%s "
+                "modelo_id=%s)\n",
+                decisao.rota.c_str(), visao::nome_modo_projetor(modo),
+                decisao.efetivo.c_str(), decisao.encoder_id.c_str(),
+                decisao.modelo_id.c_str());
+    if (!decisao.lproj_path.empty())
+        std::printf("visao: lproj %s%s\n", decisao.lproj_path.c_str(),
+                    decisao.id_nao_amarrado ? " (id-nao-amarrado)" : "");
+    if (!decisao.encoder_path.empty())
+        std::printf("visao: encoder proprio %s\n",
+                    decisao.encoder_path.c_str());
+    else if (!decisao.mmproj_path.empty())
+        std::printf("visao: mmproj %s%s\n", decisao.mmproj_path.c_str(),
+                    decisao.efetivo == "universal" ? " (portador)" : "");
 
-    // 3) Foto: decodifica os pixels (PNG/JPEG/PPM/BMP — JPEG baseline, 1.5.1)
-    // e pré-processa em vistas (tiles + thumbnail, 1.5.1).
+    // 3) Foto + codificação pela rota (tiling incluído; teto 0 =
+    // tiling inteiro, a janela é conferida abaixo como antes).
+    // --tile-size ajusta o plano via info da decisão.
     ImagePixels px;
+    std::string err;
     if (!decode_image(imagem, px, err)) {
         std::fprintf(stderr, "imagem: %s\n", err.c_str());
         return 1;
     }
-    TileConfig tcfg = tile_config_for(info);
-    if (tile_size > 0) tcfg.tile_size = tile_size;
-    int patch_v = info.vision.patch_size > 0 ? info.vision.patch_size : 16;
-    int scale_v = info.vision.scale_factor > 1 ? info.vision.scale_factor : 1;
-    TilePlan plan = plan_lfm2_tiling(px.w, px.h, patch_v, scale_v, tcfg);
-    std::vector<ImageView> views;
-    if (!preprocess_image_tiled(px, info, tcfg, views, err)) {
-        std::fprintf(stderr, "imagem: %s\n", err.c_str());
-        return 1;
-    }
-    if (plan.tiled)
-        std::printf("imagem: %s, %dx%d -> tiling %dx%d (grade %dx%d) + thumbnail %dx%d = %d tokens de imagem\n",
-                    imagem.c_str(), px.w, px.h, plan.refined_w, plan.refined_h,
-                    plan.grid_cols, plan.grid_rows, plan.overview_w, plan.overview_h,
-                    plan.total_tokens);
-    else
-        std::printf("imagem: %s, %dx%d -> smart resize %dx%d (sem tiling) = %d tokens de imagem\n",
-                    imagem.c_str(), px.w, px.h, plan.overview_w, plan.overview_h,
-                    plan.overview_tokens);
-
-    // 4) Encoder + projetor -> embeddings do LLM (uma codificação por vista).
-    GgufFile gm;
-    if (!gm.load(ppath)) { std::fprintf(stderr, "nao consegui recarregar o mmproj '%s'\n", ppath.c_str()); return 1; }
-    VisionEncoder enc;
-    if (!enc.load(gm, info, err)) {
+    if (tile_size > 0) decisao.mmproj_info.vision.tile_size = tile_size;
+    SinalVisualPendente pend;
+    if (!visao::codificar_pixels(S, decisao, px, /*teto_tokens=*/0, pend,
+                                 err)) {
         std::fprintf(stderr, "encoder: %s\n", err.c_str());
         return 2;
     }
-    std::vector<float> img_emb;
-    std::vector<int> view_tokens;
-    for (size_t vi = 0; vi < views.size(); ++vi) {
-        std::vector<float> toks;
-        if (!enc.encode(views[vi].norm, views[vi].w, views[vi].h, toks, err)) {
-            std::fprintf(stderr, "encoder: %s\n", err.c_str());
-            return 2;
-        }
-        int nt = (int)(toks.size() / (size_t)hidden);
-        int esperado = enc.n_tokens_for(views[vi].w, views[vi].h);
-        if (nt != esperado)
-            std::fprintf(stderr, "[visao] aviso: vista %zu (%dx%d) gerou %d tokens, esperava %d — continuo com o que o encoder gerou.\n",
-                         vi, views[vi].w, views[vi].h, nt, esperado);
-        view_tokens.push_back(nt);
-        img_emb.insert(img_emb.end(), toks.begin(), toks.end());
-    }
-    int n_img = (int)(img_emb.size() / (size_t)hidden);
-    if (n_img != plan.total_tokens)
-        std::fprintf(stderr, "[visao] aviso: o encoder gerou %d tokens de imagem, o plano previa %d — continuo com o que o encoder gerou.\n",
-                     n_img, plan.total_tokens);
-    std::printf("visao: %d tokens de imagem em %zu vista(s), %d dims cada (encoder %s)\n",
-                n_img, views.size(), hidden, info.encoder.c_str());
+    int n_img = pend.n_tokens();
+    std::printf("imagem: %s, %dx%d -> %d tokens de imagem em %zu vista(s)%s, "
+                "%d dims cada\n",
+                imagem.c_str(), px.w, px.h, n_img, pend.view_tokens.size(),
+                pend.tiled ? " (tiling + thumbnail)" : " (sem tiling)",
+                hidden);
 
-    // 5) Prompt no template oficial do LFM2.5-VL (ChatML) com os
-    // marcadores de tiling (_build_image_tokens do transformers):
-    //   <|image_start|> [por tile: <|img_row_R_col_C|> + N embeddings]
-    //   [<|img_thumbnail|> + M embeddings] <|image_end|>
-    // Imagem sem tiling: só <|image_start|> + embeddings + <|image_end|>.
-    // Os marcadores vão por forward(id) quando existem no vocab; se o
-    // modelo não tem o marcador, ele é pulado com aviso (o mmproj
-    // sintético de teste tem todos; o LFM2.5-VL real também).
+    // 4) Prompt: identidade do modelo de texto (system_prompt_text,
+    // já emoldurado no template dele) + turno do usuário no mesmo
+    // template + marcadores de imagem quando existem no vocab
+    // (LFM2.5-VL tem; Qwen/Llama sem marcador recebem só os
+    // embeddings, sem inventar token).
     const Tokenizer& tok = S.backend->tokenizer();
-    std::string sys = "<|startoftext|><|im_start|>system\n"
-                      "You are a helpful multimodal assistant by Liquid AI.<|im_end|>\n";
-    std::string user_pre = "<|im_start|>user\n";
-    std::string user_pos = pergunta + "<|im_end|>\n<|im_start|>assistant\n";
+    std::string sys = system_prompt_text(S);
+    std::string user_pre, user_pos;
+    if (tok.id_of("<|im_start|>") >= 0) {
+        user_pre = "<|im_start|>user\n";
+        user_pos = pergunta + "<|im_end|>\n<|im_start|>assistant\n";
+        if (arch_family(S.identity.arch) == "qwen3" && !S.think)
+            user_pos += "<think>\n\n</think>\n\n";
+    } else if (tok.id_of("<|start_header_id|>") >= 0) {
+        user_pre = "<|start_header_id|>user<|end_header_id|>\n\n";
+        user_pos = pergunta +
+                   "<|eot_id|><|start_header_id|>assistant"
+                   "<|end_header_id|>\n\n";
+    } else if (sys.find("[INST]") != std::string::npos) {
+        user_pos = pergunta + " [/INST]";  // [INST] já aberto no sys
+    } else {
+        user_pos = "\n" + pergunta + "\n";
+    }
     auto ids_pre = tok.encode(sys + user_pre);
     auto ids_pos = tok.encode(user_pos);
     struct FeedItem { int32_t id; const float* emb; };
     std::vector<FeedItem> img_feed;
     auto add_marker = [&](const std::string& name) {
         int32_t id = tok.id_of(name);
-        if (id < 0) {
-            std::fprintf(stderr, "[visao] aviso: marcador '%s' nao existe no vocab do modelo — pulando.\n", name.c_str());
-            return;
-        }
+        if (id < 0) return;  // sem marcador no vocab: só embeddings
         img_feed.push_back({id, nullptr});
     };
     add_marker("<|image_start|>");
     {
         size_t off = 0;
-        for (size_t vi = 0; vi < views.size(); ++vi) {
-            if (plan.tiled) {
-                if (views[vi].thumbnail) {
+        for (size_t vi = 0; vi < pend.view_tokens.size(); ++vi) {
+            if (pend.tiled) {
+                if (vi < pend.view_thumb.size() && pend.view_thumb[vi]) {
                     add_marker("<|img_thumbnail|>");
                 } else {
                     char buf[40];
-                    std::snprintf(buf, sizeof(buf), "<|img_row_%d_col_%d|>", views[vi].row, views[vi].col);
+                    std::snprintf(buf, sizeof(buf), "<|img_row_%d_col_%d|>",
+                                  vi < pend.view_row.size() ? pend.view_row[vi] : 1,
+                                  vi < pend.view_col.size() ? pend.view_col[vi] : 1);
                     add_marker(buf);
                 }
             }
-            for (int t = 0; t < view_tokens[vi]; ++t)
-                img_feed.push_back({-1, &img_emb[(off + (size_t)t) * (size_t)hidden]});
-            off += (size_t)view_tokens[vi];
+            for (int t = 0; t < pend.view_tokens[vi]; ++t)
+                img_feed.push_back({-1, &pend.emb[(off + (size_t)t) * (size_t)hidden]});
+            off += (size_t)pend.view_tokens[vi];
         }
     }
     add_marker("<|image_end|>");
@@ -1385,7 +1605,7 @@ static int cmd_describe(int argc, char** argv) {
         else S.backend->forward(ids_pos[i], pos++);
     }
 
-    // 6) Geração (mesma amostragem do chat, com streaming).
+    // 5) Geração (mesma amostragem do chat, com streaming).
     Sampler sampler(S.sampling);
     sampler.set_special_ids(tok.bos_id(), tok.eos_id());
     std::vector<float> logits(S.backend->vocab_size());
@@ -1414,8 +1634,8 @@ static int cmd_describe(int argc, char** argv) {
     }
     std::fputc('\n', stdout);
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[visao] %d tokens gerados em %.1fs (%.1f tok/s), %d tokens de imagem\n",
-                 gen, el, el > 0 ? gen / el : 0, n_img);
+    std::fprintf(stderr, "[visao] rota %s; %d tokens gerados em %.1fs (%.1f tok/s), %d tokens de imagem\n",
+                 pend.rota.c_str(), gen, el, el > 0 ? gen / el : 0, n_img);
     return 0;
 }
 
@@ -1667,6 +1887,18 @@ static int cmd_serve(int argc, char** argv) {
     so.modelo_whisper = o.modelo_whisper;
     so.modelo_tts = o.modelo_tts;
     so.modelo_mmproj = o.modelo_mmproj;
+    {
+        visao::ModoProjetor modo;
+        if (!visao::parse_modo_projetor(o.projetor, modo)) {
+            std::fprintf(stderr, "--projetor '%s' invalido: use "
+                                 "auto|mmproj|universal|desligado\n",
+                         o.projetor.c_str());
+            return 1;
+        }
+        so.projetor = visao::nome_modo_projetor(modo);
+    }
+    so.modelo_lproj = o.modelo_lproj;
+    so.modelo_encoder = o.modelo_encoder;
     so.acoes_jogo = o.acoes_jogo;
     so.memoria = o.memoria;
     so.memoria_dir = o.memoria_dir;
@@ -2053,6 +2285,7 @@ int main(int argc, char** argv) {
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
+    if (cmd == "encoder")               return cmd_encoder(argc, argv);
     if (cmd == "describe")              return cmd_describe(argc, argv);
     if (cmd == "scan" || cmd == "procurar") return cmd_scan(argc, argv);
     if (cmd == "auto")                  return cmd_auto(argc, argv);

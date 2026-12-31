@@ -230,6 +230,12 @@ if(LUNA_BUILD_TESTS)
   target_link_libraries(luna_testes_memoria PRIVATE luna_core)
   add_executable(luna_testes_projetor tests/teste_projetor_universal.cpp)
   target_link_libraries(luna_testes_projetor PRIVATE luna_core)
+  add_executable(luna_testes_arquiteturas_projetor tests/teste_arquiteturas_projetor.cpp)
+  target_link_libraries(luna_testes_arquiteturas_projetor PRIVATE luna_core)
+  add_executable(luna_testes_template tests/teste_template_visual.cpp)
+  target_link_libraries(luna_testes_template PRIVATE luna_core)
+  add_executable(luna_testes_encoder_visual tests/teste_encoder_visual.cpp)
+  target_link_libraries(luna_testes_encoder_visual PRIVATE luna_core)
   # Encadeamento do pipeline de ponta a ponta (subprocessos):
   #   python3 tests/testar_pipeline.py build/luna
 endif()

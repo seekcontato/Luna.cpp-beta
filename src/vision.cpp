@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 namespace luna {
 
@@ -772,29 +773,35 @@ void VisionEncoder::layernorm_vec(float* o, const float* x, const float* w,
         o[i] = (x[i] - mean) * inv * (w ? w[i] : 1.0f) + (b ? b[i] : 0.f);
 }
 
-bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) {
+bool VisionEncoder::load_torre(GgufFile& g, const MmprojInfo& info, std::string& err) {
     if (info.projector_type != "lfm2") {
-        err = "encoder de visao so implementado para projetor 'lfm2' (SigLIP2 + MLP GELU); "
-              "este mmproj e do tipo '" + info.projector_type + "'.";
+        err = "encoder de visao so implementado para a torre do projetor 'lfm2' (SigLIP2); "
+              "este arquivo e do tipo '" + info.projector_type + "'.";
         return false;
     }
+    // Estado limpo: recarregar nao pode herdar projetor/dims do load
+    // anterior (torre sozinha tem llm_hidden 0 e tem_projetor false).
     g_ = &g;
     embd_ = info.vision.embedding_length;
     ff_ = info.vision.feed_forward_length;
     heads_ = info.vision.head_count;
     layers_ = info.vision.block_count;
     patch_ = info.vision.patch_size;
-    proj_dim_ = info.vision.projection_dim;
+    proj_dim_ = 0;
+    proj_hidden_ = 0;
     scale_ = info.vision.scale_factor > 1 ? info.vision.scale_factor : 1;
     feature_layer_ = info.vision.feature_layer;
     eps_ = info.vision.eps > 0 ? info.vision.eps : 1e-6f;
-    if (embd_ <= 0 || ff_ <= 0 || heads_ <= 0 || layers_ <= 0 || patch_ <= 0 || proj_dim_ <= 0) {
-        err = "mmproj com configuracao de visao incompleta (camadas/hidden/FF/heads/patch/projecao).";
+    mm_norm_w_ = mm_norm_b_ = mm1_ = mm1_b_ = mm2_ = mm2_b_ = nullptr;
+    mm_norm_w_f_.clear();
+    mm_norm_b_f_.clear();
+    if (embd_ <= 0 || ff_ <= 0 || heads_ <= 0 || layers_ <= 0 || patch_ <= 0) {
+        err = "configuracao de visao incompleta (camadas/hidden/FF/heads/patch).";
         return false;
     }
     auto need = [&](const char* name) -> const TensorInfo* {
         const TensorInfo* t = g.tensor(name);
-        if (!t) err = std::string("falta o tensor '") + name + "' no mmproj.";
+        if (!t) err = std::string("falta o tensor '") + name + "' no arquivo do encoder.";
         return t;
     };
     patch_w_ = need("v.patch_embd.weight"); if (!patch_w_) return false;
@@ -802,47 +809,6 @@ bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) 
     pos_ = need("v.position_embd.weight"); if (!pos_) return false;
     post_ln_w_ = g.tensor("v.post_ln.weight");
     post_ln_b_ = g.tensor("v.post_ln.bias");
-    // Norma de entrada do projetor (mm.input_norm): OPCIONAL (1.5.3).
-    // O mmproj OFICIAL do LFM2.5-VL-450M (LiquidAI, 201 tensores,
-    // 98 MB) NÃO tem mm.input_norm.weight nem .bias — os únicos
-    // tensores mm.* dele são mm.1.bias, mm.1.weight, mm.2.bias e
-    // mm.2.weight. Conferido lendo o cabeçalho GGUF do arquivo
-    // real (só o cabeçalho, com os nomes dos 201 tensores): não
-    // há nenhum tensor com "norm" no nome. O nome GGUF é esse
-    // mesmo (llama.cpp TN_MM_INP_NORM, tools/mtmd/clip-impl.h;
-    // convert_hf_to_gguf.py mapeia multi_modal_projector.layer_norm
-    // para ele) — não há outro nome para procurar. O llama.cpp
-    // atual (mtmd_graph_siglip::build) diz "in LFM2-VL input norm
-    // is optional": só aplica a norma quando o tensor existe; sem
-    // ele, pula a normalização (é o forward do transformers com
-    // projector_use_layernorm=False). O luna antigo exigia o tensor
-    // e parava o describe no mmproj real do Sergio com "falta o
-    // tensor 'mm.input_norm.weight' no mmproj".
-    // Quando o tensor EXISTE mas tem o tamanho errado, aí sim é
-    // problema: recusa (a norma cobre os E*scale^2 canais depois
-    // do pixel-unshuffle, igual à entrada do mm.1).
-    mm_norm_w_ = g.tensor("mm.input_norm.weight");
-    mm_norm_b_ = g.tensor("mm.input_norm.bias");
-    if (mm_norm_w_ && mm_norm_w_->n_elements != (int64_t)embd_ * scale_ * scale_) {
-        err = "mm.input_norm.weight com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
-              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
-        return false;
-    }
-    if (mm_norm_b_ && mm_norm_b_->n_elements != (int64_t)embd_ * scale_ * scale_) {
-        err = "mm.input_norm.bias com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
-              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
-        return false;
-    }
-    mm1_ = need("mm.1.weight"); if (!mm1_) return false;
-    mm1_b_ = g.tensor("mm.1.bias");
-    mm2_ = need("mm.2.weight"); if (!mm2_) return false;
-    mm2_b_ = g.tensor("mm.2.bias");
-    if (mm1_->n_dims < 2 || mm2_->n_dims < 2) { err = "mm.1/mm.2 com dims erradas."; return false; }
-    proj_hidden_ = (int)mm1_->dims[1];
-    if ((int)mm2_->dims[1] != proj_dim_) {
-        err = "saida do projetor (mm.2) nao bate com clip.vision.projection_dim.";
-        return false;
-    }
     layers_vec_.assign((size_t)layers_, Layer{});
     for (int i = 0; i < layers_; ++i) {
         std::string p = "v.blk." + std::to_string(i) + ".";
@@ -871,13 +837,96 @@ bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) 
     }
     if (!dequant_small(patch_w_, patch_w_f_) || !dequant_small(patch_b_, patch_b_f_) ||
         !dequant_small(pos_, pos_f_) || !dequant_small(post_ln_w_, post_ln_w_f_) ||
-        !dequant_small(post_ln_b_, post_ln_b_f_) || !dequant_small(mm_norm_w_, mm_norm_w_f_) ||
-        !dequant_small(mm_norm_b_, mm_norm_b_f_)) {
-        err = "nao consegui dequantizar tensores pequenos do mmproj.";
+        !dequant_small(post_ln_b_, post_ln_b_f_)) {
+        err = "nao consegui dequantizar tensores pequenos do encoder.";
         return false;
     }
     return true;
 }
+
+bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) {
+    // Torre primeiro; o projetor mm.* entra por cima. Se o projetor
+    // falhar, o encoder fica so com a torre (tem_projetor() == false)
+    // e encode() recusa apontando encode_cru(), em vez de fingir.
+    if (!load_torre(g, info, err)) return false;
+    if (info.vision.projection_dim <= 0) {
+        err = "mmproj sem clip.vision.projection_dim (dimensao de saida do projetor).";
+        return false;
+    }
+    auto need = [&](const char* name) -> const TensorInfo* {
+        const TensorInfo* t = g.tensor(name);
+        if (!t) err = std::string("falta o tensor '") + name + "' no mmproj.";
+        return t;
+    };
+    // Norma de entrada do projetor (mm.input_norm): OPCIONAL (1.5.3).
+    // O mmproj OFICIAL do LFM2.5-VL-450M (LiquidAI, 201 tensores,
+    // 98 MB) NÃO tem mm.input_norm.weight nem .bias — os únicos
+    // tensores mm.* dele são mm.1.bias, mm.1.weight, mm.2.bias e
+    // mm.2.weight. Conferido lendo o cabeçalho GGUF do arquivo
+    // real (só o cabeçalho, com os nomes dos 201 tensores): não
+    // há nenhum tensor com "norm" no nome. O nome GGUF é esse
+    // mesmo (llama.cpp TN_MM_INP_NORM, tools/mtmd/clip-impl.h;
+    // convert_hf_to_gguf.py mapeia multi_modal_projector.layer_norm
+    // para ele) — não há outro nome para procurar. O llama.cpp
+    // atual (mtmd_graph_siglip::build) diz "in LFM2-VL input norm
+    // is optional": só aplica a norma quando o tensor existe; sem
+    // ele, pula a normalização (é o forward do transformers com
+    // projector_use_layernorm=False). O luna antigo exigia o tensor
+    // e parava o describe no mmproj real do Sergio com "falta o
+    // tensor 'mm.input_norm.weight' no mmproj".
+    // Quando o tensor EXISTE mas tem o tamanho errado, aí sim é
+    // problema: recusa (a norma cobre os E*scale^2 canais depois
+    // do pixel-unshuffle, igual à entrada do mm.1).
+    const TensorInfo* mm_norm_w = g.tensor("mm.input_norm.weight");
+    const TensorInfo* mm_norm_b = g.tensor("mm.input_norm.bias");
+    if (mm_norm_w && mm_norm_w->n_elements != (size_t)embd_ * scale_ * scale_) {
+        err = "mm.input_norm.weight com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
+              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
+        return false;
+    }
+    if (mm_norm_b && mm_norm_b->n_elements != (size_t)embd_ * scale_ * scale_) {
+        err = "mm.input_norm.bias com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
+              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
+        return false;
+    }
+    const TensorInfo* mm1 = need("mm.1.weight"); if (!mm1) return false;
+    const TensorInfo* mm1_b = g.tensor("mm.1.bias");
+    const TensorInfo* mm2 = need("mm.2.weight"); if (!mm2) return false;
+    const TensorInfo* mm2_b = g.tensor("mm.2.bias");
+    if (mm1->n_dims < 2 || mm2->n_dims < 2) { err = "mm.1/mm.2 com dims erradas."; return false; }
+    // Dims GGUF [entrada, saida]: mm.1 consome as features cruas
+    // (embedding_length*scale^2) e mm.2 entrega a projection_dim.
+    if ((int64_t)mm1->dims[0] != (int64_t)feature_dim()) {
+        err = "entrada do projetor (mm.1) nao bate com embedding_length*scale^2.";
+        return false;
+    }
+    if ((int)mm2->dims[1] != info.vision.projection_dim) {
+        err = "saida do projetor (mm.2) nao bate com clip.vision.projection_dim.";
+        return false;
+    }
+    if (mm2->dims[0] != mm1->dims[1]) {
+        err = "mm.2 nao consome a saida do mm.1 (dims do projetor inconsistentes).";
+        return false;
+    }
+    std::vector<float> norm_w_f, norm_b_f;
+    if (!dequant_small(mm_norm_w, norm_w_f) || !dequant_small(mm_norm_b, norm_b_f)) {
+        err = "nao consegui dequantizar a norma de entrada do projetor.";
+        return false;
+    }
+    // So agora o projetor passa a existir para encode().
+    mm_norm_w_ = mm_norm_w;
+    mm_norm_b_ = mm_norm_b;
+    mm_norm_w_f_ = std::move(norm_w_f);
+    mm_norm_b_f_ = std::move(norm_b_f);
+    mm1_ = mm1;
+    mm1_b_ = mm1_b;
+    mm2_ = mm2;
+    mm2_b_ = mm2_b;
+    proj_hidden_ = (int)mm1->dims[1];
+    proj_dim_ = info.vision.projection_dim;
+    return true;
+}
+
 
 int VisionEncoder::n_tokens_for(int w, int h) const {
     if (patch_ <= 0) return -1;
@@ -894,7 +943,7 @@ int VisionEncoder::n_tokens_for(int w, int h) const {
 
 bool VisionEncoder::encode_cru(const std::vector<float>& norm_img, int w, int h,
                            std::vector<float>& out_tokens, std::string& err) {
-    if (!g_ || embd_ <= 0) { err = "encoder nao carregado (chame load() antes)."; return false; }
+    if (!g_ || embd_ <= 0) { err = "encoder nao carregado (chame load_torre() ou load() antes)."; return false; }
     int pw = w / patch_, ph = h / patch_;
     if (pw <= 0 || ph <= 0 || w % patch_ != 0 || h % patch_ != 0) {
         err = "imagem pre-processada com tamanho nao multiplo do patch (" + std::to_string(patch_) + ").";
@@ -1051,6 +1100,13 @@ bool VisionEncoder::encode_cru(const std::vector<float>& norm_img, int w, int h,
 
 bool VisionEncoder::encode(const std::vector<float>& norm_img, int w, int h,
                            std::vector<float>& out_tokens, std::string& err) {
+    if (!tem_projetor()) {
+        err = "encoder sem projetor (so a torre foi carregada, ex. arquivo "
+              "luna-encoder): encode() precisa dos tensores mm.* de um "
+              "mmproj. Use encode_cru() para as features cruas "
+              "(feature_dim) e projete com um projetor externo treinado.";
+        return false;
+    }
     std::vector<float> merged;
     if (!encode_cru(norm_img, w, h, merged, err)) return false;
     int E4 = feature_dim();
